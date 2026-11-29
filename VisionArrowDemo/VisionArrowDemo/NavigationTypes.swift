@@ -70,21 +70,30 @@ struct FloorSurface: Identifiable {
     var sourceTimestamp: TimeInterval? = nil
     var height: Float { transform.translation.y }
     var center: SIMD3<Float> { transform.translation }
-    func contains(_ point: SIMD3<Float>) -> Bool {
+    func contains(_ point: SIMD3<Float>, margin: Float = 0) -> Bool {
         guard transform.isFinite, width.isFinite, depth.isFinite, width > 0, depth > 0,
               abs(simd_determinant(transform)) > 0.001 else { return false }
         let local = simd_inverse(transform) * SIMD4<Float>(point.x, height, point.z, 1)
-        return abs(local.x) <= width / 2 && abs(local.z) <= depth / 2
+        return abs(local.x) <= width / 2 + margin && abs(local.z) <= depth / 2 + margin
     }
-    func supports(_ point: SIMD3<Float>) -> Bool {
+    func supports(_ point: SIMD3<Float>, margin: Float = 0) -> Bool {
         let difference = point.y - height
-        return difference >= 0.45 && difference <= 2.2 && contains(point)
+        return difference >= 0.45 && difference <= 2.2 && contains(point, margin: margin)
     }
+}
+
+struct PlaneObservation {
+    let id: UUID
+    let event: ObservationEvent
+    let timestamp: TimeInterval
+    let alignment: String
+    let classification: String
+    let extent: FloorSurface?
 }
 
 enum TrackingInput {
     case waypoint(WaypointObservation)
-    case floor(UUID, FloorSurface?)
+    case floor(PlaneObservation, accepted: FloorSurface?)
     case provider(world: Bool, running: Bool, description: String)
     case authorization(allowed: Bool, description: String)
 }
@@ -103,12 +112,18 @@ enum TrackingInput {
 struct NavigationConfiguration {
     var startDistance: Float = 0.8
     var arrivalDistance: Float = 0.55
+    var intermediateArrivalDistance: Float = 0.75
     var offRouteDistance: Float = 1
     var offRouteRecovery: Float = 0.75
     var offRouteDelay: Double = 0.5
     var lookAhead: Float = 10
     var arrowSpacing: Float = 0.65
     var arrowOffset: Float = 0.325
+    func arrowDistance(_ index: Int) -> Float { arrowOffset + Float(index) * arrowSpacing }
+    func lastArrowIndex(length: Float) -> Int {
+        let index = Int(floor((length - arrowOffset) / arrowSpacing))
+        return arrowDistance(index) < length ? index : index - 1
+    }
     var localizationTimeout: Double = 30
     var calibrationWindow: Double = 1
     var calibrationHeightRange: Float = 0.03
@@ -155,7 +170,7 @@ struct ArrowPlacement: Identifiable {
     let position: SIMD3<Float>
     let direction: SIMD3<Float>
     let isActive: Bool
-    let usesFallback: Bool
+    let ground: GroundMatch
 }
 
 struct LayoutStatistics: Equatable, Codable {
@@ -163,6 +178,9 @@ struct LayoutStatistics: Equatable, Codable {
     var placed = 0
     var visible = 0
     var fallback = 0
+    var bridged = 0
+    var extended = 0
+    var edge = 0
     var coverage = "notEvaluated"
     var missing: Int { candidate - placed }
 }
@@ -171,35 +189,141 @@ struct NavigationLayout {
     var placements: [ArrowPlacement] = []
     var statistics = LayoutStatistics()
     var previewUnavailable = false
+    var groundBySegment: [Int: SegmentGround] = [:]
+}
+
+struct DirectionTarget {
+    enum Kind: String { case rejoin = "回路线", destination = "终点", start = "起点" }
+    struct Key: Equatable {
+        let kind: Kind
+        let segment: Int
+        let epoch: Int
+    }
+    let key: Key
+    let point: SIMD3<Float>
+    let distance: Float
+}
+
+struct GroundMatch {
+    enum Source: String { case detected, edge, bridged, extended, fallback }
+    let height: Float
+    let source: Source
+    var planeID: UUID? = nil
+}
+
+struct SegmentGround {
+    let scope: SegmentScope
+    let floors: [FloorSurface]
+    let fallback: FallbackFloorReference?
+    let configuration: NavigationConfiguration
+    let expectedEyeHeight: Float?
+    let mainHeight: Float?
+
+    init(scope: SegmentScope, device: SIMD3<Float>, floors: [FloorSurface],
+         fallback: FallbackFloorReference?, configuration: NavigationConfiguration) {
+        self.scope = scope
+        self.floors = floors
+        self.fallback = fallback
+        self.configuration = configuration
+        // Use fixed samples spanning the segment so the reference does not change with the visible window.
+        let last = configuration.lastArrowIndex(length: scope.length)
+        let step = max(1, last / 23 + 1)
+        let indices = last >= 0 ? Array(stride(from: 0, to: last, by: step)) + [last] : []
+        let points = indices.map { scope.point(at: configuration.arrowDistance($0)) }
+        let deviceHeight = RouteLayout.unambiguousEyeHeight(at: device, floors: floors)
+        let segmentHeight = points.lazy.compactMap { RouteLayout.unambiguousEyeHeight(at: $0, floors: floors) }.first
+        let reference = deviceHeight ?? segmentHeight
+        expectedEyeHeight = reference
+        if abs(scope.b.y - scope.a.y) <= 0.15 {
+            let heights = points.compactMap {
+                RouteLayout.detectedFloor(near: $0, floors: floors, expectedEyeHeight: reference)?.height
+            }.sorted()
+            if heights.count >= 2 {
+                let middle = heights.count / 2
+                mainHeight = (heights[middle] + heights[(heights.count - 1) / 2]) / 2
+            } else {
+                mainHeight = nil
+            }
+        } else {
+            mainHeight = nil
+        }
+    }
+
+    func strictFloor(at point: SIMD3<Float>) -> FloorSurface? {
+        RouteLayout.detectedFloor(near: point, floors: floors, expectedEyeHeight: expectedEyeHeight, mainHeight: mainHeight)
+    }
+
+    func hasOutlier(at point: SIMD3<Float>) -> Bool {
+        guard let mainHeight else { return false }
+        return floors.contains { abs($0.height - mainHeight) > 0.12 && $0.supports(point) }
+    }
+
+    func match(at point: SIMD3<Float>, strict: FloorSurface?) -> GroundMatch? {
+        if let strict { return GroundMatch(height: strict.height, source: .detected, planeID: strict.id) }
+        if let edge = RouteLayout.detectedFloor(near: point, floors: floors, expectedEyeHeight: expectedEyeHeight,
+                                               mainHeight: mainHeight, margin: 0.15) {
+            return GroundMatch(height: edge.height, source: .edge, planeID: edge.id)
+        }
+        if let fallback, fallback.covers(point, segment: scope.index) {
+            return GroundMatch(height: fallback.source.height, source: .fallback, planeID: fallback.source.id)
+        }
+        let distance = segmentProjection(point, scope.a, scope.b).distance
+        guard let mainHeight, scope.length - distance <= 1, hasOutlier(at: point) else { return nil }
+        let first = max(0, Int(ceil((distance - 1 - configuration.arrowOffset) / configuration.arrowSpacing)))
+        let last = min(configuration.lastArrowIndex(length: scope.length),
+                       Int(floor((distance - configuration.arrowOffset) / configuration.arrowSpacing)))
+        guard first <= last, (first...last).contains(where: {
+            strictFloor(at: scope.point(at: configuration.arrowDistance($0))) != nil
+        }) else { return nil }
+        return GroundMatch(height: mainHeight, source: .extended)
+    }
 }
 
 /// Pure layout shared by production and tests. Device movement clips fixed samples.
 enum RouteLayout {
     static func make(current: SegmentScope, next: SegmentScope?, device: SIMD3<Float>, floors: [FloorSurface],
                      fallback: FallbackFloorReference?, clearance: Float, navigating: Bool,
-                     configuration: NavigationConfiguration) -> NavigationLayout {
+                     configuration: NavigationConfiguration, rejoinDistance: Float? = nil) -> NavigationLayout {
         var result = NavigationLayout()
+        for scope in [current, next].compactMap({ $0 }) {
+            result.groundBySegment[scope.index] = SegmentGround(scope: scope, device: device, floors: floors,
+                                                               fallback: fallback, configuration: configuration)
+        }
         let s = min(max(segmentProjection(device, current.a, current.b).distance, 0), current.length)
         let remaining = max(0, configuration.lookAhead - (current.length - s))
         var windows: [(SegmentScope, Float, Float)] = [(current, s, min(current.length, s + configuration.lookAhead))]
-        if remaining > 0, let next { windows.append((next, 0, min(next.length, remaining))) }
+        if let rejoinDistance {
+            // A 2.5 m window fits at most four fixed samples spaced 0.65 m apart.
+            windows = [(current, max(0, rejoinDistance - 1), min(current.length, rejoinDistance + 1.5))]
+        } else if remaining > 0, let next { windows.append((next, 0, min(next.length, remaining))) }
         for (scope, lower, upper) in windows where scope.length >= 0.5 {
             let first = max(0, Int(ceil((lower - configuration.arrowOffset) / configuration.arrowSpacing)))
-            let last = Int(floor((upper - configuration.arrowOffset) / configuration.arrowSpacing))
-            guard last >= first else { continue }
+            let last = min(configuration.lastArrowIndex(length: scope.length),
+                           Int(floor((upper - configuration.arrowOffset) / configuration.arrowSpacing)))
+            guard last >= first, let ground = result.groundBySegment[scope.index] else { continue }
+            // Examine up to two missing positions and one observed neighbor outside each window edge.
+            let sampledFirst = max(0, first - 3)
+            let sampledLast = min(configuration.lastArrowIndex(length: scope.length), last + 3)
+            let points = (sampledFirst...sampledLast).map { scope.point(at: configuration.arrowDistance($0)) }
+            let strict = points.map { ground.strictFloor(at: $0) }
+            let bridges = bridgedHeights(points: points, strict: strict, ground: ground)
+            let direction = simd_normalize(SIMD3<Float>(scope.b.x - scope.a.x, 0, scope.b.z - scope.a.z))
             for k in first...last {
-                let d = configuration.arrowOffset + Float(k) * configuration.arrowSpacing
-                guard d < scope.length else { continue }
-                let point = scope.point(at: d)
+                let index = k - sampledFirst
+                let point = points[index]
                 result.statistics.candidate += 1
-                let floor = detectedFloor(near: point, floors: floors)
-                let usesFallback = floor == nil && fallback?.covers(point, segment: scope.index) == true
-                guard let height = floor?.height ?? (usesFallback ? fallback?.source.height : nil) else { continue }
-                let direction = SIMD3<Float>(scope.b.x - scope.a.x, 0, scope.b.z - scope.a.z)
+                let bridge = bridges[index].map { GroundMatch(height: $0, source: .bridged) }
+                guard let match = bridge ?? ground.match(at: point, strict: strict[index]) else { continue }
                 result.placements.append(ArrowPlacement(id: "\(scope.startID)-\(scope.endID)-\(k)", segment: scope.index,
-                    position: [point.x, height + clearance, point.z], direction: simd_normalize(direction),
-                    isActive: navigating && scope.index == current.index, usesFallback: usesFallback))
-                if usesFallback { result.statistics.fallback += 1 }
+                    position: [point.x, match.height + clearance, point.z], direction: direction,
+                    isActive: navigating && scope.index == current.index, ground: match))
+                switch match.source {
+                case .fallback: result.statistics.fallback += 1
+                case .bridged: result.statistics.bridged += 1
+                case .extended: result.statistics.extended += 1
+                case .edge: result.statistics.edge += 1
+                case .detected: break
+                }
             }
         }
         result.statistics.placed = result.placements.count
@@ -209,8 +333,44 @@ enum RouteLayout {
         return result
     }
 
-    static func detectedFloor(near point: SIMD3<Float>, floors: [FloorSurface]) -> FloorSurface? {
-        floors.filter { $0.supports(point) }.min {
+    private static func bridgedHeights(points: [SIMD3<Float>], strict: [FloorSurface?], ground: SegmentGround) -> [Int: Float] {
+        var result: [Int: Float] = [:]
+        var previous: Int?
+        for right in strict.indices {
+            guard let rightFloor = strict[right] else { continue }
+            defer { previous = right }
+            guard let left = previous, let leftFloor = strict[left] else { continue }
+            let gap = right - left - 1
+            // Each missing sample represents one arrow spacing of uncovered route.
+            guard (1...2).contains(gap), Float(gap) * ground.configuration.arrowSpacing <= 1.5,
+                  abs(rightFloor.height - leftFloor.height) <= 0.08,
+                  !(left + 1..<right).contains(where: { ground.hasOutlier(at: points[$0]) }) else { continue }
+            for index in left + 1..<right {
+                let fraction = Float(index - left) / Float(right - left)
+                result[index] = leftFloor.height + fraction * (rightFloor.height - leftFloor.height)
+            }
+        }
+        return result
+    }
+
+    static func unambiguousEyeHeight(at point: SIMD3<Float>, floors: [FloorSurface]) -> Float? {
+        let heights = floors.filter { $0.supports(point) }.map(\.height)
+        guard let low = heights.min(), let high = heights.max(), high - low < 0.05 else { return nil }
+        return point.y - (low + high) / 2
+    }
+
+    static func detectedFloor(near point: SIMD3<Float>, floors: [FloorSurface], expectedEyeHeight: Float? = nil,
+                              mainHeight: Float? = nil, margin: Float = 0) -> FloorSurface? {
+        var candidates = floors.filter { floor in
+            floor.supports(point, margin: margin) && (mainHeight.map { abs(floor.height - $0) <= 0.12 } ?? true)
+        }
+        if let expectedEyeHeight {
+            let expectedFloor = point.y - expectedEyeHeight
+            if let error = candidates.map({ abs($0.height - expectedFloor) }).min() {
+                candidates.removeAll { abs($0.height - expectedFloor) - error >= 0.05 }
+            }
+        }
+        return candidates.min {
             let da = horizontalDistance(point, $0.center), db = horizontalDistance(point, $1.center)
             return da == db ? $0.id.uuidString < $1.id.uuidString : da < db
         }

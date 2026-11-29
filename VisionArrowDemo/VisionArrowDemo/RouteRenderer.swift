@@ -7,9 +7,34 @@ import UIKit
 final class RouteRenderer {
     let root = Entity()
     private var glyphs: [ArrowGlyph] = []
-    private var markers: [ModelEntity] = []
+    private var markers: [(base: ModelEntity, sphere: ModelEntity)] = []
+    private let rejoinRing = ModelEntity()
     private var lastTick: Int?
     var enabledArrowCount: Int { glyphs.filter { $0.entity.isEnabled }.count }
+
+    init() {
+        // Horizontal annulus, with the front faces pointing up.
+        let sides = 48
+        var vertices: [SIMD3<Float>] = []
+        var triangles: [UInt32] = []
+        for i in 0..<sides {
+            let angle = 2 * Float.pi * Float(i) / Float(sides)
+            let radial = SIMD3(cos(angle), 0, sin(angle))
+            vertices.append(radial * 0.15)
+            vertices.append(radial * 0.19)
+            let a = UInt32(2 * i), b = UInt32(2 * ((i + 1) % sides))
+            triangles += [a, b + 1, a + 1, a, b, b + 1]
+        }
+        var descriptor = MeshDescriptor(name: "Rejoin ring")
+        descriptor.positions = MeshBuffers.Positions(vertices)
+        descriptor.primitives = .triangles(triangles)
+        if let mesh = try? MeshResource.generate(from: [descriptor]) {
+            rejoinRing.model = ModelComponent(mesh: mesh, materials: [UnlitMaterial(color: .systemOrange)])
+        }
+        rejoinRing.name = "rejoinRing"
+        rejoinRing.isEnabled = false
+        root.addChild(rejoinRing)
+    }
 
     func sync(with route: RouteModel) {
         guard lastTick != route.renderTick else { return }
@@ -30,25 +55,40 @@ final class RouteRenderer {
                 glyph.setActive(placement.isActive)
             }
         }
+        if let target = route.directionTarget, target.key.kind == .rejoin,
+           let height = route.reliableFloorHeight(at: target.point, segment: target.key.segment) {
+            rejoinRing.position = [target.point.x, height + Float(route.arrowGroundClearance), target.point.z]
+            rejoinRing.isEnabled = true
+        } else { rejoinRing.isEnabled = false }
         var visible: [(SIMD3<Float>, Bool)] = []
-        if route.navigationBlockReason == .none, route.phase != .arrived, let device = route.currentPosition {
-            let indices = Set(route.activeSegmentIndices().flatMap { [$0 - 1, $0] })
-            for index in indices.sorted() {
-                guard let point = route.usablePosition(for: index), horizontalDistance(device, point) <= route.configuration.lookAhead,
-                      let height = route.floorHeight(near: point) else { continue }
-                visible.append(([point.x, height + Float(route.arrowGroundClearance) + 0.045, point.z], route.waypoints[index].kind == .end))
+        let block = route.navigationBlockReason
+        if block == .none || block == .offRoute, route.phase != .arrived, let device = route.currentPosition {
+            var shown: Set<Int> = []
+            for segment in route.activeSegmentIndices() {
+                for index in [segment - 1, segment] where !shown.contains(index) {
+                    guard let point = route.usablePosition(for: index), horizontalDistance(device, point) <= route.configuration.lookAhead,
+                          let height = route.reliableFloorHeight(at: point, segment: segment) else { continue }
+                    visible.append(([point.x, height + Float(route.arrowGroundClearance), point.z], route.waypoints[index].kind == .end))
+                    shown.insert(index)
+                }
             }
         }
         while markers.count < visible.count {
-            let marker = ModelEntity(mesh: .generateSphere(radius: 0.045), materials: [SimpleMaterial(color: .yellow, isMetallic: false)])
-            root.addChild(marker)
-            markers.append(marker)
+            let material = SimpleMaterial(color: .yellow, isMetallic: false)
+            let base = ModelEntity(mesh: .generateCylinder(height: 0.008, radius: 0.07), materials: [material])
+            let sphere = ModelEntity(mesh: .generateSphere(radius: 0.045), materials: [material])
+            sphere.position.y = 0.045
+            base.addChild(sphere)
+            root.addChild(base)
+            markers.append((base, sphere))
         }
         for (index, marker) in markers.enumerated() {
-            marker.isEnabled = index < visible.count
+            marker.base.isEnabled = index < visible.count
             if index < visible.count {
-                marker.position = visible[index].0
-                marker.model?.materials = [SimpleMaterial(color: visible[index].1 ? .green : .yellow, isMetallic: false)]
+                marker.base.position = visible[index].0
+                let material = SimpleMaterial(color: visible[index].1 ? .green : .yellow, isMetallic: false)
+                marker.base.model?.materials = [material]
+                marker.sphere.model?.materials = [material]
             }
         }
     }

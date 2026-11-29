@@ -23,6 +23,32 @@ struct PanelActionRequest: Identifiable {
 }
 
 @MainActor
+final class PanelDirection: ObservableObject {
+    @Published private(set) var angle: Double?
+    @Published private(set) var needsTurn = false
+
+    func reset() {
+        if angle != nil { angle = nil }
+        if needsTurn { needsTurn = false }
+    }
+
+    func update(pose: simd_float4x4?, target: DirectionTarget) {
+        guard let pose, pose.isFinite else { reset(); return }
+        let forward = SIMD2(-pose.columns.2.x, -pose.columns.2.z)
+        let length = simd_length(forward)
+        let offset = target.point - pose.translation
+        guard (angle == nil ? length > 0.24 : length >= 0.18),
+              simd_length(SIMD2(offset.x, offset.z)) > 0.001 else { reset(); return }
+        let right = SIMD2(-forward.y, forward.x)
+        let delta = SIMD2(offset.x, offset.z)
+        let degrees = Double(atan2(simd_dot(delta, right), simd_dot(delta, forward))) * 180 / .pi
+        if angle != degrees { angle = degrees }
+        let turn = target.key.kind == .rejoin && (needsTurn ? abs(degrees) >= 120 : abs(degrees) > 135)
+        if needsTurn != turn { needsTurn = turn }
+    }
+}
+
+@MainActor
 final class RouteModel: ObservableObject {
     private let tracking: any TrackingSource
     let store: RouteStore
@@ -47,7 +73,10 @@ final class RouteModel: ObservableObject {
     private var offRouteSince: TimeInterval?
     private var localizationStarted: TimeInterval?
     private var localizationAttemptID: UUID?
-    private var waitingForNextIndex: Int?
+    private var canRetryLoadedRoute = false
+    private var rejectedSegments: Set<Int> = []
+    let panelDirection = PanelDirection()
+    private(set) var directionTarget: DirectionTarget?
     private var sampleCounter = 0
     private var lastBlockReason: NavigationBlockReason = .none
     private var lastCoverage = "notEvaluated"
@@ -114,31 +143,58 @@ final class RouteModel: ObservableObject {
     var missingStartPoints: String {
         waypoints.indices.prefix(2).filter { candidatePosition($0) == nil }.map { "P\($0 + 1)" }.joined(separator: "、")
     }
+    var localizationStatus: String? {
+        guard phase == .returning, savedDefinition != nil,
+              loadState == .localizing || loadState == .unresolved else { return nil }
+        if requiresRelocalization { return "请在原起点附近点击重新定位。" }
+        let count = "已找回 \(trackedWaypointCount)/\(waypoints.count) 个点"
+        if segmentLengthMismatch(at: 1) != nil {
+            return "起点锚点偏差过大（\(count)）。请走近观察或点击重新定位。"
+        }
+        if !missingStartPoints.isEmpty {
+            return "等待 \(missingStartPoints)（\(count)）。请到原起点附近观察静态环境。"
+        }
+        return "等待设备定位（\(count)）。"
+    }
     var canStartNavigation: Bool {
         guard phase == .returning, !isBusy, isRouteComplete, coordinateValidity == .usable,
               isTrackingDevice, tracking.isRunning, segment(at: 1) != nil,
               let currentPosition, let start = candidatePosition(0) else { return false }
         return horizontalDistance(currentPosition, start) <= configuration.startDistance
     }
-    var navigationBlockReason: NavigationBlockReason {
+    private var spatialBlockReason: NavigationBlockReason {
         guard tracking.isRunning else { return .providerUnavailable }
-        guard isTrackingDevice else { return .deviceTrackingUnavailable }
+        guard isTrackingDevice, currentPosition != nil else { return .deviceTrackingUnavailable }
         guard coordinateValidity == .usable else { return .coordinateFrameUncertain }
         guard segment(at: activeTarget) != nil else { return .localSegmentUnavailable }
-        if let waitingForNextIndex, segment(at: waitingForNextIndex) == nil { return .localSegmentUnavailable }
+        return .none
+    }
+    var waitingForNextIndex: Int? {
+        guard phase == .navigating, !isOffRoute, targetIndex + 1 < waypoints.count,
+              spatialBlockReason == .none, let scope = segment(at: targetIndex), let position = currentPosition,
+              reachedWaypoint(position, scope), segment(at: targetIndex + 1) == nil else { return nil }
+        return targetIndex + 1
+    }
+    var navigationBlockReason: NavigationBlockReason {
+        let reason = spatialBlockReason
+        if reason != .none { return reason }
+        if waitingForNextIndex != nil { return .localSegmentUnavailable }
         return isOffRoute ? .offRoute : .none
     }
     var statusText: String {
         if requiresRelocalization { return savedDefinition == nil ? "暂停空间引导：位置需要重新确认，请重新设定路线。" : "暂停空间引导：请点击重新定位，在原起点附近观察环境。" }
         if phase == .idle { return entryMode == .custom ? "打开空间后开始标记路线。" : "请选择已保存路线，或自己设定路线。" }
+        if let localizationStatus { return localizationStatus }
         if !isTrackingDevice { return "暂停空间引导：设备位置不可用，请站稳并等待追踪。" }
         if phase == .markingStart { return "走到起点并停下，记录起点。" }
         if phase == .marking { return "走到转弯处添加路点，最后记录终点。" }
         if phase == .arrived { return "已到达终点。可返回起点再次试走。" }
         if loadState == .unresolved { return "起始路段尚未定位。\(missingStartPoints.isEmpty ? "路段几何需要重新验证。" : "等待 \(missingStartPoints)。")请在原起点附近继续观察环境，或重新定位。" }
+        if waitingForNextIndex != nil { return "等待下一段定位" }
+        if isOffRoute { return "已偏航，请先确认周围通道。" }
         if navigationBlockReason != .none { return "暂停空间引导：\(navigationBlockReason.message)。" }
+        if phase == .returning { return "回到起点 \(configuration.startDistance.formatted()) 米内后开始导航。" }
         if layout.statistics.coverage == "unavailable" { return "暂停空间箭头显示：当前区域无可用地面高度。" }
-        if phase == .returning { return "回到起点 0.8 米内后开始导航；无需重走已保存路线。" }
         return "朝第 \(targetIndex + 1) 个点前进。\(layout.statistics.coverage == "partial" ? "部分区域地面未识别。" : "")"
     }
 
@@ -321,13 +377,19 @@ final class RouteModel: ObservableObject {
             waypoints = definition.waypoints.map { RouteWaypoint(id: $0.id, kind: $0.kind) }
             trialNumber = definition.trialNumber
             phase = .returning
-            requiresRelocalization = false
             coordinateValidity = .needsRevalidation
-            beginLocalization()
-            for observation in Array(observationCache.values) { updateWaypoint(observation) }
-            resolveLocalSegment()
             log("routeLoaded", fields: ["name": definition.name])
             message = nil
+            if isSessionActive, requiresRelocalization {
+                await restartLocalization(reason: "invalidatedCoordinates")
+                return
+            }
+            beginLocalization()
+            if !requiresRelocalization {
+                for observation in Array(observationCache.values) { updateWaypoint(observation) }
+            }
+            canRetryLoadedRoute = isSessionActive
+            resolveLocalSegment()
             refreshLayout()
         } catch { loadState = .failed; message = error.localizedDescription }
     }
@@ -376,6 +438,7 @@ final class RouteModel: ObservableObject {
         coordinateEpoch += 1
         requiresRelocalization = false
         deviceWasTracked = false
+        observationCache.removeAll()
         resetRuntimeCoordinates()
         tracking.onInput = { [weak self] input in
             guard let self, self.callbackToken == token else { return }
@@ -431,6 +494,7 @@ final class RouteModel: ObservableObject {
         isSessionActive = false
         providerDescription = "stopped"
         coordinateEpoch += 1
+        observationCache.removeAll()
         resetRuntimeCoordinates()
         targetIndex = 1
         phase = savedDefinition == nil ? .idle : .returning
@@ -440,7 +504,17 @@ final class RouteModel: ObservableObject {
     }
     func relocalize() async {
         guard !isBusy, savedDefinition != nil else { return }
+        isBusy = true
+        defer { isBusy = false }
+        await restartLocalization(reason: "manual")
+    }
+    private func restartLocalization(reason: String) async {
+        canRetryLoadedRoute = false
+        let id = routeID
+        let wasPresented = isImmersivePresented
+        log("localizationRestart", fields: ["reason": reason])
         await stopTracking()
+        guard routeID == id, !wasPresented || isImmersivePresented else { return }
         await startTracking()
     }
     private func beginLocalization() {
@@ -457,14 +531,14 @@ final class RouteModel: ObservableObject {
             "elapsed": String(now() - (localizationStarted ?? now()))]
     }
     private func resetRuntimeCoordinates() {
-        observationCache.removeAll()
+        canRetryLoadedRoute = false
+        rejectedSegments.removeAll()
         floorSurfaces.removeAll()
         fallbackReference = nil
         currentPosition = nil
         isTrackingDevice = false
         isOffRoute = false
         offRouteSince = nil
-        waitingForNextIndex = nil
         coordinateValidity = .needsRevalidation
         for index in waypoints.indices { waypoints[index].pose = nil; waypoints[index].lastTrackedPose = nil; waypoints[index].trackingState = .pending }
         refreshLayout()
@@ -555,7 +629,9 @@ final class RouteModel: ObservableObject {
         log("routeUnloaded")
         waypoints = []; routeID = nil; savedDefinition = nil; registeredIDs = []; segmentLengths = []
         targetIndex = 1; trialNumber = 0; phase = .idle; loadState = .none
-        fallbackReference = nil; floorSurfaces.removeAll(); waitingForNextIndex = nil
+        canRetryLoadedRoute = false
+        rejectedSegments.removeAll()
+        fallbackReference = nil; floorSurfaces.removeAll()
         isOffRoute = false; offRouteSince = nil
         coordinateValidity = !requiresRelocalization && isTrackingDevice ? .usable : .needsRevalidation
         refreshLayout()
@@ -584,18 +660,32 @@ final class RouteModel: ObservableObject {
         guard target > 0, let a = candidatePosition(target - 1), let b = candidatePosition(target) else { return nil }
         let length = horizontalDistance(a, b)
         guard length >= 0.5 else { return nil }
-        if savedDefinition != nil, segmentLengths.indices.contains(target - 1) {
-            let expected = segmentLengths[target - 1]
-            guard abs(length - expected) <= max(0.2, expected * 0.05) else { return nil }
-        }
+        guard segmentLengthMismatch(at: target, actual: length) == nil else { return nil }
         return SegmentScope(index: target, startID: waypoints[target - 1].id, endID: waypoints[target].id, a: a, b: b, from: 0, to: length)
     }
-    func activeSegmentIndices() -> [Int] { [activeTarget, activeTarget + 1].filter { segment(at: $0) != nil } }
+    private func segmentLengthMismatch(at target: Int, actual knownLength: Float? = nil)
+        -> (expected: Float, actual: Float, tolerance: Float)? {
+        guard savedDefinition != nil, target > 0, segmentLengths.indices.contains(target - 1) else { return nil }
+        let length: Float
+        if let knownLength { length = knownLength }
+        else {
+            guard let a = candidatePosition(target - 1), let b = candidatePosition(target) else { return nil }
+            length = horizontalDistance(a, b)
+        }
+        let expected = segmentLengths[target - 1]
+        let tolerance = max(0.30, expected * 0.08)
+        guard length < 0.5 || abs(length - expected) > tolerance else { return nil }
+        return (expected, length, tolerance)
+    }
+    func activeSegmentIndices() -> [Int] {
+        (isOffRoute ? [activeTarget] : [activeTarget, activeTarget + 1]).filter { segment(at: $0) != nil }
+    }
     func localSegmentStatus() -> Bool { coordinateValidity == .usable && segment(at: activeTarget) != nil }
     private func resolveLocalSegment() {
         guard !requiresRelocalization, isTrackingDevice, tracking.isRunning else { return }
         if savedDefinition == nil { coordinateValidity = .usable; return }
         if segment(at: phase == .navigating ? targetIndex : 1) != nil {
+            canRetryLoadedRoute = false
             coordinateValidity = .usable
             if loadState != .localSegmentReady {
                 loadState = .localSegmentReady
@@ -609,16 +699,23 @@ final class RouteModel: ObservableObject {
         case .waypoint(let observation):
             log("anchor.\(observation.event.rawValue)", fields: ["id": observation.id.uuidString, "tracked": String(observation.isTracked),
                 "sourceTimestamp": observation.sourceTimestamp.map { String($0) } ?? "unavailable"], pose: observation.pose)
-            guard !requiresRelocalization else { return }
             observationCache[observation.id] = observation
+            guard !requiresRelocalization else { return }
             updateWaypoint(observation)
             resolveLocalSegment()
             validateFallback()
-        case .floor(let id, let floor):
-            log("floorUpdated", fields: ["id": id.uuidString, "available": String(floor != nil), "width": String(floor?.width ?? 0),
-                "depth": String(floor?.depth ?? 0), "classification": floor == nil ? "removedOrNotFloor" : "floor",
-                "sourceTimestamp": floor?.sourceTimestamp.map { String($0) } ?? "unavailable"], pose: floor?.transform)
-            guard !requiresRelocalization else { return }
+        case .floor(let observation, let floor):
+            let id = observation.id
+            var fields = ["id": id.uuidString, "available": String(floor != nil), "event": observation.event.rawValue,
+                "alignment": observation.alignment, "classification": observation.classification,
+                "sourceTimestamp": String(observation.timestamp)]
+            if let extent = observation.extent {
+                fields["width"] = String(extent.width)
+                fields["depth"] = String(extent.depth)
+            }
+            log("floorUpdated", fields: fields, pose: observation.extent?.transform)
+            guard !requiresRelocalization,
+                  floor != nil || floorSurfaces[id] != nil || fallbackReference?.source.id == id else { return }
             floorSurfaces[id] = floor
             if fallbackReference?.source.id == id && floor == nil { invalidateFallback("参考地面已移除或不再有效") }
             validateFallback()
@@ -650,6 +747,16 @@ final class RouteModel: ObservableObject {
             waypoints[index].trackingState = .tracked
             waypoints[index].lastTrackedPose = observation.pose
         } else { waypoints[index].trackingState = .temporarilyUntracked }
+        for target in [index, index + 1] {
+            guard let mismatch = segmentLengthMismatch(at: target) else {
+                rejectedSegments.remove(target)
+                continue
+            }
+            if rejectedSegments.insert(target).inserted {
+                log("segmentLengthRejected", fields: ["segment": String(target), "expected": String(mismatch.expected),
+                    "actual": String(mismatch.actual), "tolerance": String(mismatch.tolerance)])
+            }
+        }
     }
     func samplePosition() {
         let sample = tracking.sample() // one device query per sampling cycle
@@ -659,36 +766,96 @@ final class RouteModel: ObservableObject {
         if sample.isTracked { deviceWasTracked = true }
         if !sample.isTracked, wasTracked, !waypoints.isEmpty { invalidateCoordinates(sample.reason) }
         resolveLocalSegment()
+        if canRetryLoadedRoute, isSessionActive, !isBusy, phase == .returning,
+           let started = localizationStarted, now() - started >= 3 {
+            canRetryLoadedRoute = false
+            if trackedWaypointCount == 0 {
+                let id = routeID
+                let token = callbackToken
+                Task { [weak self] in
+                    guard let self, !self.isBusy, self.isSessionActive, self.routeID == id,
+                          self.callbackToken == token, self.trackedWaypointCount == 0 else { return }
+                    self.isBusy = true
+                    defer { self.isBusy = false }
+                    await self.restartLocalization(reason: "noMatchingAnchors")
+                }
+            }
+        }
         if loadState == .localizing, let started = localizationStarted, now() - started >= configuration.localizationTimeout {
             loadState = .unresolved
             log("localizationTimeout", fields: localizationFields())
         }
-        if phase == .navigating, coordinateValidity == .usable, let position = currentPosition,
-           let scope = segment(at: targetIndex) {
-            let projection = segmentProjection(position, scope.a, scope.b)
-            if projection.finiteDistance > configuration.offRouteDistance {
-                if offRouteSince == nil { offRouteSince = now() }
-                if now() - offRouteSince! >= configuration.offRouteDelay { isOffRoute = true }
-            } else if projection.finiteDistance < configuration.offRouteRecovery {
-                offRouteSince = nil; isOffRoute = false
-            } else if !isOffRoute { offRouteSince = nil }
-            if !isOffRoute, horizontalDistance(position, scope.b) <= configuration.arrivalDistance,
-               projection.distance / scope.length >= 0.55, projection.lateral <= 0.7 {
-                if targetIndex == waypoints.count - 1 { phase = .arrived; finishRun(result: "completed", reason: nil) }
-                else if segment(at: targetIndex + 1) != nil { targetIndex += 1; waitingForNextIndex = nil; offRouteSince = nil; log("waypointAdvanced") }
-                else { waitingForNextIndex = targetIndex + 1 }
-            }
+        if phase == .navigating, spatialBlockReason == .none, let position = currentPosition, let scope = segment(at: targetIndex) {
+            updateProgress(position, scope)
         }
         refreshLayout()
         sampleCounter += 1
         if sampleCounter % 2 == 0 {
             let endpoints = [activeTarget - 1, activeTarget].filter { waypoints.indices.contains($0) }
-            log("deviceSample", fields: ["reason": sample.reason, "queryTime": String(sample.queryTime),
+            var fields = ["reason": sample.reason, "queryTime": String(sample.queryTime),
                 "target": String(targetIndex), "candidate": String(layout.statistics.candidate),
                 "placed": String(layout.statistics.placed), "visible": String(layout.statistics.visible),
-                "fallback": String(layout.statistics.fallback), "detectedFloor": String(layout.statistics.placed - layout.statistics.fallback),
+                "fallback": String(layout.statistics.fallback), "bridged": String(layout.statistics.bridged),
+                "edge": String(layout.statistics.edge), "extended": String(layout.statistics.extended),
+                "detectedFloor": String(layout.statistics.placed - layout.statistics.fallback - layout.statistics.bridged - layout.statistics.extended),
                 "coverage": layout.statistics.coverage,
-                "endpoints": endpoints.map { "\(waypoints[$0].id):\(waypoints[$0].trackingState.rawValue)" }.joined(separator: ";")], pose: sample.pose)
+                "endpoints": endpoints.map { "\(waypoints[$0].id):\(waypoints[$0].trackingState.rawValue)" }.joined(separator: ";")]
+            fields.merge(nextSegmentFields()) { _, new in new }
+            if let placement = layout.placements.last(where: { $0.segment == activeTarget }) {
+                fields["lastPlacedArrow"] = placement.id
+                fields.merge(groundFields(placement.ground, prefix: "lastPlacedArrow")) { _, new in new }
+            }
+            if activeTarget == waypoints.count - 1, let end = usablePosition(for: activeTarget) {
+                fields.merge(groundFields(groundMatch(at: end, segment: activeTarget), prefix: "destination")) { _, new in new }
+            }
+            log("deviceSample", fields: fields, pose: sample.pose)
+        }
+    }
+    private func groundFields(_ match: GroundMatch?, prefix: String) -> [String: String] {
+        guard let match else { return [prefix + "GroundSource": "unavailable"] }
+        var fields = [prefix + "GroundSource": match.source.rawValue, prefix + "GroundHeight": String(match.height)]
+        fields[prefix + "PlaneID"] = match.planeID?.uuidString
+        return fields
+    }
+    private func nextSegmentFields() -> [String: String] {
+        guard activeTarget + 1 < waypoints.count else { return ["nextState": "none"] }
+        guard spatialBlockReason == .none, let next = segment(at: activeTarget + 1), let position = currentPosition
+        else { return ["nextState": "unavailable"] }
+        let projection = segmentProjection(position, next.a, next.b)
+        return ["nextState": "available", "nextDist": String(projection.finiteDistance),
+                "nextProj": String(projection.distance), "nextLength": String(next.length)]
+    }
+    private func reachedWaypoint(_ position: SIMD3<Float>, _ scope: SegmentScope) -> Bool {
+        let radius = scope.index == waypoints.count - 1 ? configuration.arrivalDistance : configuration.intermediateArrivalDistance
+        return horizontalDistance(position, scope.b) <= radius &&
+            segmentProjection(position, scope.a, scope.b).distance >= scope.length * 0.55
+    }
+    private func updateProgress(_ position: SIMD3<Float>, _ scope: SegmentScope) {
+        let distance = segmentProjection(position, scope.a, scope.b).finiteDistance
+        if distance > configuration.offRouteDistance {
+            let time = now()
+            let since = offRouteSince ?? time
+            offRouteSince = since
+            if !isOffRoute, time - since >= configuration.offRouteDelay {
+                isOffRoute = true
+                var fields = nextSegmentFields()
+                fields["target"] = String(targetIndex)
+                fields["segmentDist"] = String(distance)
+                fields["targetDist"] = String(horizontalDistance(position, scope.b))
+                log("offRouteEntered", fields: fields)
+            }
+        } else {
+            offRouteSince = nil
+            if isOffRoute, distance < configuration.offRouteRecovery { isOffRoute = false }
+        }
+        guard !isOffRoute, reachedWaypoint(position, scope) else { return }
+        if targetIndex == waypoints.count - 1 {
+            phase = .arrived
+            finishRun(result: "completed", reason: nil)
+        } else if segment(at: targetIndex + 1) != nil {
+            targetIndex += 1
+            offRouteSince = nil
+            log("waypointAdvanced")
         }
     }
     func startNavigation() async {
@@ -702,7 +869,7 @@ final class RouteModel: ObservableObject {
                   coordinateValidity == .usable, segment(at: 1) != nil,
                   let position = currentPosition, let start = candidatePosition(0),
                   horizontalDistance(position, start) <= configuration.startDistance else { return }
-            targetIndex = 1; isOffRoute = false; offRouteSince = nil; waitingForNextIndex = nil
+            targetIndex = 1; isOffRoute = false; offRouteSince = nil
             phase = .navigating
             let summary = NavigationRunSummary(id: UUID(), appRunID: appRunID, routeID: id, routeName: routeName,
                 definitionVersion: savedDefinition?.definitionVersion ?? 1, entryMode: entryMode?.rawValue ?? "custom",
@@ -716,11 +883,17 @@ final class RouteModel: ObservableObject {
     }
     func repeatNavigation() {
         guard phase == .arrived else { return }
-        phase = .returning; targetIndex = 1; isOffRoute = false; offRouteSince = nil; waitingForNextIndex = nil
+        phase = .returning; targetIndex = 1; isOffRoute = false; offRouteSince = nil
         resolveLocalSegment(); refreshLayout()
     }
 
-    func floorHeight(near point: SIMD3<Float>) -> Float? { RouteLayout.detectedFloor(near: point, floors: Array(floorSurfaces.values))?.height }
+    func reliableFloorHeight(at point: SIMD3<Float>, segment: Int) -> Float? {
+        groundMatch(at: point, segment: segment)?.height
+    }
+    private func groundMatch(at point: SIMD3<Float>, segment: Int) -> GroundMatch? {
+        guard let ground = layout.groundBySegment[segment] else { return nil }
+        return ground.match(at: point, strict: ground.strictFloor(at: point))
+    }
     func calibrateFallback(scopes requested: [(index: Int, from: Float, to: Float)], confirmedFlat: Bool) async {
         guard !isBusy, confirmedFlat, isRouteComplete, coordinateValidity == .usable, isTrackingDevice,
               let routeID, let position = currentPosition,
@@ -788,24 +961,71 @@ final class RouteModel: ObservableObject {
         }
     }
     private func refreshLayout() {
+        if spatialBlockReason != .none {
+            if isOffRoute { isOffRoute = false }
+            offRouteSince = nil
+        }
         let block = navigationBlockReason
         if block != lastBlockReason { log("navigationBlockChanged", fields: ["reason": block.rawValue]); lastBlockReason = block }
+        var target: DirectionTarget?
         if phase == .idle || phase == .markingStart || phase == .arrived {
             layout = NavigationLayout(statistics: LayoutStatistics(coverage: "noCandidates"))
-        } else if block == .none, let position = currentPosition, let current = segment(at: activeTarget) {
+        } else if block == .none || block == .offRoute, let position = currentPosition, let current = segment(at: activeTarget) {
+            let s = min(max(segmentProjection(position, current.a, current.b).distance, 0), current.length)
+            if phase == .navigating {
+                target = makeDirectionTarget(position, current, projectedDistance: s)
+            } else if phase == .returning {
+                let distance = horizontalDistance(position, current.a)
+                if distance > configuration.startDistance {
+                    target = DirectionTarget(key: .init(kind: .start, segment: current.index, epoch: coordinateEpoch),
+                                             point: current.a, distance: distance)
+                }
+            }
             var nextLayout = RouteLayout.make(current: current, next: segment(at: activeTarget + 1), device: position,
                 floors: Array(floorSurfaces.values), fallback: fallbackReference, clearance: Float(arrowGroundClearance),
-                navigating: phase == .navigating, configuration: configuration)
-            nextLayout.previewUnavailable = activeTarget + 1 < waypoints.count && segment(at: activeTarget + 1) == nil
+                navigating: phase == .navigating, configuration: configuration, rejoinDistance: isOffRoute ? s : nil)
+            nextLayout.previewUnavailable = !isOffRoute && activeTarget + 1 < waypoints.count && segment(at: activeTarget + 1) == nil
             layout = nextLayout
         } else { layout = NavigationLayout() }
+        if target?.key != directionTarget?.key { panelDirection.reset() }
+        directionTarget = target
         if layout.statistics.coverage != lastCoverage {
             lastCoverage = layout.statistics.coverage
             log("floorCoverageChanged", fields: ["coverage": lastCoverage, "candidate": String(layout.statistics.candidate),
-                "placed": String(layout.statistics.placed), "fallback": String(layout.statistics.fallback)])
+                "placed": String(layout.statistics.placed), "fallback": String(layout.statistics.fallback),
+                "bridged": String(layout.statistics.bridged), "edge": String(layout.statistics.edge),
+                "extended": String(layout.statistics.extended)])
         }
         routeRevision += 1
         renderTick += 1
+    }
+
+    private func makeDirectionTarget(_ position: SIMD3<Float>, _ scope: SegmentScope, projectedDistance: Float) -> DirectionTarget? {
+        let kind: DirectionTarget.Kind
+        let point: SIMD3<Float>
+        if isOffRoute {
+            kind = .rejoin
+            point = scope.point(at: projectedDistance)
+        } else {
+            guard scope.index == waypoints.count - 1 else { return nil }
+            let lastIndex = configuration.lastArrowIndex(length: scope.length)
+            let lastDistance = configuration.arrowDistance(lastIndex)
+            let alreadyShowing = directionTarget?.key.kind == .destination
+            guard lastIndex < 0 || projectedDistance > lastDistance ||
+                  (alreadyShowing && projectedDistance >= lastDistance - 0.20) else { return nil }
+            kind = .destination
+            point = scope.b
+        }
+        return DirectionTarget(key: .init(kind: kind, segment: scope.index, epoch: coordinateEpoch),
+                               point: point, distance: horizontalDistance(position, point))
+    }
+
+    func followDirection(_ key: DirectionTarget.Key?) async {
+        guard let key else { return }
+        while !Task.isCancelled, let target = directionTarget, target.key == key {
+            panelDirection.update(pose: tracking.sample().pose, target: target)
+            do { try await Task.sleep(for: .milliseconds(33)) } catch { return }
+        }
     }
 
     private func finishRun(result: String, reason: String?) {

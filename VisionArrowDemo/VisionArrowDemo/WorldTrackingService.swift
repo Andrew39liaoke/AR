@@ -43,16 +43,26 @@ final class WorldTrackingService: TrackingSource {
                     guard let self, !Task.isCancelled, token == self.generation else { return }
                     let anchor = update.anchor
                     let isFloor: Bool
-                    if #available(visionOS 26.0, *) { isFloor = anchor.surfaceClassification == .floor }
-                    else { isFloor = anchor.classification == .floor }
-                    var surface: FloorSurface?
-                    if update.event != .removed, anchor.alignment == .horizontal, isFloor {
+                    let classification: String
+                    if #available(visionOS 26.0, *) {
+                        isFloor = anchor.surfaceClassification == .floor
+                        classification = String(describing: anchor.surfaceClassification)
+                    } else {
+                        isFloor = anchor.classification == .floor
+                        classification = String(describing: anchor.classification)
+                    }
+                    let event: ObservationEvent
+                    switch update.event { case .added: event = .added; case .updated: event = .updated; case .removed: event = .removed }
+                    var rawExtent: FloorSurface?
+                    if event != .removed {
                         let extent = anchor.geometry.extent
-                        surface = FloorSurface(id: anchor.id,
+                        rawExtent = FloorSurface(id: anchor.id,
                             transform: anchor.originFromAnchorTransform * extent.anchorFromExtentTransform,
                             width: extent.width, depth: extent.height, sourceTimestamp: update.timestamp)
                     }
-                    self.onInput?(.floor(anchor.id, surface))
+                    let observation = PlaneObservation(id: anchor.id, event: event, timestamp: update.timestamp,
+                        alignment: String(describing: anchor.alignment), classification: classification, extent: rawExtent)
+                    self.onInput?(.floor(observation, accepted: anchor.alignment == .horizontal && isFloor ? rawExtent : nil))
                 }
             })
         } else { onInput?(.provider(world: false, running: false, description: "地面检测不受支持")) }

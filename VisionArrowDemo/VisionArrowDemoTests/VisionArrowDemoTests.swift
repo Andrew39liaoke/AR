@@ -2,6 +2,13 @@ import XCTest
 import simd
 @testable import VisionArrowDemo
 
+private extension TrackingInput {
+    static func floor(_ id: UUID, _ surface: FloorSurface?) -> TrackingInput {
+        .floor(.init(id: id, event: surface == nil ? .removed : .updated, timestamp: 0,
+                     alignment: "horizontal", classification: "floor", extent: surface), accepted: surface)
+    }
+}
+
 private func pose(_ x: Float, _ z: Float = 0, y: Float = 1.6) -> simd_float4x4 {
     var value = matrix_identity_float4x4
     value.columns.3 = [x, y, z, 1]
@@ -64,10 +71,10 @@ private func floor(_ x: Float = 8, width: Float = 50, height: Float = 0, id: UUI
     }
     func start() async { await model.startTracking(); model.samplePosition() }
     func move(_ x: Float, _ z: Float = 0) { source.device = pose(x, z); clock.time += 0.1; model.samplePosition() }
-    func record(count: Int = 3) async {
+    func record(count: Int = 3, spacing: Float = 3) async {
         await start(); await model.chooseMode(.custom); await model.beginMarking(); await model.recordStart()
-        for i in 1..<(count - 1) { move(Float(i) * 3); await model.addTurn() }
-        move(Float(count - 1) * 3); await model.recordEnd()
+        for i in 1..<(count - 1) { move(Float(i) * spacing); await model.addTurn() }
+        move(Float(count - 1) * spacing); await model.recordEnd()
         move(0)
     }
     func navigateLastSegment() async {
@@ -521,6 +528,185 @@ final class VisionArrowDemoTests: XCTestCase {
         f.move(1, 0.5); XCTAssertFalse(f.model.isOffRoute)
         await f.model.stopTracking()
     }
+    func testRejoinUsesClampedPointAndScopedFloorForRingAndArrows() async throws {
+        let f = Fixture()
+        await f.record(spacing: 8)
+        let ground = floor(0, width: 1)
+        f.model.apply(.floor(ground.id, ground))
+        await f.model.calibrateFallback(scopes: [(1, 0, 5)], confirmedFlat: true)
+        await f.model.startNavigation()
+        f.move(4.1, 1.2)
+        f.clock.time += 0.6
+        f.model.samplePosition()
+        let target = try XCTUnwrap(f.model.directionTarget)
+        XCTAssertEqual(target.key.kind, .rejoin)
+        XCTAssertEqual(target.point, [4.1, 1.6, 0])
+        XCTAssertEqual(target.distance, 1.2, accuracy: 0.001)
+        let renderer = RouteRenderer()
+        renderer.sync(with: f.model)
+        let ring = try XCTUnwrap(renderer.root.findEntity(named: "rejoinRing"))
+        XCTAssertTrue(ring.isEnabled)
+        XCTAssertEqual(ring.position, [4.1, 0.01, 0])
+        XCTAssertEqual(f.model.activeSegmentIndices(), [1])
+        XCTAssertEqual(f.model.layout.statistics, LayoutStatistics(candidate: 4, placed: 3, visible: 3, fallback: 3, coverage: "partial"))
+        let broadFloor = floor()
+        f.model.apply(.floor(broadFloor.id, broadFloor))
+        XCTAssertEqual(f.model.layout.statistics, LayoutStatistics(candidate: 4, placed: 4, visible: 4, fallback: 0, coverage: "complete"))
+        f.model.apply(.floor(broadFloor.id, nil))
+        f.move(9, 1.2)
+        renderer.sync(with: f.model)
+        XCTAssertFalse(ring.isEnabled)
+        XCTAssertEqual(f.model.directionTarget?.point, [8, 1.6, 0])
+        XCTAssertEqual(f.model.targetIndex, 1)
+        f.move(-2)
+        renderer.sync(with: f.model)
+        XCTAssertEqual(f.model.directionTarget?.point, [0, 1.6, 0])
+        XCTAssertTrue(ring.isEnabled)
+        f.move(1, 0.7)
+        renderer.sync(with: f.model)
+        XCTAssertNil(f.model.directionTarget)
+        XCTAssertFalse(ring.isEnabled)
+        await f.model.stopTracking()
+    }
+
+    func testWaitingClearsOnDepartureAndEndpointLossRestartsDwell() async {
+        let f = Fixture()
+        await f.record()
+        await f.model.startNavigation()
+        let turn = f.model.waypoints[1].id, end = f.model.waypoints[2].id
+        f.source.emit(end, nil, event: .removed)
+        f.move(3, 0.72)
+        XCTAssertEqual(f.model.waitingForNextIndex, 2)
+        f.move(2, 0.8)
+        XCTAssertNil(f.model.waitingForNextIndex)
+        XCTAssertEqual(f.model.navigationBlockReason, .none)
+        f.move(2, 1.3)
+        f.clock.time += 0.6
+        f.model.samplePosition()
+        XCTAssertTrue(f.model.isOffRoute)
+        f.source.emit(turn, nil, event: .removed)
+        XCTAssertFalse(f.model.isOffRoute)
+        XCTAssertNil(f.model.directionTarget)
+        XCTAssertEqual(f.model.layout.statistics.visible, 0)
+        f.clock.time += 2
+        f.source.emit(turn, pose(3))
+        f.model.samplePosition()
+        XCTAssertFalse(f.model.isOffRoute)
+        f.clock.time += 0.6
+        f.model.samplePosition()
+        XCTAssertTrue(f.model.isOffRoute)
+        f.move(3, 0.72)
+        XCTAssertEqual(f.model.waitingForNextIndex, 2)
+        f.source.emit(end, pose(6))
+        f.model.samplePosition()
+        XCTAssertEqual(f.model.targetIndex, 2)
+        await f.model.stopTracking()
+    }
+
+    func testFinalDirectionUsesFixedCandidatesAndHysteresisWithoutGround() async {
+        let f = Fixture()
+        await f.record(spacing: 8)
+        await f.model.startNavigation()
+        f.move(8)
+        f.move(15.45, 0.73)
+        XCTAssertNil(f.model.directionTarget)
+        f.move(15.55, 0.73)
+        XCTAssertEqual(f.model.directionTarget?.key.kind, .destination)
+        XCTAssertEqual(f.model.directionTarget?.distance ?? 0, hypot(0.45, 0.73), accuracy: 0.001)
+        f.move(15.30, 0.73)
+        XCTAssertEqual(f.model.directionTarget?.key.kind, .destination)
+        f.move(15.25, 0.73)
+        XCTAssertNil(f.model.directionTarget)
+        f.move(16, 1.2)
+        f.clock.time += 0.6
+        f.model.samplePosition()
+        XCTAssertEqual(f.model.directionTarget?.key.kind, .rejoin)
+        f.move(16, 0.65)
+        XCTAssertEqual(f.model.directionTarget?.key.kind, .destination)
+        f.move(16, 0.54)
+        XCTAssertEqual(f.model.phase, .arrived)
+        XCTAssertNil(f.model.directionTarget)
+        await f.model.stopTracking()
+    }
+
+    func testRawPlaneFilteringAndCornerDiagnostics() async throws {
+        let f = Fixture()
+        await f.record()
+        await f.model.startNavigation()
+        let surface = floor()
+        let raw = PlaneObservation(id: surface.id, event: .updated, timestamp: 23.5, alignment: "horizontal",
+                                   classification: "table", extent: surface)
+        let tick = f.model.renderTick
+        f.model.apply(.floor(raw, accepted: nil))
+        XCTAssertEqual(f.model.renderTick, tick)
+        f.model.apply(.floor(surface.id, surface))
+        XCTAssertGreaterThan(f.model.layout.statistics.visible, 0)
+        f.model.apply(.floor(raw, accepted: nil))
+        XCTAssertEqual(f.model.floorPlaneCount, 0)
+        XCTAssertEqual(f.model.layout.statistics.visible, 0)
+        f.move(1, 1.2)
+        f.clock.time += 0.6
+        for _ in 0..<3 { f.model.samplePosition() }
+        let routeID = try XCTUnwrap(f.model.routeID)
+        await f.model.stopTracking()
+        await f.model.exportLogs(routeID: routeID)
+        let url = try XCTUnwrap(f.model.exportURL)
+        struct Export: Decodable { let events: [NavigationLogEvent] }
+        let rows = try JSONDecoder().decode(Export.self, from: Data(contentsOf: url)).events
+        let rejected = rows.filter { $0.event == "floorUpdated" && $0.fields["classification"] == "table" }
+        XCTAssertEqual(rejected.count, 2)
+        let plane = try XCTUnwrap(rejected.first)
+        XCTAssertEqual(plane.pose, surface.transform.values)
+        XCTAssertEqual(plane.fields["event"], "updated")
+        XCTAssertEqual(plane.fields["sourceTimestamp"], "23.5")
+        XCTAssertEqual(plane.fields["available"], "false")
+        XCTAssertEqual(plane.fields["width"], String(surface.width))
+        let entered = rows.filter { $0.event == "offRouteEntered" }
+        XCTAssertEqual(entered.count, 1)
+        let entry = try XCTUnwrap(entered.first)
+        XCTAssertEqual(entry.fields["target"], "1")
+        XCTAssertEqual(entry.fields["nextState"], "available")
+        XCTAssertEqual(entry.fields["nextLength"], "3.0")
+        XCTAssertEqual(entry.fields["nextProj"], "-2.0")
+        XCTAssertEqual(entry.fields["segmentDist"], "1.2")
+        XCTAssertTrue(rows.contains { $0.event == "deviceSample" && $0.testRunID == entry.testRunID &&
+            $0.fields["nextDist"] == entry.fields["nextDist"] })
+    }
+
+    func testPanelBearingSidePitchRearHysteresisAndPoseLoss() throws {
+        let direction = PanelDirection()
+        func update(_ degrees: Float, horizontal: Float = 1) {
+            var device = pose(0)
+            device.columns.2 = [0, sqrt(max(0, 1 - horizontal * horizontal)), horizontal, 0]
+            let radians = degrees * .pi / 180
+            let target = DirectionTarget(key: .init(kind: .rejoin, segment: 1, epoch: 1),
+                point: [sin(radians), 1.6, -cos(radians)], distance: 1)
+            direction.update(pose: device, target: target)
+        }
+        for angle: Float in [-90, 0, 90] {
+            update(angle)
+            XCTAssertEqual(try XCTUnwrap(direction.angle), Double(angle), accuracy: 0.001)
+        }
+        update(-140)
+        XCTAssertTrue(direction.needsTurn)
+        update(125)
+        XCTAssertTrue(direction.needsTurn)
+        update(115)
+        XCTAssertFalse(direction.needsTurn)
+        update(150, horizontal: 0.20)
+        XCTAssertTrue(direction.needsTurn)
+        update(150, horizontal: 0.17)
+        XCTAssertNil(direction.angle)
+        XCTAssertFalse(direction.needsTurn)
+        update(150, horizontal: 0.22)
+        XCTAssertNil(direction.angle)
+        update(150, horizontal: 0.25)
+        XCTAssertTrue(direction.needsTurn)
+        direction.update(pose: nil, target: .init(key: .init(kind: .rejoin, segment: 1, epoch: 1),
+                                                    point: [0, 1.6, 1], distance: 1))
+        XCTAssertNil(direction.angle)
+        XCTAssertFalse(direction.needsTurn)
+    }
     func testProviderAndAuthorizationFailuresPause() async {
         for input in [TrackingInput.provider(world: true, running: false, description: "error"), .authorization(allowed: false, description: "denied")] {
             let f = Fixture(); await f.record(); await f.model.startNavigation()
@@ -602,6 +788,60 @@ final class VisionArrowDemoTests: XCTestCase {
         await first.model.stopTracking()
         let f = Fixture(root: first.root); await f.start(); await f.model.loadRoute(id)
         f.source.emit(points[0].id, pose(0)); f.source.emit(points[1].id, pose(30))
+        XCTAssertFalse(f.model.canStartNavigation)
+        XCTAssertTrue(f.model.localizationStatus?.contains("偏差过大") == true)
+        f.source.emit(points[1].id, pose(3.25))
+        XCTAssertTrue(f.model.canStartNavigation)
+        await f.model.stopTracking()
+    }
+    func testReloadAfterCoordinateLossUsesNewSessionAndGuidesToStartWithoutFloor() async throws {
+        let f = Fixture()
+        await f.record()
+        let id = await f.save()
+        let points = f.model.waypoints
+        f.model.markAnomaly()
+        f.source.emit(points[0].id, pose(100))
+        f.source.emit(points[1].id, pose(103))
+        f.source.restoreOnStart = true
+        f.source.device = pose(1.6)
+        await f.model.loadRoute(id)
+        f.model.samplePosition()
+        XCTAssertEqual(f.source.starts, 2)
+        XCTAssertEqual(f.model.candidatePosition(0), [0, 1.6, 0])
+        XCTAssertTrue(f.source.removed.isEmpty)
+        XCTAssertFalse(f.model.canStartNavigation)
+        let direction = try XCTUnwrap(f.model.directionTarget)
+        XCTAssertEqual(direction.key.kind, .start)
+        XCTAssertEqual(direction.distance, 1.6, accuracy: 0.001)
+        XCTAssertEqual(f.model.floorPlaneCount, 0)
+        f.move(0.7)
+        XCTAssertNil(f.model.directionTarget)
+        XCTAssertTrue(f.model.canStartNavigation)
+        await f.model.stopTracking()
+    }
+    func testNoMatchingAnchorsReconnectsOnlyOnceAfterThreeSeconds() async throws {
+        let f = Fixture()
+        await f.record()
+        let id = await f.save()
+        await f.model.stopTracking()
+        await f.start()
+        await f.model.loadRoute(id)
+        XCTAssertTrue(f.model.statusText.contains("P1、P2"))
+        XCTAssertTrue(f.model.statusText.contains("0/3"))
+        f.clock.time += 2.9
+        f.model.samplePosition()
+        XCTAssertEqual(f.source.starts, 2)
+        f.clock.time += 0.2
+        f.model.samplePosition()
+        for _ in 0..<100 {
+            if f.source.starts >= 3 && !f.model.isBusy { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(f.source.starts, 3)
+        f.clock.time += 5
+        f.model.samplePosition()
+        await f.model.flushLogs()
+        XCTAssertEqual(f.source.starts, 3)
         XCTAssertFalse(f.model.canStartNavigation)
         await f.model.stopTracking()
     }
@@ -775,6 +1015,57 @@ final class VisionArrowDemoTests: XCTestCase {
         XCTAssertEqual(layout.statistics.visible, 10)
         XCTAssertEqual(layout.statistics.missing, 2)
         XCTAssertEqual(layout.statistics.coverage, "partial")
+    }
+    func testBridgesTwoNearLevelSamplesEvenWhenFirstNeighborIsBehindDisplayWindow() throws {
+        let segment = scope()
+        let layout = RouteLayout.make(current: segment, next: nil, device: [1.5, 1.6, 0],
+            floors: [floor(0.5, width: 1.5), floor(5.5, width: 5.4, height: 0.06)],
+            fallback: nil, clearance: 0.01, navigating: true, configuration: .init())
+        let bridged = layout.placements.filter { $0.ground.source == .bridged }
+        XCTAssertEqual(layout.statistics.bridged, 2)
+        XCTAssertEqual(layout.statistics.coverage, "complete")
+        XCTAssertEqual(try XCTUnwrap(bridged.first).position.y, 0.03, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(bridged.last).position.y, 0.05, accuracy: 0.001)
+    }
+    func testEdgeToleranceIsUsedOnlyWhenStrictFloorIsMissing() throws {
+        let segment = scope(b: [1, 1.6, 0])
+        let nearEdge = floor(0, width: 0.5)
+        let strict = floor(0.5, width: 1, height: 0.03)
+        let one = RouteLayout.make(current: segment, next: nil, device: segment.a, floors: [nearEdge],
+            fallback: nil, clearance: 0.01, navigating: true, configuration: .init())
+        XCTAssertEqual(one.statistics.edge, 1)
+        XCTAssertEqual(one.statistics.placed, 1)
+        let both = RouteLayout.make(current: segment, next: nil, device: segment.a, floors: [nearEdge, strict],
+            fallback: nil, clearance: 0.01, navigating: true, configuration: .init())
+        XCTAssertEqual(both.statistics.edge, 0)
+        XCTAssertEqual(try XCTUnwrap(both.placements.first).ground.planeID, strict.id)
+    }
+    func testFlatRouteRejectsHigherOverlappingPlaneButStepKeepsItsHeight() throws {
+        let flat = scope()
+        let low = floor(3.25, width: 8.6)
+        let upper = floor(7.5, width: 3, height: 0.30)
+        let layout = RouteLayout.make(current: flat, next: nil, device: flat.a, floors: [low, upper],
+            fallback: nil, clearance: 0.01, navigating: true, configuration: .init())
+        let last = try XCTUnwrap(layout.placements.last)
+        XCTAssertEqual(last.ground.planeID, low.id)
+        XCTAssertEqual(last.position.y, 0.01, accuracy: 0.001)
+        let ground = try XCTUnwrap(layout.groundBySegment[flat.index])
+        let terminal = try XCTUnwrap(ground.match(at: flat.b, strict: ground.strictFloor(at: flat.b)))
+        XCTAssertEqual(terminal.source, .extended)
+        XCTAssertEqual(terminal.height, 0, accuracy: 0.001)
+        XCTAssertNil(ground.match(at: [10, 1.6, 0], strict: nil))
+
+        let step = scope(b: [8, 1.9, 0])
+        let split = RouteLayout.make(current: step, next: nil, device: step.a,
+            floors: [floor(0.5, width: 1.5), floor(5.5, width: 5.4, height: 0.30)],
+            fallback: nil, clearance: 0.01, navigating: true, configuration: .init())
+        XCTAssertEqual(split.statistics.bridged, 0)
+        XCTAssertEqual(split.statistics.extended, 0)
+        XCTAssertEqual(split.statistics.coverage, "partial")
+        let stepGround = try XCTUnwrap(split.groundBySegment[step.index])
+        let high = try XCTUnwrap(stepGround.match(at: step.b, strict: stepGround.strictFloor(at: step.b)))
+        XCTAssertEqual(high.source, .detected)
+        XCTAssertEqual(high.height, 0.30, accuracy: 0.001)
     }
     func testFallbackOnlyCoversSelectedSegmentRange() async {
         let s = scope()

@@ -117,19 +117,20 @@ struct ControlWindow: View {
     }
 }
 
-/// Compact primary actions, without a scroll container or reserved empty space.
 struct MarkerPanel: View {
     @ObservedObject var route: RouteModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(route.phase == .navigating ? "导航中" : "路线标记").font(.subheadline.weight(.semibold))
+                Text(route.isOffRoute ? "已偏航" : (route.phase == .navigating ? "导航中" : "路线标记"))
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text(route.phase == .navigating ? "前往第 \(route.targetIndex + 1) 个路点" : "\(route.waypoints.count) 个点")
-                    .font(.subheadline).foregroundStyle(route.phase == .navigating ? .primary : .secondary)
+                if route.phase != .navigating {
+                    Text("\(route.waypoints.count) 个点").font(.subheadline).foregroundStyle(.secondary)
+                }
             }
-            // Keep actions above changing messages so messages do not push buttons down.
+            if route.phase == .navigating || route.phase == .returning { navigationGuidance }
             VStack(spacing: 6) {
                 switch route.phase {
                 case .idle:
@@ -158,12 +159,14 @@ struct MarkerPanel: View {
                 }
             }
             .disabled(route.isBusy || route.panelAction != nil)
-            Text(route.statusText)
-                .font(.caption).foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            if let message = route.panelAction == nil ? (route.message ?? route.panelActionFeedback) : route.panelActionFeedback,
-               !message.isEmpty {
+            if route.phase != .navigating && route.phase != .returning {
+                Text(route.statusText).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            let message = route.panelAction == nil ? (route.message ?? route.panelActionFeedback) : route.panelActionFeedback
+            if route.phase == .navigating {
+                Text(message ?? " ").font(.caption2).foregroundStyle(.secondary).lineLimit(2, reservesSpace: true)
+            } else if let message, !message.isEmpty {
                 Text(message).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
             }
             panelActions
@@ -173,6 +176,39 @@ struct MarkerPanel: View {
         .padding(12)
         .frame(width: route.phase == .navigating ? 260 : 280)
         .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder private var navigationGuidance: some View {
+        if let target = route.directionTarget {
+            DirectionGuidance(target: target, direction: route.panelDirection)
+                .task(id: target.key) { await route.followDirection(target.key) }
+        } else if route.phase == .returning {
+            Text(route.statusText).font(.caption).foregroundStyle(.secondary)
+                .lineLimit(3).frame(height: 46, alignment: .topLeading)
+        } else {
+            VStack(alignment: .leading, spacing: 2) {
+                Group {
+                    if route.navigationBlockReason == .none {
+                        Text("前往第 \(route.targetIndex + 1) 个路点")
+                    } else {
+                        Text(route.waitingForNextIndex == nil ? "等待定位" : "等待下一段定位")
+                    }
+                }
+                .frame(height: 26)
+                Text(navigationHint).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(2).frame(height: 36, alignment: .topLeading)
+            }
+        }
+    }
+
+    private var navigationHint: String {
+        if route.waitingForNextIndex != nil { return "" }
+        if route.navigationBlockReason != .none { return route.statusText }
+        switch route.layout.statistics.coverage {
+        case "unavailable": return "当前区域无可用地面高度"
+        case "partial": return "部分区域地面未识别"
+        default: return ""
+        }
     }
 
     @ViewBuilder private var panelActions: some View {
@@ -220,6 +256,33 @@ struct MarkerPanel: View {
                 .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
         }
         .disabled(!enabled)
+    }
+}
+
+private struct DirectionGuidance: View {
+    let target: DirectionTarget
+    @ObservedObject var direction: PanelDirection
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up")
+                    .rotationEffect(.degrees(direction.angle ?? 0))
+                    .opacity(direction.angle == nil ? 0 : 1)
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+                Text("\(target.key.kind.rawValue) · \(target.distance.formatted(.number.precision(.fractionLength(1...2)))) 米")
+                    .monospacedDigit()
+            }
+            .frame(height: 26)
+            if target.key.kind == .start {
+                Text("请先确认周围通道").font(.caption).foregroundStyle(.secondary)
+                    .frame(height: 18, alignment: .topLeading)
+            } else {
+                Text(target.key.kind == .rejoin ? (direction.needsTurn ? "请转身查看路线" : "请先确认周围通道") : "")
+                    .font(.caption).foregroundStyle(.secondary).frame(height: 36, alignment: .topLeading)
+            }
+        }
     }
 }
 
@@ -333,9 +396,6 @@ struct RouteControls: View {
             if route.canSave { Button("保存路线") { clearAfterSave = false; showSave = true } }
             if route.savedDefinition != nil {
                 Text("路线恢复：\(route.loadState.message)").font(.caption)
-                if route.loadState == .localizing || route.loadState == .unresolved, !route.missingStartPoints.isEmpty {
-                    Text("等待定位：\(route.missingStartPoints)").font(.caption)
-                }
                 if route.isImmersivePresented { Button("重新定位") { Task { await route.relocalize() } } }
             }
             if !route.waypoints.isEmpty {
@@ -363,6 +423,7 @@ struct RouteControls: View {
                     Text("追踪路点 \(route.trackedWaypointCount)/\(route.waypoints.count) · 当前段 \(route.localSegmentStatus() ? "可用" : "待验证")")
                     Text("地面 \(route.floorPlaneCount) · \(route.layout.statistics.coverage)")
                     Text("箭头 候选 \(route.layout.statistics.candidate) / 放置 \(route.layout.statistics.placed) / 可见 \(route.layout.statistics.visible) / 备用 \(route.layout.statistics.fallback)")
+                    Text("桥接 \(route.layout.statistics.bridged) / 边缘 \(route.layout.statistics.edge) / 末端延用 \(route.layout.statistics.extended)")
                     Text("全局暂停：\(route.navigationBlockReason.rawValue)")
                     if route.layout.previewUnavailable { Text("下一段尚未定位，预览暂停") }
                     Text("第 \(route.trialNumber) 次 · 丢弃日志 \(route.droppedEventCount)")
