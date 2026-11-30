@@ -15,13 +15,21 @@ struct SavedRoute: Codable, Identifiable, Equatable {
     var waypoints: [SavedWaypoint]
     var segmentLengths: [Float]
     var trialNumber = 0
+    var segmentKinds: [SegmentKind]?
+    var segmentThreeDLengths: [Float]?
 
     func validate() throws {
         guard schemaVersion == 1, definitionVersion > 0, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               waypoints.count >= 3, waypoints.first?.kind == .start, waypoints.last?.kind == .end,
               waypoints.dropFirst().dropLast().allSatisfy({ $0.kind == .turn }),
               Set(waypoints.map(\.id)).count == waypoints.count, segmentLengths.count == waypoints.count - 1,
-              segmentLengths.allSatisfy({ $0.isFinite && $0 >= 0.5 }), trialNumber >= 0 else { throw RouteStoreError.invalidDefinition }
+              segmentLengths.allSatisfy({ $0.isFinite && $0 >= 0.5 }), trialNumber >= 0,
+              segmentKinds.map({ $0.count == segmentLengths.count }) ?? true else { throw RouteStoreError.invalidDefinition }
+        if let segmentThreeDLengths {
+            guard segmentThreeDLengths.count == segmentLengths.count,
+                  zip(segmentThreeDLengths, segmentLengths).allSatisfy({ $0.isFinite && $0 + 0.001 >= $1 })
+            else { throw RouteStoreError.invalidDefinition }
+        }
     }
 }
 

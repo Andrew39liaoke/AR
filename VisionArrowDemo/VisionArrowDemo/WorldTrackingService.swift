@@ -1,5 +1,6 @@
 import ARKit
 import Foundation
+import Metal
 import QuartzCore
 import simd
 
@@ -16,6 +17,10 @@ final class WorldTrackingService: TrackingSource {
     var isRunning: Bool { provider?.state == .running }
 
     func start() async throws {
+        try await start(includeMesh: SceneReconstructionProvider.isSupported)
+    }
+
+    private func start(includeMesh: Bool, meshUnavailable: String = "场景网格不受支持") async throws {
         stop()
         guard WorldTrackingProvider.isSupported else { throw TrackingError.unsupported }
         generation += 1
@@ -23,6 +28,7 @@ final class WorldTrackingService: TrackingSource {
         let session = ARKitSession()
         let world = WorldTrackingProvider()
         let planes = PlaneDetectionProvider.isSupported ? PlaneDetectionProvider(alignments: [.horizontal]) : nil
+        let mesh = includeMesh ? SceneReconstructionProvider(modes: [.classification]) : nil
         self.session = session
         provider = world
         planeProvider = planes
@@ -43,12 +49,15 @@ final class WorldTrackingService: TrackingSource {
                     guard let self, !Task.isCancelled, token == self.generation else { return }
                     let anchor = update.anchor
                     let isFloor: Bool
+                    let isStairs: Bool
                     let classification: String
                     if #available(visionOS 26.0, *) {
                         isFloor = anchor.surfaceClassification == .floor
+                        isStairs = anchor.surfaceClassification == .stairs
                         classification = String(describing: anchor.surfaceClassification)
                     } else {
                         isFloor = anchor.classification == .floor
+                        isStairs = false
                         classification = String(describing: anchor.classification)
                     }
                     let event: ObservationEvent
@@ -58,14 +67,19 @@ final class WorldTrackingService: TrackingSource {
                         let extent = anchor.geometry.extent
                         rawExtent = FloorSurface(id: anchor.id,
                             transform: anchor.originFromAnchorTransform * extent.anchorFromExtentTransform,
-                            width: extent.width, depth: extent.height, sourceTimestamp: update.timestamp)
+                            width: extent.width, depth: extent.height, sourceTimestamp: update.timestamp, isStairs: isStairs)
                     }
                     let observation = PlaneObservation(id: anchor.id, event: event, timestamp: update.timestamp,
                         alignment: String(describing: anchor.alignment), classification: classification, extent: rawExtent)
-                    self.onInput?(.floor(observation, accepted: anchor.alignment == .horizontal && isFloor ? rawExtent : nil))
+                    self.onInput?(.floor(observation, accepted: anchor.alignment == .horizontal && (isFloor || isStairs) ? rawExtent : nil))
                 }
             })
         } else { onInput?(.provider(world: false, running: false, description: "地面检测不受支持")) }
+        if let mesh {
+            subscribe(to: mesh, generation: token)
+        } else {
+            onInput?(.meshProvider(running: false, description: meshUnavailable))
+        }
         tasks.append(Task { [weak self] in
             for await event in session.events {
                 guard let self, !Task.isCancelled, token == self.generation else { return }
@@ -76,8 +90,13 @@ final class WorldTrackingService: TrackingSource {
                     }
                 case .dataProviderStateChanged(let providers, let state, let error):
                     for changed in providers {
-                        self.onInput?(.provider(world: changed is WorldTrackingProvider, running: state == .running,
-                            description: "\(state)\(error.map { ": \($0.localizedDescription)" } ?? "")"))
+                        let description = "\(state)\(error.map { ": \($0.localizedDescription)" } ?? "")"
+                        if changed is SceneReconstructionProvider {
+                            self.onInput?(.meshProvider(running: state == .running, description: description))
+                        } else {
+                            self.onInput?(.provider(world: changed is WorldTrackingProvider, running: state == .running,
+                                                    description: description))
+                        }
                     }
                 @unknown default: break
                 }
@@ -85,12 +104,44 @@ final class WorldTrackingService: TrackingSource {
         })
         var providers: [any DataProvider] = [world]
         if let planes { providers.append(planes) }
+        if let mesh { providers.append(mesh) }
         do { try await session.run(providers) }
         catch {
-            if generation == token { stop() }
+            guard generation == token, !Task.isCancelled else { throw CancellationError() }
+            if mesh != nil {
+                try await start(includeMesh: false, meshUnavailable: "场景网格启动失败")
+                return
+            }
+            stop()
             throw error
         }
         guard token == generation else { throw CancellationError() }
+    }
+
+    private func subscribe(to mesh: SceneReconstructionProvider, generation token: Int) {
+        tasks.append(Task { [weak self] in
+            var lastUpdate: [UUID: TimeInterval] = [:]
+            for await update in mesh.anchorUpdates {
+                guard let self, !Task.isCancelled, token == self.generation else { return }
+                let anchor = update.anchor
+                if update.event == .removed {
+                    lastUpdate.removeValue(forKey: anchor.id)
+                    self.onInput?(.mesh(anchor.id, nil))
+                    continue
+                }
+                if let previous = lastUpdate[anchor.id], update.timestamp - previous < 0.25 { continue }
+                if let device = self.devicePosition(),
+                   horizontalDistance(device, anchor.originFromAnchorTransform.translation) > 7.5 {
+                    if lastUpdate.removeValue(forKey: anchor.id) != nil { self.onInput?(.mesh(anchor.id, nil)) }
+                    continue
+                }
+                lastUpdate[anchor.id] = update.timestamp
+                let chunk = await Task.detached(priority: .utility) { MeshGeometryReader.read(anchor) }.value
+                guard !Task.isCancelled, token == self.generation else { return }
+                guard mesh.state == .running else { continue }
+                self.onInput?(.mesh(anchor.id, chunk))
+            }
+        })
     }
 
     func sample() -> DeviceTrackingSample {
@@ -125,6 +176,69 @@ final class WorldTrackingService: TrackingSource {
         provider = nil
         planeProvider = nil
         prepared.removeAll()
+    }
+}
+
+private enum MeshGeometryReader {
+    static func read(_ anchor: MeshAnchor) -> MeshPatchChunk? {
+        let geometry = anchor.geometry
+        let transform = anchor.originFromAnchorTransform
+        let vertices = geometry.vertices
+        let faces = geometry.faces
+        guard transform.isFinite, vertices.format == .float3, valid(vertices, width: 12),
+              faces.primitive == .triangle, faces.buffer.storageMode != .private,
+              [2, 4].contains(faces.bytesPerIndex),
+              faces.count <= faces.buffer.length / (3 * faces.bytesPerIndex) else { return nil }
+        let positions = (0..<vertices.count).map { index -> SIMD3<Float> in
+            let position = vector(vertices, at: index)
+            let world = transform * SIMD4(position, 1)
+            return SIMD3(world.x, world.y, world.z)
+        }
+        let normals = geometry.normals
+        let hasNormals = normals.format == .float3 && normals.count == vertices.count && valid(normals, width: 12)
+        let classifications = geometry.classifications.flatMap {
+            valid($0, width: 1) && $0.count == faces.count ? $0 : nil
+        }
+        let indices = faces.buffer.contents()
+        let bytes = faces.bytesPerIndex
+        func vertexIndex(_ index: Int) -> Int {
+            let offset = index * bytes
+            return bytes == 2 ? Int(indices.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+                : Int(indices.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+        }
+        var triangles: [WalkableTriangle] = []
+        for index in 0..<faces.count {
+            if let classifications {
+                let raw = classifications.buffer.contents().loadUnaligned(
+                    fromByteOffset: classifications.offset + index * classifications.stride, as: UInt8.self)
+                // ARKit's .none, .floor and .stairs classifications.
+                guard raw == 0 || raw == 2 || raw == 8 else { continue }
+            }
+            let a = vertexIndex(index * 3), b = vertexIndex(index * 3 + 1), c = vertexIndex(index * 3 + 2)
+            guard positions.indices.contains(a), positions.indices.contains(b), positions.indices.contains(c) else { continue }
+            var outward: SIMD3<Float>?
+            if hasNormals {
+                let normal = vector(normals, at: a) + vector(normals, at: b) + vector(normals, at: c)
+                let world = transform * SIMD4(normal, 0)
+                outward = SIMD3(world.x, world.y, world.z)
+            }
+            if let triangle = WalkableTriangle(positions[a], positions[b], positions[c], outwardNormal: outward) {
+                triangles.append(triangle)
+            }
+        }
+        return MeshPatchChunk(id: anchor.id, center: transform.translation, triangles: triangles)
+    }
+
+    private static func valid(_ source: GeometrySource, width: Int) -> Bool {
+        guard source.buffer.storageMode != .private, source.count > 0, source.offset >= 0, source.stride >= width,
+              source.offset <= source.buffer.length - width else { return false }
+        return source.count - 1 <= (source.buffer.length - width - source.offset) / source.stride
+    }
+
+    private static func vector(_ source: GeometrySource, at index: Int) -> SIMD3<Float> {
+        let buffer = source.buffer.contents().advanced(by: source.offset + index * source.stride)
+        return SIMD3(buffer.loadUnaligned(as: Float.self), buffer.loadUnaligned(fromByteOffset: 4, as: Float.self),
+                     buffer.loadUnaligned(fromByteOffset: 8, as: Float.self))
     }
 }
 

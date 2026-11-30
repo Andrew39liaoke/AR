@@ -18,6 +18,12 @@ private func floor(_ x: Float = 8, width: Float = 50, height: Float = 0, id: UUI
     FloorSurface(id: id, transform: pose(x, y: height), width: width, depth: 20)
 }
 
+private func meshStrip(from start: Float, to end: Float, low: Float, high: Float) -> [WalkableTriangle] {
+    let a = SIMD3<Float>(start, low, -0.50), b = SIMD3<Float>(start, low, 0.50)
+    let c = SIMD3<Float>(end, high, 0.50), d = SIMD3<Float>(end, high, -0.50)
+    return [WalkableTriangle(a, b, c), WalkableTriangle(a, c, d)].compactMap { $0 }
+}
+
 @MainActor private final class FakeTracking: TrackingSource {
     var onInput: ((TrackingInput) -> Void)?
     var isRunning = false
@@ -61,16 +67,20 @@ private func floor(_ x: Float = 8, width: Float = 50, height: Float = 0, id: UUI
     let model: RouteModel
     let store: RouteStore
     let recorder: NavigationTestRecorder
-    init(root: URL? = nil) {
+    init(root: URL? = nil, configuration: NavigationConfiguration = .init()) {
         self.root = root ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         store = RouteStore(root: self.root.appendingPathComponent("SavedRoutes"))
         recorder = NavigationTestRecorder(root: self.root.appendingPathComponent("NavigationTests"))
         let clock = clock
-        var config = NavigationConfiguration(); config.calibrationWindow = 0
+        var config = configuration; config.calibrationWindow = 0
         model = RouteModel(tracking: source, store: store, recorder: recorder, now: { clock.time }, automaticSampling: false, configuration: config)
     }
     func start() async { await model.startTracking(); model.samplePosition() }
-    func move(_ x: Float, _ z: Float = 0) { source.device = pose(x, z); clock.time += 0.1; model.samplePosition() }
+    func move(_ x: Float, _ z: Float = 0, y: Float = 1.6) {
+        source.device = pose(x, z, y: y)
+        clock.time += 0.1
+        model.samplePosition()
+    }
     func record(count: Int = 3, spacing: Float = 3) async {
         await start(); await model.chooseMode(.custom); await model.beginMarking(); await model.recordStart()
         for i in 1..<(count - 1) { move(Float(i) * spacing); await model.addTurn() }
@@ -1112,5 +1122,141 @@ final class VisionArrowDemoTests: XCTestCase {
         f.source.device = nil; f.model.samplePosition(); renderer.sync(with: f.model)
         XCTAssertEqual(renderer.enabledArrowCount, 0)
         await f.model.stopTracking()
+    }
+
+    func testMeshPlacesOneCenteredArrowOnEachUnevenTreadInBothDirections() throws {
+        var index = WalkableMeshIndex()
+        var x: Float = 0
+        var centers: [Float] = []
+        var triangles: [WalkableTriangle] = []
+        for step in 0..<10 {
+            let depth: Float = step.isMultiple(of: 2) ? 0.26 : 0.32
+            let height = Float(step + 1) * 0.16
+            centers.append(x + depth / 2)
+            triangles += meshStrip(from: x, to: x + depth, low: height, high: height)
+            x += depth
+        }
+        triangles += meshStrip(from: 0, to: x, low: -0.60, high: -0.60)
+        let id = UUID()
+        index.update(id, with: MeshPatchChunk(id: id, center: [x / 2, 0, 0], triangles: triangles))
+        let a = SIMD3<Float>(0, 1.60, 0), b = SIMD3<Float>(x, 3.20, 0)
+        for (segment, expected) in [(scope(a: a, b: b), centers), (scope(a: b, b: a), centers.reversed().map { $0 })] {
+            let layout = RouteLayout.make(current: segment, next: nil, device: segment.a, floors: [], fallback: nil,
+                clearance: 0.01, navigating: true, configuration: .device, mesh: index)
+            XCTAssertEqual(layout.placements.count, 10)
+            XCTAssertEqual(layout.statistics.coverage, "complete")
+            for (arrow, center) in zip(layout.placements, expected) {
+                XCTAssertEqual(arrow.position.x, center, accuracy: 0.05)
+                XCTAssertEqual(arrow.scale, 0.72, accuracy: 0.001)
+                XCTAssertEqual(arrow.ground.source, .mesh)
+                XCTAssertGreaterThan(arrow.position.y, 0)
+            }
+        }
+        index.update(id, with: nil)
+        XCTAssertEqual(index.triangleCount, 0)
+        XCTAssertNil(index.surface(at: [1, 2.1, 0], eyeHeight: 1.6))
+    }
+
+    func testStairEyeHeightComesFromLandingsAndFlatLayoutRejectsStairExtent() throws {
+        let segment = scope(b: [3, 3.2, 0])
+        let low = floor(0, width: 0.6)
+        let high = floor(3, width: 0.6, height: 1.60)
+        let mid = floor(1.5, width: 0.8, height: 1.45)
+        let ground = SegmentGround(scope: segment, device: [1.5, 2.35, 0], floors: [low, high, mid],
+                                   fallback: nil, configuration: .device)
+        XCTAssertEqual(try XCTUnwrap(ground.expectedEyeHeight), 1.60, accuracy: 0.001)
+        var stairExtent = floor(2, width: 10, height: 0.35)
+        stairExtent.isStairs = true
+        let flat = scope(b: [4, 1.6, 0])
+        let layout = RouteLayout.make(current: flat, next: nil, device: flat.a, floors: [stairExtent], fallback: nil,
+                                      clearance: 0.01, navigating: true, configuration: .device)
+        XCTAssertTrue(layout.placements.isEmpty)
+    }
+
+    func testMissingStairPreviewDoesNotMarkCurrentPlatformIncomplete() {
+        let platform = scope(b: [1.2, 1.6, 0])
+        let stairs = scope(2, a: platform.b, b: [4.2, 3.2, 0])
+        let layout = RouteLayout.make(current: platform, next: stairs, device: platform.a,
+            floors: [floor(0.6, width: 1.2)], fallback: nil, clearance: 0.01, navigating: true, configuration: .device)
+        XCTAssertEqual(layout.currentCoverage, "complete")
+        XCTAssertEqual(layout.statistics.coverage, "partial")
+        XCTAssertEqual(layout.placements.map(\.segment), [1, 1])
+    }
+
+    func testRampInterpolatesLargeTrianglesAndHasNoRollOnStraightRamp() throws {
+        let segment = scope(b: [4, 2.0, 0])
+        XCTAssertEqual(segment.kind, .ramp)
+        var index = WalkableMeshIndex()
+        let id = UUID()
+        index.update(id, with: .init(id: id, center: [2, 0, 0], triangles: meshStrip(from: 0, to: 4, low: 0, high: 0.40)))
+        let layout = RouteLayout.make(current: segment, next: nil, device: segment.a, floors: [], fallback: nil,
+                                      clearance: 0.01, navigating: true, configuration: .device, mesh: index)
+        XCTAssertGreaterThan(layout.placements.count, 4)
+        for arrow in layout.placements {
+            let normal = try XCTUnwrap(arrow.surfaceNormal)
+            XCTAssertEqual(arrow.position.y, 0.10 * arrow.position.x + 0.01, accuracy: 0.001)
+            XCTAssertGreaterThan(arrow.direction.y, 0)
+            XCTAssertEqual(arrow.direction.z, 0, accuracy: 0.001)
+            XCTAssertEqual(simd_dot(arrow.direction, normal), 0, accuracy: 0.001)
+        }
+    }
+
+    func testDeviceStairRouteSupportsTightLandingAndRejectsArrivalFromBelow() async throws {
+        let f = Fixture(configuration: .device)
+        await f.start()
+        await f.model.chooseMode(.custom)
+        await f.model.beginMarking()
+        await f.model.recordStart()
+        f.move(3); await f.model.addTurn()
+        f.move(6, y: 3.2); await f.model.addTurn()
+        f.move(6, 0.70, y: 3.2); await f.model.addTurn()
+        f.move(3, 0.70, y: 4.8); await f.model.addTurn()
+        f.move(0, 0.70, y: 4.8); await f.model.recordEnd()
+        XCTAssertEqual(f.model.waypoints.count, 6)
+        XCTAssertFalse(f.model.canStartNavigation)
+        let id = await f.save()
+        let saved = try await f.store.load(id)
+        XCTAssertEqual(saved.segmentKinds, [.flat, .stairsUp, .flat, .stairsUp, .flat])
+        XCTAssertGreaterThan(try XCTUnwrap(saved.segmentThreeDLengths?[1]), 3)
+
+        f.move(0)
+        await f.model.startNavigation()
+        f.move(3)
+        XCTAssertEqual(f.model.directionTarget?.key.kind, .stairPlatform)
+        let meshID = UUID()
+        let treads = (0..<10).flatMap { index in
+            let start = 3 + Float(index) * 0.30, height = Float(index + 1) * 0.16
+            return meshStrip(from: start, to: start + 0.30, low: height, high: height)
+        }
+        f.model.apply(.mesh(meshID, .init(id: meshID, center: [4.5, 0, 0], triangles: treads)))
+        XCTAssertNil(f.model.directionTarget)
+        XCTAssertGreaterThan(f.model.layout.placements.filter { $0.ground.source == .mesh }.count, 0)
+        f.model.apply(.meshProvider(running: false, description: "test"))
+        XCTAssertEqual(f.model.directionTarget?.key.kind, .stairPlatform)
+        f.move(4.5, y: 2.4)
+        XCTAssertEqual(f.model.verticalGuidance?.hint, "到平台后折返继续上楼。")
+        f.move(6, y: 3.2)
+        f.move(6, 0.70, y: 3.2)
+        f.move(3, 0.70, y: 4.8)
+        XCTAssertEqual(f.model.targetIndex, 5)
+        f.move(0, 0.70)
+        f.clock.time += 0.6
+        f.model.samplePosition()
+        XCTAssertEqual(f.model.phase, .navigating)
+        XCTAssertTrue(f.model.isVerticalOffRoute)
+        XCTAssertTrue(f.model.layout.placements.isEmpty)
+        f.move(0, 0.70, y: 4.8)
+        XCTAssertEqual(f.model.phase, .arrived)
+    }
+
+    func testLegacyRouteWithoutStairMetadataCanStillLoad() throws {
+        let old = SavedRoute(id: UUID(), name: "旧路线", startDescription: "", createdAt: Date(),
+            waypoints: [.init(id: UUID(), kind: .start), .init(id: UUID(), kind: .turn), .init(id: UUID(), kind: .end)],
+            segmentLengths: [2, 3])
+        let data = try JSONEncoder().encode(old)
+        let route = try JSONDecoder().decode(SavedRoute.self, from: data)
+        try route.validate()
+        XCTAssertNil(route.segmentKinds)
+        XCTAssertNil(route.segmentThreeDLengths)
     }
 }

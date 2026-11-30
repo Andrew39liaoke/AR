@@ -50,7 +50,10 @@ final class PanelDirection: ObservableObject {
 
 @MainActor
 final class RouteModel: ObservableObject {
+    typealias LayoutAdjustment = (NavigationLayout, SegmentScope, SegmentScope?, SIMD3<Float>, Float, Bool, Float?) -> NavigationLayout
+
     private let tracking: any TrackingSource
+    private let adjustLayout: LayoutAdjustment?
     let store: RouteStore
     let recorder: NavigationTestRecorder
     private let now: () -> TimeInterval
@@ -69,7 +72,9 @@ final class RouteModel: ObservableObject {
     private var observationCache: [UUID: WaypointObservation] = [:]
     private var registeredIDs: Set<UUID> = []
     private var segmentLengths: [Float] = []
+    private var recordedSegments: [(kind: SegmentKind, length3D: Float)] = []
     private var floorSurfaces: [UUID: FloorSurface] = [:]
+    private var mesh = WalkableMeshIndex()
     private var offRouteSince: TimeInterval?
     private var localizationStarted: TimeInterval?
     private var localizationAttemptID: UUID?
@@ -105,6 +110,7 @@ final class RouteModel: ObservableObject {
     @Published private(set) var coordinateEpoch = 0
     @Published private(set) var providerDescription = "未启动"
     @Published private(set) var floorProviderDescription = "未启动"
+    @Published private(set) var meshProviderDescription = "未启动"
     @Published private(set) var fallbackReference: FallbackFloorReference?
     @Published private(set) var layout = NavigationLayout()
     @Published private(set) var currentRun: NavigationRunSummary?
@@ -118,11 +124,13 @@ final class RouteModel: ObservableObject {
     @Published private(set) var panelActionFeedback: String?
     @Published var arrowGroundClearance = 0.01 { didSet { refreshLayout() } }
 
-    init(tracking: (any TrackingSource)? = nil, store: RouteStore = RouteStore(),
+    init(tracking: any TrackingSource, store: RouteStore = RouteStore(),
          recorder: NavigationTestRecorder = NavigationTestRecorder(),
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         automaticSampling: Bool = true, configuration: NavigationConfiguration = NavigationConfiguration()) {
-        self.tracking = tracking ?? WorldTrackingService()
+         automaticSampling: Bool = true, configuration: NavigationConfiguration = NavigationConfiguration(),
+         adjustLayout: LayoutAdjustment? = nil) {
+        self.tracking = tracking
+        self.adjustLayout = adjustLayout
         self.store = store
         self.recorder = recorder
         self.now = now
@@ -134,8 +142,20 @@ final class RouteModel: ObservableObject {
     var isPanelActionCommitting: Bool { panelAction?.stage.isCommitting == true }
     var isRouteComplete: Bool { waypoints.count >= 3 && waypoints.first?.kind == .start && waypoints.last?.kind == .end }
     var canSave: Bool { hasUnsavedRoute && isRouteComplete && segmentLengths.count == waypoints.count - 1 && Set(waypoints.map(\.id)).isSubset(of: registeredIDs) }
-    var hasDetectedFloor: Bool { !floorSurfaces.isEmpty }
-    var floorPlaneCount: Int { floorSurfaces.count }
+    var hasDetectedFloor: Bool { floorSurfaces.values.contains { !$0.isStairs } }
+    var floorPlaneCount: Int { floorSurfaces.values.filter { !$0.isStairs }.count }
+    var meshPatchCount: Int { mesh.patchCount }
+    var meshTriangleCount: Int { mesh.triangleCount }
+    var activeGroundCoverage: String {
+        if configuration.usesReconstructedGround, let coverage = layout.currentCoverage { return coverage }
+        return layout.statistics.coverage
+    }
+    var isVerticalOffRoute: Bool {
+        guard isOffRoute, let position = currentPosition, let scope = segment(at: activeTarget),
+              let tolerance = configuration.offRouteHeightTolerance else { return false }
+        let recovery = configuration.offRouteHeightRecovery ?? tolerance * configuration.offRouteRecovery / configuration.offRouteDistance
+        return verticalDeviation(position, scope) >= recovery
+    }
     var trackedWaypointCount: Int { waypoints.filter { $0.isTracked && $0.sessionGeneration == sessionGeneration && $0.coordinateEpoch == coordinateEpoch }.count }
     var hasTrackedRoute: Bool { waypoints.count >= 3 && trackedWaypointCount == waypoints.count }
     var activeTarget: Int { phase == .marking ? max(1, waypoints.count - 1) : targetIndex }
@@ -160,7 +180,7 @@ final class RouteModel: ObservableObject {
         guard phase == .returning, !isBusy, isRouteComplete, coordinateValidity == .usable,
               isTrackingDevice, tracking.isRunning, segment(at: 1) != nil,
               let currentPosition, let start = candidatePosition(0) else { return false }
-        return horizontalDistance(currentPosition, start) <= configuration.startDistance
+        return isNearStart(currentPosition, start)
     }
     private var spatialBlockReason: NavigationBlockReason {
         guard tracking.isRunning else { return .providerUnavailable }
@@ -191,11 +211,12 @@ final class RouteModel: ObservableObject {
         if phase == .arrived { return "已到达终点。可返回起点再次试走。" }
         if loadState == .unresolved { return "起始路段尚未定位。\(missingStartPoints.isEmpty ? "路段几何需要重新验证。" : "等待 \(missingStartPoints)。")请在原起点附近继续观察环境，或重新定位。" }
         if waitingForNextIndex != nil { return "等待下一段定位" }
-        if isOffRoute { return "已偏航，请先确认周围通道。" }
+        if isOffRoute { return isVerticalOffRoute ? "高度与路线楼层不符，请确认楼层。" : "已偏航，请先确认周围通道。" }
         if navigationBlockReason != .none { return "暂停空间引导：\(navigationBlockReason.message)。" }
         if phase == .returning { return "回到起点 \(configuration.startDistance.formatted()) 米内后开始导航。" }
-        if layout.statistics.coverage == "unavailable" { return "暂停空间箭头显示：当前区域无可用地面高度。" }
-        return "朝第 \(targetIndex + 1) 个点前进。\(layout.statistics.coverage == "partial" ? "部分区域地面未识别。" : "")"
+        if let vertical = verticalGuidance { return "\(vertical.title)。\(vertical.hint)" }
+        if activeGroundCoverage == "unavailable" { return "暂停空间箭头显示：当前区域无可用地面高度。" }
+        return "朝第 \(targetIndex + 1) 个点前进。\(activeGroundCoverage == "partial" ? "部分区域地面未识别。" : "")"
     }
 
     func refreshLibrary() async {
@@ -399,7 +420,8 @@ final class RouteModel: ObservableObject {
         defer { isBusy = false }
         let definition = SavedRoute(id: id, name: name.trimmingCharacters(in: .whitespacesAndNewlines),
             startDescription: startDescription, createdAt: Date(), waypoints: waypoints.map { SavedWaypoint(id: $0.id, kind: $0.kind) },
-            segmentLengths: segmentLengths, trialNumber: trialNumber)
+            segmentLengths: segmentLengths, trialNumber: trialNumber,
+            segmentKinds: recordedSegments.map(\.kind), segmentThreeDLengths: recordedSegments.map(\.length3D))
         do {
             try await store.save(definition)
             if routeID == id { savedDefinition = definition }
@@ -493,12 +515,13 @@ final class RouteModel: ObservableObject {
         tracking.stop()
         isSessionActive = false
         providerDescription = "stopped"
+        meshProviderDescription = "已停止"
         coordinateEpoch += 1
         observationCache.removeAll()
         resetRuntimeCoordinates()
         targetIndex = 1
         phase = savedDefinition == nil ? .idle : .returning
-        if savedDefinition == nil { waypoints = []; routeID = nil; registeredIDs = []; segmentLengths = [] }
+        if savedDefinition == nil { waypoints = []; routeID = nil; registeredIDs = []; segmentLengths = []; recordedSegments = [] }
         else { loadState = .localizing }
         await flushLogs()
     }
@@ -534,6 +557,7 @@ final class RouteModel: ObservableObject {
         canRetryLoadedRoute = false
         rejectedSegments.removeAll()
         floorSurfaces.removeAll()
+        mesh = WalkableMeshIndex()
         fallbackReference = nil
         currentPosition = nil
         isTrackingDevice = false
@@ -576,10 +600,20 @@ final class RouteModel: ObservableObject {
         let sample = tracking.sample()
         guard sample.isTracked, let pose = sample.pose else { message = "设备追踪不可用。"; return false }
         var length: Float?
+        var recordedSegment: (kind: SegmentKind, length3D: Float)?
         if !waypoints.isEmpty {
             guard let previous = candidatePosition(waypoints.count - 1) else { message = "请等待上一路点定位后继续记录。"; return false }
-            length = horizontalDistance(previous, pose.translation)
-            guard length! >= 0.9 else { message = "新路点离上一个点太近，请至少移动约 0.9 米。"; return false }
+            let distance = horizontalDistance(previous, pose.translation)
+            let kind = SegmentKind.infer(from: previous, to: pose.translation)
+            let length3D = simd_distance(previous, pose.translation)
+            let minimum = kind.isVerticalTransition ? configuration.minimumTransitionSpacing ?? configuration.minimumWaypointSpacing
+                : configuration.minimumWaypointSpacing
+            guard distance >= minimum, length3D >= 0.60 else {
+                message = "新路点离上一个点太近，请沿路线再移动一些距离。"
+                return false
+            }
+            length = distance
+            recordedSegment = (kind, length3D)
         }
         isBusy = true
         defer { isBusy = false }
@@ -592,7 +626,10 @@ final class RouteModel: ObservableObject {
             try await tracking.addAnchor(id: anchorID)
             guard token == callbackToken, routeID == id else { return false }
             registeredIDs.insert(anchorID)
-            if let length { segmentLengths.append(length) }
+            if let length, let recordedSegment {
+                segmentLengths.append(length)
+                recordedSegments.append(recordedSegment)
+            }
             invalidateFallback("路点结构已改变")
             message = nil
             log("waypointRecorded", fields: ["anchorID": anchorID.uuidString, "kind": kind.rawValue])
@@ -615,6 +652,7 @@ final class RouteModel: ObservableObject {
             waypoints.removeLast()
             registeredIDs.remove(last.id)
             if !segmentLengths.isEmpty { segmentLengths.removeLast() }
+            if !recordedSegments.isEmpty { recordedSegments.removeLast() }
             phase = waypoints.isEmpty ? .markingStart : .marking
             invalidateFallback("路点已撤销")
             log("waypointUndone", fields: ["anchorID": last.id.uuidString])
@@ -628,6 +666,7 @@ final class RouteModel: ObservableObject {
         finishRun(result: "aborted", reason: "卸载路线")
         log("routeUnloaded")
         waypoints = []; routeID = nil; savedDefinition = nil; registeredIDs = []; segmentLengths = []
+        recordedSegments.removeAll()
         targetIndex = 1; trialNumber = 0; phase = .idle; loadState = .none
         canRetryLoadedRoute = false
         rejectedSegments.removeAll()
@@ -661,21 +700,32 @@ final class RouteModel: ObservableObject {
         let length = horizontalDistance(a, b)
         guard length >= 0.5 else { return nil }
         guard segmentLengthMismatch(at: target, actual: length) == nil else { return nil }
-        return SegmentScope(index: target, startID: waypoints[target - 1].id, endID: waypoints[target].id, a: a, b: b, from: 0, to: length)
+        return SegmentScope(index: target, startID: waypoints[target - 1].id, endID: waypoints[target].id,
+                            a: a, b: b, from: 0, to: length, recordedKind: recordedKind(at: target))
+    }
+    private func recordedKind(at target: Int) -> SegmentKind? {
+        let index = target - 1
+        if let kinds = savedDefinition?.segmentKinds, kinds.indices.contains(index) { return kinds[index] }
+        return recordedSegments.indices.contains(index) ? recordedSegments[index].kind : nil
     }
     private func segmentLengthMismatch(at target: Int, actual knownLength: Float? = nil)
         -> (expected: Float, actual: Float, tolerance: Float)? {
         guard savedDefinition != nil, target > 0, segmentLengths.indices.contains(target - 1) else { return nil }
-        let length: Float
-        if let knownLength { length = knownLength }
-        else {
-            guard let a = candidatePosition(target - 1), let b = candidatePosition(target) else { return nil }
-            length = horizontalDistance(a, b)
-        }
+        guard let a = candidatePosition(target - 1), let b = candidatePosition(target) else { return nil }
+        let length = knownLength ?? horizontalDistance(a, b)
+        let kind = recordedKind(at: target) ?? .infer(from: a, to: b)
         let expected = segmentLengths[target - 1]
-        let tolerance = max(0.30, expected * 0.08)
-        guard length < 0.5 || abs(length - expected) > tolerance else { return nil }
-        return (expected, length, tolerance)
+        let tolerance = kind.isVerticalTransition ? max(0.45, expected * 0.12) : max(0.30, expected * 0.08)
+        if length < 0.5 || abs(length - expected) > tolerance { return (expected, length, tolerance) }
+        if let lengths = savedDefinition?.segmentThreeDLengths, lengths.indices.contains(target - 1) {
+            let expected3D = lengths[target - 1], actual3D = simd_distance(a, b)
+            let tolerance3D = kind.isVerticalTransition ? max(0.45, expected3D * 0.12) : max(0.30, expected3D * 0.08)
+            if abs(actual3D - expected3D) > tolerance3D { return (expected3D, actual3D, tolerance3D) }
+        }
+        if (kind == .stairsUp && b.y <= a.y) || (kind == .stairsDown && b.y >= a.y) {
+            return (expected, length, tolerance)
+        }
+        return nil
     }
     func activeSegmentIndices() -> [Int] {
         (isOffRoute ? [activeTarget] : [activeTarget, activeTarget + 1]).filter { segment(at: $0) != nil }
@@ -728,9 +778,25 @@ final class RouteModel: ObservableObject {
                 floorProviderDescription = description
                 if !running { floorSurfaces.removeAll(); invalidateFallback("地面检测不可用") }
             }
+        case .mesh(let id, let chunk):
+            guard configuration.usesReconstructedGround, !requiresRelocalization else { return }
+            mesh.update(id, with: chunk)
+            // The device's sampling loop coalesces mesh changes into its regular layout refresh.
+            guard !automaticSampling, phase == .marking || phase == .returning || phase == .navigating,
+                  [activeTarget, activeTarget + 1].contains(where: { segment(at: $0)?.kind.isVerticalTransition == true })
+            else { return }
+        case .meshProvider(let running, let description):
+            meshProviderDescription = description
+            if !running { mesh = WalkableMeshIndex() }
+            log("meshProviderChanged", fields: ["running": String(running), "description": description])
         case .authorization(let allowed, let description):
             log("authorizationChanged", fields: ["allowed": String(allowed), "description": description])
-            if !allowed { floorSurfaces.removeAll(); invalidateFallback("世界感知授权不可用"); if !waypoints.isEmpty { invalidateCoordinates("世界感知授权不可用") } }
+            if !allowed {
+                floorSurfaces.removeAll()
+                mesh = WalkableMeshIndex()
+                invalidateFallback("世界感知授权不可用")
+                if !waypoints.isEmpty { invalidateCoordinates("世界感知授权不可用") }
+            }
         }
         refreshLayout()
     }
@@ -763,6 +829,7 @@ final class RouteModel: ObservableObject {
         let wasTracked = deviceWasTracked
         isTrackingDevice = sample.isTracked
         currentPosition = sample.isTracked ? sample.pose?.translation : nil
+        if let currentPosition, mesh.patchCount > 0 { mesh.prune(around: currentPosition) }
         if sample.isTracked { deviceWasTracked = true }
         if !sample.isTracked, wasTracked, !waypoints.isEmpty { invalidateCoordinates(sample.reason) }
         resolveLocalSegment()
@@ -792,14 +859,15 @@ final class RouteModel: ObservableObject {
         sampleCounter += 1
         if sampleCounter % 2 == 0 {
             let endpoints = [activeTarget - 1, activeTarget].filter { waypoints.indices.contains($0) }
-            var fields = ["reason": sample.reason, "queryTime": String(sample.queryTime),
-                "target": String(targetIndex), "candidate": String(layout.statistics.candidate),
-                "placed": String(layout.statistics.placed), "visible": String(layout.statistics.visible),
-                "fallback": String(layout.statistics.fallback), "bridged": String(layout.statistics.bridged),
-                "edge": String(layout.statistics.edge), "extended": String(layout.statistics.extended),
-                "detectedFloor": String(layout.statistics.placed - layout.statistics.fallback - layout.statistics.bridged - layout.statistics.extended),
-                "coverage": layout.statistics.coverage,
-                "endpoints": endpoints.map { "\(waypoints[$0].id):\(waypoints[$0].trackingState.rawValue)" }.joined(separator: ";")]
+            let stats = layout.statistics
+            var fields: [String: String] = ["reason": sample.reason, "queryTime": String(sample.queryTime),
+                "target": String(targetIndex), "candidate": String(stats.candidate),
+                "placed": String(stats.placed), "visible": String(stats.visible),
+                "fallback": String(stats.fallback), "bridged": String(stats.bridged),
+                "edge": String(stats.edge), "extended": String(stats.extended), "coverage": stats.coverage]
+            fields["detectedFloor"] = String(layout.placements.filter { $0.ground.source == .detected }.count)
+            fields["meshArrows"] = String(layout.placements.filter { $0.ground.source == .mesh }.count)
+            fields["endpoints"] = endpoints.map { "\(waypoints[$0].id):\(waypoints[$0].trackingState.rawValue)" }.joined(separator: ";")
             fields.merge(nextSegmentFields()) { _, new in new }
             if let placement = layout.placements.last(where: { $0.segment == activeTarget }) {
                 fields["lastPlacedArrow"] = placement.id
@@ -828,11 +896,25 @@ final class RouteModel: ObservableObject {
     private func reachedWaypoint(_ position: SIMD3<Float>, _ scope: SegmentScope) -> Bool {
         let radius = scope.index == waypoints.count - 1 ? configuration.arrivalDistance : configuration.intermediateArrivalDistance
         return horizontalDistance(position, scope.b) <= radius &&
+            isWithinWaypointHeight(position, scope.b) &&
             segmentProjection(position, scope.a, scope.b).distance >= scope.length * 0.55
+    }
+    private func isNearStart(_ position: SIMD3<Float>, _ start: SIMD3<Float>) -> Bool {
+        horizontalDistance(position, start) <= configuration.startDistance && isWithinWaypointHeight(position, start)
+    }
+    private func isWithinWaypointHeight(_ position: SIMD3<Float>, _ waypoint: SIMD3<Float>) -> Bool {
+        configuration.waypointHeightTolerance.map { abs(position.y - waypoint.y) <= $0 } ?? true
+    }
+    private func verticalDeviation(_ position: SIMD3<Float>, _ scope: SegmentScope) -> Float {
+        let distance = segmentProjection(position, scope.a, scope.b).distance
+        return abs(position.y - scope.point(at: min(max(distance, 0), scope.length)).y)
     }
     private func updateProgress(_ position: SIMD3<Float>, _ scope: SegmentScope) {
         let distance = segmentProjection(position, scope.a, scope.b).finiteDistance
-        if distance > configuration.offRouteDistance {
+        let height = verticalDeviation(position, scope)
+        let tolerance = configuration.offRouteHeightTolerance ?? .infinity
+        let recovery = configuration.offRouteHeightRecovery ?? tolerance * configuration.offRouteRecovery / configuration.offRouteDistance
+        if distance > configuration.offRouteDistance || height > tolerance {
             let time = now()
             let since = offRouteSince ?? time
             offRouteSince = since
@@ -841,12 +923,14 @@ final class RouteModel: ObservableObject {
                 var fields = nextSegmentFields()
                 fields["target"] = String(targetIndex)
                 fields["segmentDist"] = String(distance)
+                fields["verticalDelta"] = String(height)
+                fields["reason"] = height > tolerance ? "floorMismatch" : "horizontal"
                 fields["targetDist"] = String(horizontalDistance(position, scope.b))
                 log("offRouteEntered", fields: fields)
             }
         } else {
             offRouteSince = nil
-            if isOffRoute, distance < configuration.offRouteRecovery { isOffRoute = false }
+            if isOffRoute, distance < configuration.offRouteRecovery, height < recovery { isOffRoute = false }
         }
         guard !isOffRoute, reachedWaypoint(position, scope) else { return }
         if targetIndex == waypoints.count - 1 {
@@ -868,7 +952,7 @@ final class RouteModel: ObservableObject {
             guard routeID == id, phase == .returning, tracking.isRunning, isTrackingDevice,
                   coordinateValidity == .usable, segment(at: 1) != nil,
                   let position = currentPosition, let start = candidatePosition(0),
-                  horizontalDistance(position, start) <= configuration.startDistance else { return }
+                  isNearStart(position, start) else { return }
             targetIndex = 1; isOffRoute = false; offRouteSince = nil
             phase = .navigating
             let summary = NavigationRunSummary(id: UUID(), appRunID: appRunID, routeID: id, routeName: routeName,
@@ -892,17 +976,26 @@ final class RouteModel: ObservableObject {
     }
     private func groundMatch(at point: SIMD3<Float>, segment: Int) -> GroundMatch? {
         guard let ground = layout.groundBySegment[segment] else { return nil }
+        if ground.usesVerticalGround {
+            if let platform = ground.platformSurface(at: point) {
+                return GroundMatch(height: platform.height, source: .detected)
+            }
+            return mesh.surface(at: point, eyeHeight: ground.expectedEyeHeight ?? 1.60)
+                .map { GroundMatch(height: $0.height, source: .mesh) }
+        }
         return ground.match(at: point, strict: ground.strictFloor(at: point))
     }
     func calibrateFallback(scopes requested: [(index: Int, from: Float, to: Float)], confirmedFlat: Bool) async {
         guard !isBusy, confirmedFlat, isRouteComplete, coordinateValidity == .usable, isTrackingDevice,
               let routeID, let position = currentPosition,
-              let source = RouteLayout.detectedFloor(near: position, floors: Array(floorSurfaces.values)), !requested.isEmpty else {
+              let source = RouteLayout.detectedFloor(near: position, floors: floorSurfaces.values.filter { !$0.isStairs }),
+              !requested.isEmpty else {
             calibrationFailed("请先确认平坦范围，并在已识别地面的位置停下。"); return
         }
         var scopes: [SegmentScope] = []
         for selection in requested {
-            guard let scope = segment(at: selection.index), selection.from >= 0, selection.to <= scope.length,
+            guard let scope = segment(at: selection.index), !configuration.usesReconstructedGround || !scope.kind.isVerticalTransition,
+                  selection.from >= 0, selection.to <= scope.length,
                   selection.to > selection.from else { calibrationFailed("所选路段位置或适用范围无效。"); return }
             scopes.append(SegmentScope(index: scope.index, startID: scope.startID, endID: scope.endID, a: scope.a, b: scope.b, from: selection.from, to: selection.to))
         }
@@ -951,7 +1044,7 @@ final class RouteModel: ObservableObject {
             guard let current = segment(at: scope.index), current.startID == scope.startID, current.endID == scope.endID,
                   simd_distance(current.a, scope.a) <= configuration.fallbackGeometryTolerance,
                   simd_distance(current.b, scope.b) <= configuration.fallbackGeometryTolerance else { invalidateFallback("校准路段几何已改变或不可用"); return }
-            for floor in floorSurfaces.values {
+            for floor in floorSurfaces.values where !floor.isStairs {
                 let distance = min(max(segmentProjection(floor.center, scope.a, scope.b).distance, scope.from), scope.to)
                 let point = scope.point(at: distance)
                 if floor.supports(point), abs(floor.height - reference.source.height) > configuration.fallbackHeightConflict {
@@ -970,22 +1063,31 @@ final class RouteModel: ObservableObject {
         var target: DirectionTarget?
         if phase == .idle || phase == .markingStart || phase == .arrived {
             layout = NavigationLayout(statistics: LayoutStatistics(coverage: "noCandidates"))
-        } else if block == .none || block == .offRoute, let position = currentPosition, let current = segment(at: activeTarget) {
+        } else if block == .none || (block == .offRoute && !isVerticalOffRoute),
+                  let position = currentPosition, let current = segment(at: activeTarget) {
             let s = min(max(segmentProjection(position, current.a, current.b).distance, 0), current.length)
-            if phase == .navigating {
-                target = makeDirectionTarget(position, current, projectedDistance: s)
-            } else if phase == .returning {
+            if phase == .returning {
                 let distance = horizontalDistance(position, current.a)
-                if distance > configuration.startDistance {
+                if !isNearStart(position, current.a) {
                     target = DirectionTarget(key: .init(kind: .start, segment: current.index, epoch: coordinateEpoch),
                                              point: current.a, distance: distance)
                 }
             }
-            var nextLayout = RouteLayout.make(current: current, next: segment(at: activeTarget + 1), device: position,
-                floors: Array(floorSurfaces.values), fallback: fallbackReference, clearance: Float(arrowGroundClearance),
-                navigating: phase == .navigating, configuration: configuration, rejoinDistance: isOffRoute ? s : nil)
-            nextLayout.previewUnavailable = !isOffRoute && activeTarget + 1 < waypoints.count && segment(at: activeTarget + 1) == nil
+            let next = segment(at: activeTarget + 1)
+            let clearance = Float(arrowGroundClearance)
+            let navigating = phase == .navigating
+            let rejoinDistance = isOffRoute ? s : nil
+            var nextLayout = RouteLayout.make(current: current, next: next, device: position,
+                floors: Array(floorSurfaces.values), fallback: fallbackReference, clearance: clearance,
+                navigating: navigating, configuration: configuration, rejoinDistance: rejoinDistance, mesh: mesh)
+            if let adjustLayout {
+                nextLayout = adjustLayout(nextLayout, current, next, position, clearance, navigating, rejoinDistance)
+            }
+            nextLayout.previewUnavailable = !isOffRoute && activeTarget + 1 < waypoints.count && next == nil
             layout = nextLayout
+            if navigating {
+                target = makeDirectionTarget(position, current, projectedDistance: s)
+            }
         } else { layout = NavigationLayout() }
         if target?.key != directionTarget?.key { panelDirection.reset() }
         directionTarget = target
@@ -1004,8 +1106,16 @@ final class RouteModel: ObservableObject {
         let kind: DirectionTarget.Kind
         let point: SIMD3<Float>
         if isOffRoute {
+            guard !isVerticalOffRoute else { return nil }
             kind = .rejoin
             point = scope.point(at: projectedDistance)
+        } else if configuration.usesReconstructedGround, scope.kind.isVerticalTransition {
+            let hasGround = layout.placements.contains {
+                $0.segment == scope.index && $0.ground.source == .mesh && (!scope.kind.isStairs || $0.scale < 1)
+            }
+            guard !hasGround else { return nil }
+            kind = scope.kind.isStairs ? .stairPlatform : .rampEnd
+            point = scope.b
         } else {
             guard scope.index == waypoints.count - 1 else { return nil }
             let lastIndex = configuration.lastArrowIndex(length: scope.length)
@@ -1017,7 +1127,59 @@ final class RouteModel: ObservableObject {
             point = scope.b
         }
         return DirectionTarget(key: .init(kind: kind, segment: scope.index, epoch: coordinateEpoch),
-                               point: point, distance: horizontalDistance(position, point))
+                               point: point, distance: kind == .stairPlatform || kind == .rampEnd
+                               ? scope.length3D * (1 - projectedDistance / scope.length) : horizontalDistance(position, point))
+    }
+
+    var verticalGuidance: (title: String, hint: String)? {
+        guard configuration.usesReconstructedGround, phase == .navigating, navigationBlockReason == .none,
+              let position = currentPosition, let current = segment(at: targetIndex) else { return nil }
+        let next = segment(at: targetIndex + 1)
+        let nearEnd = horizontalDistance(position, current.b) <= 2.2
+        if !current.kind.isVerticalTransition {
+            guard nearEnd, let next, next.kind.isVerticalTransition else { return nil }
+            let action: String
+            switch next.kind {
+            case .stairsUp: action = "上楼"
+            case .stairsDown: action = "下楼"
+            case .ramp: action = "进入坡道"
+            case .flat: return nil
+            }
+            let turn = platformTurn(from: current, to: next)
+            let direction = turn == "直行" ? "" : turn
+            return ("前往第 \(targetIndex + 1) 个路点", "前方\(direction)\(action)，请留意脚下。")
+        }
+
+        let projected = segmentProjection(position, current.a, current.b).distance
+        let remaining = current.length3D * (1 - min(max(projected / current.length, 0), 1))
+        let meters = remaining.formatted(.number.precision(.fractionLength(1)))
+        let title: String
+        switch current.kind {
+        case .stairsUp: title = "↑ 沿楼梯上行"
+        case .stairsDown: title = "↓ 沿楼梯下行"
+        case .ramp: title = current.b.y > current.a.y ? "↗ 沿坡道上行" : "↘ 沿坡道下行"
+        case .flat: return nil
+        }
+        var hint = current.kind.isStairs ? "请留意脚下台阶。" : "请留意坡道边缘。"
+        if nearEnd, let next {
+            if current.kind.isStairs, next.kind == .flat, next.length <= 2.4,
+               let after = segment(at: targetIndex + 2), after.kind == current.kind,
+               platformTurn(from: current, to: after) == "折返" {
+                hint = current.kind == .stairsUp ? "到平台后折返继续上楼。" : "到平台后折返继续下楼。"
+            } else {
+                hint = (current.kind.isStairs ? "到平台后" : "到坡道终点后") + platformTurn(from: current, to: next) + "。"
+            }
+        }
+        return ("\(title) · 剩 \(meters) 米", hint)
+    }
+
+    private func platformTurn(from current: SegmentScope, to next: SegmentScope) -> String {
+        let a = SIMD2(current.b.x - current.a.x, current.b.z - current.a.z)
+        let b = SIMD2(next.b.x - next.a.x, next.b.z - next.a.z)
+        let angle = atan2(a.x * b.y - a.y * b.x, simd_dot(a, b))
+        if abs(angle) < .pi / 7 { return "直行" }
+        if abs(angle) > .pi * 0.78 { return "折返" }
+        return angle > 0 ? "右转" : "左转"
     }
 
     func followDirection(_ key: DirectionTarget.Key?) async {

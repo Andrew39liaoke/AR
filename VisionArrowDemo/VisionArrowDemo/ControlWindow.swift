@@ -180,7 +180,7 @@ struct MarkerPanel: View {
 
     @ViewBuilder private var navigationGuidance: some View {
         if let target = route.directionTarget {
-            DirectionGuidance(target: target, direction: route.panelDirection)
+            DirectionGuidance(target: target, direction: route.panelDirection, verticalHint: route.verticalGuidance?.hint)
                 .task(id: target.key) { await route.followDirection(target.key) }
         } else if route.phase == .returning {
             Text(route.statusText).font(.caption).foregroundStyle(.secondary)
@@ -189,7 +189,10 @@ struct MarkerPanel: View {
             VStack(alignment: .leading, spacing: 2) {
                 Group {
                     if route.navigationBlockReason == .none {
-                        Text("前往第 \(route.targetIndex + 1) 个路点")
+                        Text(route.verticalGuidance?.title ?? "前往第 \(route.targetIndex + 1) 个路点")
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                    } else if route.isVerticalOffRoute {
+                        Text("高度与路线楼层不符")
                     } else {
                         Text(route.waitingForNextIndex == nil ? "等待定位" : "等待下一段定位")
                     }
@@ -204,7 +207,8 @@ struct MarkerPanel: View {
     private var navigationHint: String {
         if route.waitingForNextIndex != nil { return "" }
         if route.navigationBlockReason != .none { return route.statusText }
-        switch route.layout.statistics.coverage {
+        if let guidance = route.verticalGuidance { return guidance.hint }
+        switch route.activeGroundCoverage {
         case "unavailable": return "当前区域无可用地面高度"
         case "partial": return "部分区域地面未识别"
         default: return ""
@@ -262,6 +266,7 @@ struct MarkerPanel: View {
 private struct DirectionGuidance: View {
     let target: DirectionTarget
     @ObservedObject var direction: PanelDirection
+    let verticalHint: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -279,9 +284,18 @@ private struct DirectionGuidance: View {
                 Text("请先确认周围通道").font(.caption).foregroundStyle(.secondary)
                     .frame(height: 18, alignment: .topLeading)
             } else {
-                Text(target.key.kind == .rejoin ? (direction.needsTurn ? "请转身查看路线" : "请先确认周围通道") : "")
+                Text(hint)
                     .font(.caption).foregroundStyle(.secondary).frame(height: 36, alignment: .topLeading)
             }
+        }
+    }
+
+    private var hint: String {
+        switch target.key.kind {
+        case .rejoin: return direction.needsTurn ? "请转身查看路线" : "请先确认周围通道"
+        case .stairPlatform: return verticalHint ?? "请留意脚下台阶。"
+        case .rampEnd: return verticalHint ?? "请留意坡道边缘。"
+        default: return ""
         }
     }
 }
@@ -419,6 +433,10 @@ struct RouteControls: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("设备：\(route.isTrackingDevice ? "正常" : "不可用") · 世界追踪：\(route.providerDescription)")
                     Text("地面 provider：\(route.floorProviderDescription)")
+                    if route.configuration.usesReconstructedGround {
+                        let meshArrows = route.layout.placements.filter { $0.ground.source == .mesh }.count
+                        Text("场景网格：\(route.meshProviderDescription) · \(route.meshPatchCount) 块 · \(route.meshTriangleCount) 面 · \(meshArrows) 支箭头")
+                    }
                     Text("会话 \(route.sessionGeneration) / 有效期 \(route.coordinateEpoch)：\(route.coordinateValidity.rawValue)")
                     Text("追踪路点 \(route.trackedWaypointCount)/\(route.waypoints.count) · 当前段 \(route.localSegmentStatus() ? "可用" : "待验证")")
                     Text("地面 \(route.floorPlaneCount) · \(route.layout.statistics.coverage)")

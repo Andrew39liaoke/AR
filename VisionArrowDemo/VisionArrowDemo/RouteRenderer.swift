@@ -51,7 +51,13 @@ final class RouteRenderer {
                 let placement = placements[index]
                 glyph.entity.name = placement.id
                 glyph.entity.position = placement.position
-                glyph.entity.orientation = simd_quatf(from: [0, 0, -1], to: placement.direction)
+                if let normal = placement.surfaceNormal {
+                    let right = simd_normalize(simd_cross(placement.direction, normal))
+                    glyph.entity.orientation = simd_quatf(simd_float3x3(columns: (right, normal, -placement.direction)))
+                } else {
+                    glyph.entity.orientation = simd_quatf(from: [0, 0, -1], to: placement.direction)
+                }
+                glyph.entity.scale = SIMD3(repeating: placement.scale)
                 glyph.setActive(placement.isActive)
             }
         }

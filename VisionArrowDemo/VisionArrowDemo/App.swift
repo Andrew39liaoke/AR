@@ -10,7 +10,7 @@ enum AppWindow {
 struct VisionArrowDemoApp: App {
     /// 整个应用共用同一个路线模型，窗口和沉浸空间因此能看到相同状态。
     /// `@StateObject` 会让 SwiftUI 在视图刷新时保留这个对象，而不是反复创建。
-    @StateObject private var route = RouteModel()
+    @StateObject private var route = RouteModel(tracking: WorldTrackingService(), configuration: .device)
 
     var body: some Scene {
         // 普通窗口：负责打开沉浸空间，并显示路线记录与导航状态。

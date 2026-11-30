@@ -17,6 +17,7 @@
 		D00000000000000000000008 = {isa = PBXBuildFile; fileRef = C00000000000000000000008; };
 		D00000000000000000000009 = {isa = PBXBuildFile; fileRef = C00000000000000000000009; };
 		B00000000000000000000011 = {isa = PBXBuildFile; fileRef = B00000000000000000000021; };
+		C00000000000000000000031 /* WalkableMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000030 /* WalkableMesh.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -33,6 +34,7 @@
 
         B00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisionArrowDemoTests.swift; sourceTree = "<group>"; };
         B00000000000000000000020 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = VisionArrowDemoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		C00000000000000000000030 /* WalkableMesh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkableMesh.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -69,6 +71,7 @@
 				C00000000000000000000009,
 				C00000000000000000000008,
 				C00000000000000000000007,
+				C00000000000000000000030 /* WalkableMesh.swift */,
 			);
 			path = VisionArrowDemo;
 			sourceTree = "<group>";
@@ -166,6 +169,7 @@
 				D00000000000000000000009,
 				D00000000000000000000008,
 				D00000000000000000000007,
+				C00000000000000000000031 /* WalkableMesh.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -206,7 +210,7 @@
 				CURRENT_PROJECT_VERSION = 9;
 				DEVELOPMENT_TEAM = 4NR3W5RJJ9;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSWorldSensingUsageDescription = "用于识别地面并将导航箭头放在真实地面附近。";
+				INFOPLIST_KEY_NSWorldSensingUsageDescription = "用于识别地面、楼梯和坡道，并在已扫描的表面放置导航箭头。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsMultipleScenes = YES;
 				MARKETING_VERSION = 1.0;
@@ -227,7 +231,7 @@
 				CURRENT_PROJECT_VERSION = 9;
 				DEVELOPMENT_TEAM = 4NR3W5RJJ9;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSWorldSensingUsageDescription = "用于识别地面并将导航箭头放在真实地面附近。";
+				INFOPLIST_KEY_NSWorldSensingUsageDescription = "用于识别地面、楼梯和坡道，并在已扫描的表面放置导航箭头。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsMultipleScenes = YES;
 				MARKETING_VERSION = 1.0;
