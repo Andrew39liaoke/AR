@@ -10,7 +10,9 @@ final class WorldTrackingService: TrackingSource {
     private var session: ARKitSession?
     private var provider: WorldTrackingProvider?
     private var planeProvider: PlaneDetectionProvider?
+    private var meshProvider: SceneReconstructionProvider?
     private var tasks: [Task<Void, Never>] = []
+    private var meshSyncTask: Task<Void, Never>?
     private var prepared: [UUID: WorldAnchor] = [:]
     private var generation = 0
     var onInput: ((TrackingInput) -> Void)?
@@ -32,6 +34,7 @@ final class WorldTrackingService: TrackingSource {
         self.session = session
         provider = world
         planeProvider = planes
+        meshProvider = mesh
         // Subscribe before run, so early restored anchors and authorization events are retained.
         tasks.append(Task { [weak self] in
             for await update in world.anchorUpdates {
@@ -130,18 +133,39 @@ final class WorldTrackingService: TrackingSource {
                     continue
                 }
                 if let previous = lastUpdate[anchor.id], update.timestamp - previous < 0.25 { continue }
-                if let device = self.devicePosition(),
-                   horizontalDistance(device, anchor.originFromAnchorTransform.translation) > 7.5 {
-                    if lastUpdate.removeValue(forKey: anchor.id) != nil { self.onInput?(.mesh(anchor.id, nil)) }
-                    continue
-                }
                 lastUpdate[anchor.id] = update.timestamp
                 let chunk = await Task.detached(priority: .utility) { MeshGeometryReader.read(anchor) }.value
                 guard !Task.isCancelled, token == self.generation else { return }
                 guard mesh.state == .running else { continue }
+                if let chunk, !chunk.triangles.isEmpty, let device = self.devicePosition(),
+                   chunk.horizontalDistanceToBounds(from: device) > 25 {
+                    continue
+                }
                 self.onInput?(.mesh(anchor.id, chunk))
             }
         })
+    }
+
+    func syncMeshSnapshots() {
+        guard #available(visionOS 2.0, *), let mesh = meshProvider, mesh.state == .running else { return }
+        let token = generation
+        let anchors = mesh.allAnchors
+        guard !anchors.isEmpty else { return }
+        let device = devicePosition()
+        meshSyncTask?.cancel()
+        meshSyncTask = Task { [weak self] in
+            let chunks = await Task.detached(priority: .utility) {
+                anchors.compactMap { anchor -> (UUID, MeshPatchChunk)? in
+                    guard let chunk = MeshGeometryReader.read(anchor), !chunk.triangles.isEmpty else { return nil }
+                    if let device, chunk.horizontalDistanceToBounds(from: device) > 25 { return nil }
+                    return (anchor.id, chunk)
+                }
+            }.value
+            guard let self, !Task.isCancelled, token == self.generation, mesh.state == .running else { return }
+            for (id, chunk) in chunks {
+                self.onInput?(.mesh(id, chunk))
+            }
+        }
     }
 
     func sample() -> DeviceTrackingSample {
@@ -171,10 +195,13 @@ final class WorldTrackingService: TrackingSource {
         generation += 1
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
+        meshSyncTask?.cancel()
+        meshSyncTask = nil
         session?.stop()
         session = nil
         provider = nil
         planeProvider = nil
+        meshProvider = nil
         prepared.removeAll()
     }
 }
@@ -211,8 +238,8 @@ private enum MeshGeometryReader {
             if let classifications {
                 let raw = classifications.buffer.contents().loadUnaligned(
                     fromByteOffset: classifications.offset + index * classifications.stride, as: UInt8.self)
-                // ARKit's .none, .floor and .stairs classifications.
-                guard raw == 0 || raw == 2 || raw == 8 else { continue }
+                // Exclude non-walkable overhead/opening/fixture classes (.ceiling=3, .window=6, .door=7, .tv=12, .plant=13).
+                guard raw != 3 && raw != 6 && raw != 7 && raw != 12 && raw != 13 else { continue }
             }
             let a = vertexIndex(index * 3), b = vertexIndex(index * 3 + 1), c = vertexIndex(index * 3 + 2)
             guard positions.indices.contains(a), positions.indices.contains(b), positions.indices.contains(c) else { continue }

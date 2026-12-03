@@ -37,6 +37,7 @@ private func meshStrip(from start: Float, to end: Float, low: Float, high: Float
     var restoreOnStart = false
     var starts = 0
     var stops = 0
+    var meshSnapshotSyncs = 0
     func start() async throws {
         starts += 1; isRunning = true
         onInput?(.provider(world: true, running: true, description: "running"))
@@ -58,6 +59,7 @@ private func meshStrip(from start: Float, to end: Float, low: Float, high: Float
     func emit(_ id: UUID, _ value: simd_float4x4?, tracked: Bool = true, event: ObservationEvent = .updated) {
         onInput?(.waypoint(.init(id: id, event: event, pose: value, isTracked: tracked)))
     }
+    func syncMeshSnapshots() { meshSnapshotSyncs += 1 }
 }
 @MainActor private final class Clock { var time: Double = 0 }
 @MainActor private final class Fixture {
@@ -1258,5 +1260,172 @@ final class VisionArrowDemoTests: XCTestCase {
         try route.validate()
         XCTAssertNil(route.segmentKinds)
         XCTAssertNil(route.segmentThreeDLengths)
+    }
+
+    func testSlopedTSDFStairMeshFallsBackToSlopeArrowsAndClearsPlatformTarget() async throws {
+        // Steep ~38 deg smoothed TSDF stair flight (normal.y ~= 0.79, previously dropped at < 0.85 and < 0.97).
+        let f = Fixture(configuration: .device)
+        await f.start()
+        await f.model.chooseMode(.custom)
+        await f.model.beginMarking()
+        await f.model.recordStart()
+        f.move(2.0); await f.model.addTurn()
+        f.move(4.05, y: 3.20); await f.model.recordEnd() // 2.05m horizontal, 1.60m rise (~38 deg slope)
+        f.move(0)
+        await f.model.startNavigation()
+        f.move(2.0)
+        XCTAssertEqual(f.model.targetIndex, 2)
+        XCTAssertEqual(f.model.directionTarget?.key.kind, .stairPlatform)
+
+        let slopedTriangles = meshStrip(from: 2.0, to: 4.05, low: 0.0, high: 1.60)
+        XCTAssertEqual(slopedTriangles.count, 2)
+        f.model.apply(.mesh(UUID(), MeshPatchChunk(id: UUID(), triangles: slopedTriangles)))
+
+        XCTAssertEqual(f.model.layout.stairDiagnostics.stepArrows, 0)
+        XCTAssertGreaterThanOrEqual(f.model.layout.stairDiagnostics.slopeArrows, 3)
+        XCTAssertNil(f.model.directionTarget)
+        for arrow in f.model.layout.placements {
+            let normal = try XCTUnwrap(arrow.surfaceNormal)
+            XCTAssertEqual(arrow.scale, 0.85, accuracy: 0.001)
+            XCTAssertEqual(arrow.ground.source, .mesh)
+            XCTAssertGreaterThan(arrow.direction.y, 0.5)
+            XCTAssertEqual(simd_dot(arrow.direction, normal), 0, accuracy: 0.001)
+        }
+
+        // Verify beveled center triangle does not short-circuit flat left/right tread sides.
+        var mixedIndex = WalkableMeshIndex()
+        let bevelCenter = [
+            WalkableTriangle([0, 0.10, -0.04], [0, 0.10, 0.04], [0.28, 0.28, 0.04]),
+            WalkableTriangle([0, 0.10, -0.04], [0.28, 0.28, 0.04], [0.28, 0.28, -0.04])
+        ].compactMap { $0 }
+        let leftFlat = [
+            WalkableTriangle([0, 0.16, -0.30], [0, 0.16, -0.05], [0.28, 0.16, -0.05]),
+            WalkableTriangle([0, 0.16, -0.30], [0.28, 0.16, -0.05], [0.28, 0.16, -0.30])
+        ].compactMap { $0 }
+        let rightFlat = [
+            WalkableTriangle([0, 0.16, 0.05], [0, 0.16, 0.30], [0.28, 0.16, 0.30]),
+            WalkableTriangle([0, 0.16, 0.05], [0.28, 0.16, 0.30], [0.28, 0.16, 0.05])
+        ].compactMap { $0 }
+        mixedIndex.update(UUID(), with: MeshPatchChunk(id: UUID(), triangles: bevelCenter + leftFlat + rightFlat))
+        let singleStepScope = scope(a: [0, 1.60, 0], b: [1.0, 2.20, 0])
+        let mixedLayout = RouteLayout.make(current: singleStepScope, next: nil, device: singleStepScope.a,
+            floors: [], fallback: nil, clearance: 0.01, navigating: true, configuration: .device, mesh: mixedIndex)
+        XCTAssertEqual(mixedLayout.stairDiagnostics.stepArrows, 1)
+        await f.model.stopTracking()
+    }
+
+    func testMixedCorridorAndStairSegmentPlacesApproachAndLowerStepArrows() throws {
+        // Mirrors real "Louth" Flight 1: 4.63m horizontal with ~2.30m flat corridor before 7 distinct treads
+        // (0.16..1.12m) rising to top landing at 1.28m (step 1 linear expected ~= 0.67m, error 0.51m > 0.45m).
+        let segment = scope(a: [0, 1.60, 0], b: [4.63, 2.88, 0])
+        XCTAssertEqual(segment.kind, .stairsUp)
+        let corridorFloor = floor(0.90, width: 2.80, height: 0.0)   // covers x in [-0.50, 2.30]
+        let landingFloor = floor(4.73, width: 0.94, height: 1.28)   // covers x in [4.26, 5.20]
+        var index = WalkableMeshIndex()
+        var stairTriangles: [WalkableTriangle] = []
+        for step in 0..<7 {
+            let start: Float = 2.30 + Float(step) * 0.28
+            let height = Float(step + 1) * 0.16
+            stairTriangles += meshStrip(from: start, to: start + 0.28, low: height, high: height)
+        }
+        index.update(UUID(), with: MeshPatchChunk(id: UUID(), triangles: stairTriangles))
+
+        let layout = RouteLayout.make(current: segment, next: nil, device: [1.20, 1.60, 0],
+            floors: [corridorFloor, landingFloor], fallback: nil, clearance: 0.01, navigating: true,
+            configuration: .device, mesh: index)
+        let approachArrows = layout.placements.filter { $0.position.x < 2.25 }
+        let meshStepArrows = layout.placements.filter { $0.ground.source == .mesh && $0.scale < 1 }
+        XCTAssertGreaterThanOrEqual(approachArrows.count, 2)
+        XCTAssertTrue(approachArrows.allSatisfy { $0.ground.source == .detected && $0.scale == 1 })
+        XCTAssertEqual(meshStepArrows.count, 7)
+        XCTAssertEqual(layout.stairDiagnostics.stepArrows, 7)
+        XCTAssertEqual(try XCTUnwrap(meshStepArrows.first).position.x, 2.44, accuracy: 0.06)
+        XCTAssertEqual(try XCTUnwrap(meshStepArrows.first).position.y, 0.17, accuracy: 0.02)
+    }
+
+    func testStairPlanesSupplementMissingMeshWhileRejectingWholeFlightExtent() async throws {
+        let f = Fixture(configuration: .device)
+        await f.start()
+        await f.model.chooseMode(.custom)
+        await f.model.beginMarking()
+        await f.model.recordStart()
+        f.move(2.0); await f.model.addTurn()
+        f.move(4.8, y: 3.20); await f.model.recordEnd()
+        f.move(0)
+        await f.model.startNavigation()
+        f.move(2.0)
+        XCTAssertEqual(f.model.targetIndex, 2)
+
+        // First feed a giant whole-flight .stairs bounding rectangle -> must be rejected.
+        var giantStairBox = FloorSurface(id: UUID(), transform: pose(3.4, y: 0.80), width: 2.8, depth: 1.2, isStairs: true)
+        f.model.apply(.floor(.init(id: giantStairBox.id, event: .added, timestamp: 1, alignment: "horizontal",
+                                   classification: "stairs", extent: giantStairBox), accepted: giantStairBox))
+        XCTAssertTrue(f.model.layout.placements.isEmpty)
+        XCTAssertEqual(f.model.directionTarget?.key.kind, .stairPlatform)
+        f.model.apply(.floor(.init(id: giantStairBox.id, event: .removed, timestamp: 2, alignment: "horizontal",
+                                   classification: "stairs", extent: nil), accepted: nil))
+
+        // Now feed 5 narrow single-tread .stairs planes along the flight -> must place 5 step arrows.
+        for step in 0..<5 {
+            let x: Float = 2.14 + Float(step) * 0.28
+            let y: Float = Float(step + 1) * 0.16
+            giantStairBox = FloorSurface(id: UUID(), transform: pose(x, y: y), width: 0.28, depth: 1.2, isStairs: true)
+            f.model.apply(.floor(.init(id: giantStairBox.id, event: .added, timestamp: 3, alignment: "horizontal",
+                                       classification: "stairs", extent: giantStairBox), accepted: giantStairBox))
+        }
+        XCTAssertEqual(f.model.stairPlaneCount, 5)
+        XCTAssertEqual(f.model.layout.stairDiagnostics.stepArrows, 5)
+        XCTAssertEqual(f.model.layout.stairDiagnostics.stairPlaneArrows, 5)
+        XCTAssertTrue(f.model.layout.placements.allSatisfy { $0.ground.source == .stairPlane && $0.scale < 1 })
+        XCTAssertNil(f.model.directionTarget)
+        await f.model.stopTracking()
+    }
+
+    func testMeshPrunePreservesRouteStairsAfterReturningToStartAndSyncsSnapshots() async throws {
+        let f = Fixture(configuration: .device)
+        await f.start()
+        await f.model.chooseMode(.custom)
+        await f.model.beginMarking()
+        await f.model.recordStart()
+        f.move(10.0); await f.model.addTurn()
+        f.move(12.8, y: 3.20); await f.model.recordEnd()
+
+        // MeshAnchor reports origin=(0,0,0) while actual stair triangles live at x=10...12.8.
+        let stairMeshID = UUID()
+        let treads = (0..<8).flatMap { step -> [WalkableTriangle] in
+            let start: Float = 10.0 + Float(step) * 0.28
+            let height = Float(step + 1) * 0.16
+            return meshStrip(from: start, to: start + 0.28, low: height, high: height)
+        }
+        let stairChunk = MeshPatchChunk(id: stairMeshID, center: .zero, triangles: treads)
+        XCTAssertGreaterThan(stairChunk.center.x, 10.5)
+        f.model.apply(.mesh(stairMeshID, stairChunk))
+
+        // Add an unrelated far mesh patch at x=45 that should still be pruned.
+        let farMeshID = UUID()
+        f.model.apply(.mesh(farMeshID, MeshPatchChunk(id: farMeshID, triangles: meshStrip(from: 44, to: 46, low: 0, high: 0))))
+        XCTAssertEqual(f.model.meshPatchCount, 2)
+
+        // Return all the way back to P1 (x=0): >10m from stairs, yet route stair mesh must stay intact.
+        f.move(0)
+        XCTAssertEqual(f.model.meshPatchCount, 1)
+        XCTAssertEqual(f.model.meshTriangleCount, treads.count)
+
+        // Trigger a stale panelActionFeedback, then start navigation and verify it clears and syncs snapshots.
+        XCTAssertTrue(f.model.requestPanelAction(.saveRoute))
+        f.model.cancelPanelAction(try XCTUnwrap(f.model.panelAction?.id))
+        XCTAssertNotNil(f.model.panelActionFeedback)
+        let syncsBefore = f.source.meshSnapshotSyncs
+        await f.model.startNavigation()
+        XCTAssertNil(f.model.panelActionFeedback)
+        XCTAssertEqual(f.source.meshSnapshotSyncs, syncsBefore + 1)
+
+        // Walking into the stair segment immediately renders tread arrows from preserved mesh and triggers sync.
+        f.move(10.0)
+        XCTAssertEqual(f.model.targetIndex, 2)
+        XCTAssertEqual(f.source.meshSnapshotSyncs, syncsBefore + 2)
+        XCTAssertGreaterThanOrEqual(f.model.layout.stairDiagnostics.stepArrows, 8)
+        XCTAssertNil(f.model.directionTarget)
+        await f.model.stopTracking()
     }
 }

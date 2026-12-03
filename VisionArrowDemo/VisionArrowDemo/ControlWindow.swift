@@ -435,7 +435,9 @@ struct RouteControls: View {
                     Text("地面 provider：\(route.floorProviderDescription)")
                     if route.configuration.usesReconstructedGround {
                         let meshArrows = route.layout.placements.filter { $0.ground.source == .mesh }.count
+                        let diag = route.layout.stairDiagnostics
                         Text("场景网格：\(route.meshProviderDescription) · \(route.meshPatchCount) 块 · \(route.meshTriangleCount) 面 · \(meshArrows) 支箭头")
+                        Text("楼梯感知：台阶平面 \(route.stairPlaneCount) · 逐级 \(diag.stepArrows) / 斜面 \(diag.slopeArrows) · 拒收 空 \(diag.rejectNoHit)/高 \(diag.rejectHeight)/斜 \(diag.rejectNormal)")
                     }
                     Text("会话 \(route.sessionGeneration) / 有效期 \(route.coordinateEpoch)：\(route.coordinateValidity.rawValue)")
                     Text("追踪路点 \(route.trackedWaypointCount)/\(route.waypoints.count) · 当前段 \(route.localSegmentStatus() ? "可用" : "待验证")")

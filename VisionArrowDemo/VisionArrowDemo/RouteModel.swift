@@ -75,6 +75,7 @@ final class RouteModel: ObservableObject {
     private var recordedSegments: [(kind: SegmentKind, length3D: Float)] = []
     private var floorSurfaces: [UUID: FloorSurface] = [:]
     private var mesh = WalkableMeshIndex()
+    private var lastMeshSnapshotSync: TimeInterval = -.infinity
     private var offRouteSince: TimeInterval?
     private var localizationStarted: TimeInterval?
     private var localizationAttemptID: UUID?
@@ -144,6 +145,7 @@ final class RouteModel: ObservableObject {
     var canSave: Bool { hasUnsavedRoute && isRouteComplete && segmentLengths.count == waypoints.count - 1 && Set(waypoints.map(\.id)).isSubset(of: registeredIDs) }
     var hasDetectedFloor: Bool { floorSurfaces.values.contains { !$0.isStairs } }
     var floorPlaneCount: Int { floorSurfaces.values.filter { !$0.isStairs }.count }
+    var stairPlaneCount: Int { floorSurfaces.values.filter(\.isStairs).count }
     var meshPatchCount: Int { mesh.patchCount }
     var meshTriangleCount: Int { mesh.triangleCount }
     var activeGroundCoverage: String {
@@ -401,6 +403,7 @@ final class RouteModel: ObservableObject {
             coordinateValidity = .needsRevalidation
             log("routeLoaded", fields: ["name": definition.name])
             message = nil
+            if panelAction == nil { panelActionFeedback = nil }
             if isSessionActive, requiresRelocalization {
                 await restartLocalization(reason: "invalidatedCoordinates")
                 return
@@ -558,6 +561,7 @@ final class RouteModel: ObservableObject {
         rejectedSegments.removeAll()
         floorSurfaces.removeAll()
         mesh = WalkableMeshIndex()
+        lastMeshSnapshotSync = -.infinity
         fallbackReference = nil
         currentPosition = nil
         isTrackingDevice = false
@@ -587,6 +591,7 @@ final class RouteModel: ObservableObject {
         requiresRelocalization = false
         coordinateValidity = isTrackingDevice ? .usable : .needsRevalidation
         message = nil
+        if panelAction == nil { panelActionFeedback = nil }
         refreshLayout()
     }
     func recordStart() async { if phase == .markingStart, await appendWaypoint(.start) { phase = .marking; refreshLayout() } }
@@ -829,7 +834,10 @@ final class RouteModel: ObservableObject {
         let wasTracked = deviceWasTracked
         isTrackingDevice = sample.isTracked
         currentPosition = sample.isTracked ? sample.pose?.translation : nil
-        if let currentPosition, mesh.patchCount > 0 { mesh.prune(around: currentPosition) }
+        if let currentPosition, mesh.patchCount > 0 {
+            let routePoints = waypoints.indices.compactMap { candidatePosition($0) }
+            mesh.prune(around: currentPosition, keeping: routePoints)
+        }
         if sample.isTracked { deviceWasTracked = true }
         if !sample.isTracked, wasTracked, !waypoints.isEmpty { invalidateCoordinates(sample.reason) }
         resolveLocalSegment()
@@ -856,10 +864,18 @@ final class RouteModel: ObservableObject {
             updateProgress(position, scope)
         }
         refreshLayout()
+        if configuration.usesReconstructedGround, phase == .navigating, spatialBlockReason == .none,
+           let scope = segment(at: targetIndex), scope.kind.isVerticalTransition,
+           !hasVerticalGroundPlacement(for: scope),
+           now() - lastMeshSnapshotSync >= 3 {
+            lastMeshSnapshotSync = now()
+            tracking.syncMeshSnapshots()
+        }
         sampleCounter += 1
         if sampleCounter % 2 == 0 {
             let endpoints = [activeTarget - 1, activeTarget].filter { waypoints.indices.contains($0) }
             let stats = layout.statistics
+            let diag = layout.stairDiagnostics
             var fields: [String: String] = ["reason": sample.reason, "queryTime": String(sample.queryTime),
                 "target": String(targetIndex), "candidate": String(stats.candidate),
                 "placed": String(stats.placed), "visible": String(stats.visible),
@@ -867,6 +883,15 @@ final class RouteModel: ObservableObject {
                 "edge": String(stats.edge), "extended": String(stats.extended), "coverage": stats.coverage]
             fields["detectedFloor"] = String(layout.placements.filter { $0.ground.source == .detected }.count)
             fields["meshArrows"] = String(layout.placements.filter { $0.ground.source == .mesh }.count)
+            fields["stairPlaneArrows"] = String(layout.placements.filter { $0.ground.source == .stairPlane }.count)
+            fields["meshPatches"] = String(meshPatchCount)
+            fields["meshTris"] = String(meshTriangleCount)
+            fields["stairPlanes"] = String(stairPlaneCount)
+            fields["stepArrows"] = String(diag.stepArrows)
+            fields["slopeArrows"] = String(diag.slopeArrows)
+            fields["stairRejectNoHit"] = String(diag.rejectNoHit)
+            fields["stairRejectHeight"] = String(diag.rejectHeight)
+            fields["stairRejectNormal"] = String(diag.rejectNormal)
             fields["endpoints"] = endpoints.map { "\(waypoints[$0].id):\(waypoints[$0].trackingState.rawValue)" }.joined(separator: ";")
             fields.merge(nextSegmentFields()) { _, new in new }
             if let placement = layout.placements.last(where: { $0.segment == activeTarget }) {
@@ -940,6 +965,10 @@ final class RouteModel: ObservableObject {
             targetIndex += 1
             offRouteSince = nil
             log("waypointAdvanced")
+            if configuration.usesReconstructedGround, segment(at: targetIndex)?.kind.isVerticalTransition == true {
+                lastMeshSnapshotSync = now()
+                tracking.syncMeshSnapshots()
+            }
         }
     }
     func startNavigation() async {
@@ -962,6 +991,11 @@ final class RouteModel: ObservableObject {
             enqueueSummary(summary)
             log("navigationStarted")
             message = nil
+            if panelAction == nil { panelActionFeedback = nil }
+            if configuration.usesReconstructedGround {
+                lastMeshSnapshotSync = now()
+                tracking.syncMeshSnapshots()
+            }
             refreshLayout()
         } catch { message = "无法分配试走编号：\(error.localizedDescription)" }
     }
@@ -980,7 +1014,15 @@ final class RouteModel: ObservableObject {
             if let platform = ground.platformSurface(at: point) {
                 return GroundMatch(height: platform.height, source: .detected)
             }
-            return mesh.surface(at: point, eyeHeight: ground.expectedEyeHeight ?? 1.60)
+            if ground.scope.kind.isStairs {
+                let direction = simd_normalize(SIMD3(ground.scope.b.x - ground.scope.a.x, 0, ground.scope.b.z - ground.scope.a.z))
+                if let stair = ground.stairPlaneSurface(at: point, direction: direction, heightRange: ground.verticalHeightRange) {
+                    return GroundMatch(height: stair.height, source: .stairPlane)
+                }
+            }
+            return mesh.surface(at: point, eyeHeight: ground.expectedEyeHeight ?? 1.60,
+                                heightTolerance: ground.verticalHeightTolerance,
+                                heightRange: ground.verticalHeightRange)
                 .map { GroundMatch(height: $0.height, source: .mesh) }
         }
         return ground.match(at: point, strict: ground.strictFloor(at: point))
@@ -1102,6 +1144,17 @@ final class RouteModel: ObservableObject {
         renderTick += 1
     }
 
+    private func hasVerticalGroundPlacement(for scope: SegmentScope) -> Bool {
+        layout.placements.contains {
+            guard $0.segment == scope.index else { return false }
+            if scope.kind.isStairs {
+                return ($0.ground.source == .mesh || $0.ground.source == .stairPlane)
+                    && ($0.scale < 1 || $0.surfaceNormal != nil)
+            }
+            return $0.ground.source == .mesh
+        }
+    }
+
     private func makeDirectionTarget(_ position: SIMD3<Float>, _ scope: SegmentScope, projectedDistance: Float) -> DirectionTarget? {
         let kind: DirectionTarget.Kind
         let point: SIMD3<Float>
@@ -1110,10 +1163,7 @@ final class RouteModel: ObservableObject {
             kind = .rejoin
             point = scope.point(at: projectedDistance)
         } else if configuration.usesReconstructedGround, scope.kind.isVerticalTransition {
-            let hasGround = layout.placements.contains {
-                $0.segment == scope.index && $0.ground.source == .mesh && (!scope.kind.isStairs || $0.scale < 1)
-            }
-            guard !hasGround else { return nil }
+            guard !hasVerticalGroundPlacement(for: scope) else { return nil }
             kind = scope.kind.isStairs ? .stairPlatform : .rampEnd
             point = scope.b
         } else {

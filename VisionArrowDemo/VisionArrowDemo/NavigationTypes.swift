@@ -110,6 +110,11 @@ enum TrackingInput {
     func prepareAnchor(at pose: simd_float4x4) -> UUID
     func addAnchor(id: UUID) async throws
     func removeAnchor(id: UUID) async throws
+    func syncMeshSnapshots()
+}
+
+@MainActor extension TrackingSource {
+    func syncMeshSnapshots() {}
 }
 
 struct NavigationConfiguration {
@@ -229,6 +234,7 @@ struct LayoutStatistics: Equatable, Codable {
 struct NavigationLayout {
     var placements: [ArrowPlacement] = []
     var statistics = LayoutStatistics()
+    var stairDiagnostics = StairDiagnostics()
     var currentCoverage: String?
     var previewUnavailable = false
     var groundBySegment: [Int: SegmentGround] = [:]
@@ -247,7 +253,7 @@ struct DirectionTarget {
 }
 
 struct GroundMatch {
-    enum Source: String { case detected, edge, bridged, extended, fallback, mesh }
+    enum Source: String { case detected, edge, bridged, extended, fallback, mesh, stairPlane }
     let height: Float
     let source: Source
     var planeID: UUID? = nil
@@ -256,17 +262,21 @@ struct GroundMatch {
 struct SegmentGround {
     let scope: SegmentScope
     let floors: [FloorSurface]
+    let stairFloors: [FloorSurface]
     let fallback: FallbackFloorReference?
     let configuration: NavigationConfiguration
     let expectedEyeHeight: Float?
     let mainHeight: Float?
+    let startFloorHeight: Float?
+    let endFloorHeight: Float?
     let usesVerticalGround: Bool
 
     init(scope: SegmentScope, device: SIMD3<Float>, floors: [FloorSurface],
          fallback: FallbackFloorReference?, configuration: NavigationConfiguration) {
         self.scope = scope
-        let floors = floors.filter { !$0.isStairs }
-        self.floors = floors
+        let flatFloors = floors.filter { !$0.isStairs }
+        self.floors = flatFloors
+        self.stairFloors = floors.filter(\.isStairs)
         self.fallback = fallback
         self.configuration = configuration
         // Use fixed samples spanning the segment so the reference does not change with the visible window.
@@ -275,11 +285,11 @@ struct SegmentGround {
         let indices = last >= 0 ? Array(stride(from: 0, to: last, by: step)) + [last] : []
         let points = indices.map { scope.point(at: configuration.arrowDistance($0)) }
         usesVerticalGround = configuration.usesReconstructedGround && scope.kind.isVerticalTransition
-        let deviceHeight = RouteLayout.unambiguousEyeHeight(at: device, floors: floors)
-        let segmentHeight = points.lazy.compactMap { RouteLayout.unambiguousEyeHeight(at: $0, floors: floors) }.first
+        let deviceHeight = RouteLayout.unambiguousEyeHeight(at: device, floors: flatFloors)
+        let segmentHeight = points.lazy.compactMap { RouteLayout.unambiguousEyeHeight(at: $0, floors: flatFloors) }.first
         let reference: Float?
         if usesVerticalGround {
-            let heights = [scope.a, scope.b].compactMap { RouteLayout.unambiguousEyeHeight(at: $0, floors: floors) }
+            let heights = [scope.a, scope.b].compactMap { RouteLayout.unambiguousEyeHeight(at: $0, floors: flatFloors) }
             if heights.count == 2, abs(heights[0] - heights[1]) <= 0.25 {
                 reference = (heights[0] + heights[1]) / 2
             } else {
@@ -291,9 +301,20 @@ struct SegmentGround {
             reference = deviceHeight ?? segmentHeight
         }
         expectedEyeHeight = reference
+        if usesVerticalGround {
+            let startFloor = RouteLayout.detectedFloor(near: scope.a, floors: flatFloors, expectedEyeHeight: reference)
+                ?? RouteLayout.detectedFloor(near: scope.a, floors: flatFloors, expectedEyeHeight: reference, margin: 0.15)
+            let endFloor = RouteLayout.detectedFloor(near: scope.b, floors: flatFloors, expectedEyeHeight: reference)
+                ?? RouteLayout.detectedFloor(near: scope.b, floors: flatFloors, expectedEyeHeight: reference, margin: 0.15)
+            startFloorHeight = startFloor?.height
+            endFloorHeight = endFloor?.height
+        } else {
+            startFloorHeight = nil
+            endFloorHeight = nil
+        }
         if abs(scope.b.y - scope.a.y) <= 0.15 {
             let heights = points.compactMap {
-                RouteLayout.detectedFloor(near: $0, floors: floors, expectedEyeHeight: reference)?.height
+                RouteLayout.detectedFloor(near: $0, floors: flatFloors, expectedEyeHeight: reference)?.height
             }.sorted()
             if heights.count >= 2 {
                 let middle = heights.count / 2
@@ -306,11 +327,106 @@ struct SegmentGround {
         }
     }
 
+    var verticalHeightRange: ClosedRange<Float> {
+        let eye = expectedEyeHeight ?? 1.60
+        let low = min(startFloorHeight ?? (scope.a.y - eye), endFloorHeight ?? (scope.b.y - eye))
+        let high = max(startFloorHeight ?? (scope.a.y - eye), endFloorHeight ?? (scope.b.y - eye))
+        return (low - 0.20)...(high + 0.20)
+    }
+
+    var verticalHeightTolerance: Float {
+        max(0.45, min(abs(scope.b.y - scope.a.y) * 0.65, 0.95))
+    }
+
+    func flatBufferSurface(at point: SIMD3<Float>, referenceHeight: Float) -> WalkableMeshIndex.Surface? {
+        let candidates = floors.filter { floor in
+            floor.contains(point) && abs(floor.height - referenceHeight) <= 0.08
+        }
+        guard let best = candidates.min(by: { abs($0.height - referenceHeight) < abs($1.height - referenceHeight) }) else {
+            return nil
+        }
+        return .init(height: best.height, normal: [0, 1, 0])
+    }
+
+    func contiguousFlatBufferEnd(fromStart: Bool, maxSpan: Float, spacing: Float) -> Float? {
+        let limit = min(scope.length, maxSpan)
+        if fromStart {
+            guard let refH = startFloorHeight else { return nil }
+            var furthest: Float?
+            var d: Float = 0
+            while d <= limit + 0.001 {
+                guard flatBufferSurface(at: scope.point(at: d), referenceHeight: refH) != nil else { break }
+                furthest = d
+                d += spacing
+            }
+            return furthest
+        } else {
+            guard let refH = endFloorHeight else { return nil }
+            let lowerLimit = max(0, scope.length - limit)
+            var earliest: Float?
+            var d = scope.length
+            while d >= lowerLimit - 0.001 {
+                guard flatBufferSurface(at: scope.point(at: d), referenceHeight: refH) != nil else { break }
+                earliest = d
+                d -= spacing
+            }
+            return earliest
+        }
+    }
+
+    func bufferPlatformSurface(at point: SIMD3<Float>, distance: Float,
+                               startBufferEnd: Float?, endBufferStart: Float?) -> WalkableMeshIndex.Surface? {
+        if let startBufferEnd, distance <= startBufferEnd + 0.001, let refH = startFloorHeight,
+           let surface = flatBufferSurface(at: point, referenceHeight: refH) {
+            return surface
+        }
+        if let endBufferStart, distance >= endBufferStart - 0.001, let refH = endFloorHeight,
+           let surface = flatBufferSurface(at: point, referenceHeight: refH) {
+            return surface
+        }
+        return platformSurface(at: point)
+    }
+
+    func stairPlaneSurface(at point: SIMD3<Float>, direction: SIMD3<Float>,
+                           heightRange: ClosedRange<Float>) -> WalkableMeshIndex.Surface? {
+        guard !stairFloors.isEmpty else { return nil }
+        let dir2 = SIMD2(direction.x, direction.z)
+        let dirLength = simd_length(dir2)
+        guard dirLength > 0.001 else { return nil }
+        let unitDir = dir2 / dirLength
+        let eye = expectedEyeHeight ?? 1.60
+        let expected = point.y - eye
+        let tolerance = verticalHeightTolerance
+        let candidates = stairFloors.filter { plane in
+            guard plane.transform.isFinite, plane.width.isFinite, plane.depth.isFinite,
+                  plane.width > 0, plane.depth > 0,
+                  plane.contains(point, margin: 0.03),
+                  (0.40...2.60).contains(point.y - plane.height),
+                  heightRange.contains(plane.height),
+                  abs(plane.height - expected) <= tolerance else { return false }
+            let xAxis = SIMD2(plane.transform.columns.0.x, plane.transform.columns.0.z)
+            let zAxis = SIMD2(plane.transform.columns.2.x, plane.transform.columns.2.z)
+            let spanAlongRoute = abs(simd_dot(xAxis, unitDir)) * plane.width + abs(simd_dot(zAxis, unitDir)) * plane.depth
+            // Only accept single-tread or small transition planes; reject whole-flight bounding rectangles.
+            return spanAlongRoute >= 0.14 && spanAlongRoute <= 0.62
+        }
+        guard let best = candidates.min(by: { a, b in
+            let ea = abs(a.height - expected), eb = abs(b.height - expected)
+            if abs(ea - eb) >= 0.05 { return ea < eb }
+            let da = horizontalDistance(point, a.center), db = horizontalDistance(point, b.center)
+            return da == db ? a.id.uuidString < b.id.uuidString : da < db
+        }) else { return nil }
+        return .init(height: best.height, normal: [0, 1, 0])
+    }
+
     func platformSurface(at point: SIMD3<Float>) -> WalkableMeshIndex.Surface? {
-        guard min(horizontalDistance(point, scope.a), horizontalDistance(point, scope.b)) <= 0.65,
-              let floor = RouteLayout.detectedFloor(near: point, floors: floors,
-                                                   expectedEyeHeight: expectedEyeHeight ?? 1.60),
-              abs(point.y - floor.height - (expectedEyeHeight ?? 1.60)) <= 0.12 else { return nil }
+        let nearStart = horizontalDistance(point, scope.a) <= 0.65
+        let nearEnd = horizontalDistance(point, scope.b) <= 0.65
+        guard nearStart || nearEnd else { return nil }
+        let eye = expectedEyeHeight ?? 1.60
+        guard let floor = RouteLayout.detectedFloor(near: point, floors: floors, expectedEyeHeight: eye) else { return nil }
+        let tolerance: Float = (horizontalDistance(point, scope.a) <= 0.15 || horizontalDistance(point, scope.b) <= 0.15) ? 0.25 : 0.12
+        guard abs(point.y - floor.height - eye) <= tolerance else { return nil }
         return .init(height: floor.height, normal: [0, 1, 0])
     }
 
@@ -381,6 +497,9 @@ enum RouteLayout {
                                            clearance: clearance, active: active)
                 result.placements.append(contentsOf: profile.arrows)
                 result.statistics.candidate += profile.arrows.count + profile.missing
+                if scope.index == current.index || !current.kind.isStairs {
+                    result.stairDiagnostics = profile.diagnostics
+                }
                 continue
             }
             let first = max(0, Int(ceil((lower - configuration.arrowOffset) / configuration.arrowSpacing)))
@@ -392,7 +511,9 @@ enum RouteLayout {
                 for index in first...last {
                     result.statistics.candidate += 1
                     let point = scope.point(at: configuration.arrowDistance(index))
-                    let sensed = mesh.surface(at: point, eyeHeight: ground.expectedEyeHeight ?? 1.60)
+                    let sensed = mesh.surface(at: point, eyeHeight: ground.expectedEyeHeight ?? 1.60,
+                                              heightTolerance: ground.verticalHeightTolerance,
+                                              heightRange: ground.verticalHeightRange)
                     guard let surface = sensed ?? ground.platformSurface(at: point) else { continue }
                     let tangent = simd_normalize(direction - surface.normal * simd_dot(direction, surface.normal))
                     result.placements.append(ArrowPlacement(id: "\(scope.startID)-\(scope.endID)-\(index)",
@@ -423,7 +544,7 @@ enum RouteLayout {
                 case .bridged: result.statistics.bridged += 1
                 case .extended: result.statistics.extended += 1
                 case .edge: result.statistics.edge += 1
-                case .detected, .mesh: break
+                case .detected, .mesh, .stairPlane: break
                 }
             }
         }

@@ -14,7 +14,8 @@ struct WalkableTriangle: Sendable {
         guard length.isFinite, length > 0.000001 else { return nil }
         var normal = cross / length
         if let outwardNormal, simd_dot(normal, outwardNormal) < 0 { normal = -normal }
-        guard normal.y >= 0.85 else { return nil }
+        // Accept up to ~49 deg slopes so TSDF-smoothed stair flights remain indexable while rejecting vertical risers.
+        guard normal.y >= 0.65 else { return nil }
         self.a = a
         self.b = b
         self.c = c
@@ -35,7 +36,9 @@ struct WalkableTriangle: Sendable {
         for (first, second) in [(a, b), (b, c), (c, a)] {
             let start = SIMD2(first.x, first.z), end = SIMD2(second.x, second.z)
             let edge = end - start
-            let fraction = min(max(simd_dot(point - start, edge) / simd_length_squared(edge), 0), 1)
+            let edgeLengthSq = simd_length_squared(edge)
+            guard edgeLengthSq > 0.0000001 else { continue }
+            let fraction = min(max(simd_dot(point - start, edge) / edgeLengthSq, 0), 1)
             let distance = simd_distance(point, start + edge * fraction)
             if distance <= radius, nearest.map({ distance < $0.distance }) ?? true {
                 nearest = (first.y + fraction * (second.y - first.y), distance)
@@ -48,7 +51,45 @@ struct WalkableTriangle: Sendable {
 struct MeshPatchChunk: Sendable {
     let id: UUID
     let center: SIMD3<Float>
+    let minBounds: SIMD3<Float>
+    let maxBounds: SIMD3<Float>
     let triangles: [WalkableTriangle]
+
+    init(id: UUID, center: SIMD3<Float>? = nil, triangles: [WalkableTriangle]) {
+        self.id = id
+        self.triangles = triangles
+        if let first = triangles.first {
+            var low = simd_min(first.a, simd_min(first.b, first.c))
+            var high = simd_max(first.a, simd_max(first.b, first.c))
+            for triangle in triangles.dropFirst() {
+                low = simd_min(low, simd_min(triangle.a, simd_min(triangle.b, triangle.c)))
+                high = simd_max(high, simd_max(triangle.a, simd_max(triangle.b, triangle.c)))
+            }
+            self.minBounds = low
+            self.maxBounds = high
+            self.center = (low + high) * 0.5
+        } else {
+            let fallback = center ?? .zero
+            self.minBounds = fallback
+            self.maxBounds = fallback
+            self.center = fallback
+        }
+    }
+
+    func horizontalDistanceToBounds(from point: SIMD3<Float>) -> Float {
+        let dx = max(max(minBounds.x - point.x, 0), point.x - maxBounds.x)
+        let dz = max(max(minBounds.z - point.z, 0), point.z - maxBounds.z)
+        return hypot(dx, dz)
+    }
+}
+
+struct StairDiagnostics: Equatable, Codable {
+    var stepArrows = 0
+    var slopeArrows = 0
+    var stairPlaneArrows = 0
+    var rejectNoHit = 0
+    var rejectHeight = 0
+    var rejectNormal = 0
 }
 
 struct WalkableMeshIndex {
@@ -57,11 +98,39 @@ struct WalkableMeshIndex {
         let normal: SIMD3<Float>
     }
 
+    enum SurfaceLookup {
+        case hit(Surface)
+        case noHit
+        case heightRejected
+
+        var surface: Surface? {
+            if case .hit(let value) = self { return value }
+            return nil
+        }
+
+        var isHeightRejected: Bool {
+            if case .heightRejected = self { return true }
+            return false
+        }
+    }
+
     private typealias Cell = SIMD2<Int>
     private struct Patch {
         let center: SIMD3<Float>
+        let minBounds: SIMD3<Float>
+        let maxBounds: SIMD3<Float>
         let cells: [Cell]
         let count: Int
+
+        func horizontalDistanceToBounds(from point: SIMD3<Float>) -> Float {
+            let dx = max(max(minBounds.x - point.x, 0), point.x - maxBounds.x)
+            let dz = max(max(minBounds.z - point.z, 0), point.z - maxBounds.z)
+            return hypot(dx, dz)
+        }
+
+        func intersectsHorizontal(minX: Float, maxX: Float, minZ: Float, maxZ: Float) -> Bool {
+            maxBounds.x >= minX && minBounds.x <= maxX && maxBounds.z >= minZ && minBounds.z <= maxZ
+        }
     }
     private var patches: [UUID: Patch] = [:]
     private var cells: [Cell: [UUID: [WalkableTriangle]]] = [:]
@@ -92,21 +161,42 @@ struct WalkableMeshIndex {
         }
         guard count > 0 else { return }
         for (cell, triangles) in buckets { cells[cell, default: [:]][id] = triangles }
-        patches[id] = Patch(center: chunk.center, cells: Array(buckets.keys), count: count)
+        patches[id] = Patch(center: chunk.center, minBounds: chunk.minBounds, maxBounds: chunk.maxBounds,
+                            cells: Array(buckets.keys), count: count)
         triangleCount += count
     }
 
-    mutating func prune(around position: SIMD3<Float>) {
-        let distant = patches.filter { horizontalDistance($0.value.center, position) > 9 }.keys
+    mutating func prune(around position: SIMD3<Float>, keeping routePoints: [SIMD3<Float>] = [],
+                        maxDistance: Float = 18) {
+        var routeBox: (minX: Float, maxX: Float, minZ: Float, maxZ: Float)?
+        if let first = routePoints.first {
+            var minX = first.x, maxX = first.x, minZ = first.z, maxZ = first.z
+            for point in routePoints.dropFirst() {
+                minX = min(minX, point.x); maxX = max(maxX, point.x)
+                minZ = min(minZ, point.z); maxZ = max(maxZ, point.z)
+            }
+            routeBox = (minX - 3, maxX + 3, minZ - 3, maxZ + 3)
+        }
+        let distant = patches.filter { _, patch in
+            guard patch.horizontalDistanceToBounds(from: position) > maxDistance else { return false }
+            if let box = routeBox,
+               patch.intersectsHorizontal(minX: box.minX, maxX: box.maxX, minZ: box.minZ, maxZ: box.maxZ) {
+                return false
+            }
+            return true
+        }.keys
         for id in distant { update(id, with: nil) }
     }
 
-    func surface(at point: SIMD3<Float>, eyeHeight: Float, radius: Float = 0.045,
-                 heightTolerance: Float = 0.45) -> Surface? {
+    func lookup(at point: SIMD3<Float>, eyeHeight: Float, radius: Float = 0.045,
+                heightTolerance: Float = 0.45, heightRange: ClosedRange<Float>? = nil,
+                preferredNormalY: Float? = nil) -> SurfaceLookup {
         guard let low = cell(point.x - radius, point.z - radius),
-              let high = cell(point.x + radius, point.z + radius) else { return nil }
+              let high = cell(point.x + radius, point.z + radius) else { return .noHit }
         let position = SIMD2(point.x, point.z)
         let expected = point.y - eyeHeight
+        let clearanceRange: ClosedRange<Float> = heightRange == nil ? (0.45...2.40) : (0.40...2.60)
+        var hadContact = false
         var hits: [(surface: Surface, distance: Float)] = []
         for x in low.x...high.x {
             for z in low.y...high.y {
@@ -117,24 +207,40 @@ struct WalkableMeshIndex {
                         if low != high, let origin = cell(min(triangle.a.x, triangle.b.x, triangle.c.x),
                                                           min(triangle.a.z, triangle.b.z, triangle.c.z)),
                            x != max(low.x, origin.x) || z != max(low.y, origin.y) { continue }
-                        guard let contact = triangle.contact(at: position, radius: radius),
-                              (0.45...2.40).contains(point.y - contact.height),
+                        guard let contact = triangle.contact(at: position, radius: radius) else { continue }
+                        hadContact = true
+                        guard clearanceRange.contains(point.y - contact.height),
+                              heightRange.map({ $0.contains(contact.height) }) ?? true,
                               abs(contact.height - expected) <= heightTolerance else { continue }
                         hits.append((Surface(height: contact.height, normal: triangle.normal), contact.distance))
                     }
                 }
             }
         }
-        guard let distance = hits.map(\.distance).min() else { return nil }
+        guard let distance = hits.map(\.distance).min() else { return hadContact ? .heightRejected : .noHit }
         let nearest = hits.filter { $0.distance <= distance + 0.001 }.map(\.surface)
         guard let representative = nearest.min(by: {
             abs($0.height - expected) < abs($1.height - expected)
-        }) else { return nil }
-        let layer = nearest.filter { abs($0.height - representative.height) <= 0.10 }
-            .sorted { $0.height < $1.height }
+        }) else { return .noHit }
+        let rawLayer = nearest.filter { abs($0.height - representative.height) <= 0.10 }
+        let layer: [Surface]
+        if let preferredNormalY {
+            let flat = rawLayer.filter { $0.normal.y >= preferredNormalY }
+            layer = (flat.isEmpty ? rawLayer : flat).sorted { $0.height < $1.height }
+        } else {
+            layer = rawLayer.sorted { $0.height < $1.height }
+        }
         let normal = layer.reduce(SIMD3<Float>.zero) { $0 + $1.normal }
-        return Surface(height: (layer[(layer.count - 1) / 2].height + layer[layer.count / 2].height) / 2,
-                       normal: simd_normalize(normal))
+        let normalized = simd_length(normal) > 0.001 ? simd_normalize(normal) : SIMD3<Float>(0, 1, 0)
+        return .hit(Surface(height: (layer[(layer.count - 1) / 2].height + layer[layer.count / 2].height) / 2,
+                            normal: normalized))
+    }
+
+    func surface(at point: SIMD3<Float>, eyeHeight: Float, radius: Float = 0.045,
+                 heightTolerance: Float = 0.45, heightRange: ClosedRange<Float>? = nil,
+                 preferredNormalY: Float? = nil) -> Surface? {
+        lookup(at: point, eyeHeight: eyeHeight, radius: radius, heightTolerance: heightTolerance,
+               heightRange: heightRange, preferredNormalY: preferredNormalY).surface
     }
 
     private func cell(_ x: Float, _ z: Float) -> Cell? {
@@ -148,11 +254,12 @@ extension RouteLayout {
         private struct Sample {
             let index: Int
             let surface: WalkableMeshIndex.Surface
-            let fromMesh: Bool
+            let source: GroundMatch.Source
         }
 
         let arrows: [ArrowPlacement]
         let missing: Int
+        let diagnostics: StairDiagnostics
 
         init(ground: SegmentGround, mesh: WalkableMeshIndex, lower: Float, upper: Float,
              clearance: Float, active: Bool) {
@@ -160,35 +267,87 @@ extension RouteLayout {
             let direction = simd_normalize(SIMD3(scope.b.x - scope.a.x, 0, scope.b.z - scope.a.z))
             let side = SIMD3<Float>(-direction.z, 0, direction.x)
             let spacing: Float = 0.04
+            let treadNormalThreshold: Float = 0.90
+            let eyeHeight = ground.expectedEyeHeight ?? 1.60
+            let heightRange = ground.verticalHeightRange
+            let heightTolerance = ground.verticalHeightTolerance
             // A waypoint can lie at a tread edge. Keep those samples when calculating its center.
             let first = max(0, Int(ceil((lower - 0.60) / spacing)))
             let last = Int(floor(min(scope.length, upper + 0.60) / spacing))
-            guard first <= last else { arrows = []; missing = 0; return }
+            guard first <= last else { arrows = []; missing = 0; diagnostics = StairDiagnostics(); return }
 
+            let minStairSpan = max(0.50, abs(scope.b.y - scope.a.y) / 0.72)
+            let maxBufferSpan = max(0.65, scope.length - minStairSpan)
+            let startBufferEnd = ground.contiguousFlatBufferEnd(fromStart: true, maxSpan: maxBufferSpan, spacing: spacing)
+            let endBufferStart = ground.contiguousFlatBufferEnd(fromStart: false, maxSpan: maxBufferSpan, spacing: spacing)
+
+            var stats = StairDiagnostics()
             var plateaus: [[Sample]] = []
             var current: [Sample] = []
             for index in first...last {
-                let point = scope.point(at: Float(index) * spacing)
-                let eyeHeight = ground.expectedEyeHeight ?? 1.60
-                let center = mesh.surface(at: point, eyeHeight: eyeHeight)
-                let sides = center == nil ? [-Float(0.06), Float(0.06)].compactMap {
-                    mesh.surface(at: point + side * $0, eyeHeight: eyeHeight)
-                } : []
-                // Avoid placing an arrow on a seam or edge supported only on one side of the route.
-                let crossSection = sides.count == 2 && abs(sides[0].height - sides[1].height) <= 0.045 ? sides[0] : nil
-                let sensed = center ?? crossSection
-                guard let surface = sensed ?? ground.platformSurface(at: point),
-                      surface.normal.y >= 0.97 else { continue }
-                if let last = current.last, let first = current.first,
-                   index - last.index > 2 || abs(surface.height - first.surface.height) > 0.045 {
+                let distance = Float(index) * spacing
+                let point = scope.point(at: distance)
+                let centerLookup = mesh.lookup(at: point, eyeHeight: eyeHeight,
+                                               heightTolerance: heightTolerance, heightRange: heightRange,
+                                               preferredNormalY: treadNormalThreshold)
+                let centerSurface = centerLookup.surface
+                var horizontalMesh: WalkableMeshIndex.Surface?
+                if let centerSurface, centerSurface.normal.y >= treadNormalThreshold {
+                    horizontalMesh = centerSurface
+                } else {
+                    let sides = [-Float(0.08), Float(0.08)].compactMap { offset -> WalkableMeshIndex.Surface? in
+                        guard let hit = mesh.surface(at: point + side * offset, eyeHeight: eyeHeight,
+                                                     heightTolerance: heightTolerance, heightRange: heightRange,
+                                                     preferredNormalY: treadNormalThreshold),
+                              hit.normal.y >= treadNormalThreshold else { return nil }
+                        return hit
+                    }
+                    if sides.count == 2, abs(sides[0].height - sides[1].height) <= 0.045 {
+                        let normal = simd_normalize(sides[0].normal + sides[1].normal)
+                        horizontalMesh = WalkableMeshIndex.Surface(height: (sides[0].height + sides[1].height) / 2,
+                                                                   normal: normal)
+                    }
+                }
+
+                let sampleSurface: WalkableMeshIndex.Surface?
+                let sampleSource: GroundMatch.Source
+                if let horizontalMesh {
+                    sampleSurface = horizontalMesh
+                    sampleSource = .mesh
+                } else if let stairPlane = ground.stairPlaneSurface(at: point, direction: direction,
+                                                                    heightRange: heightRange) {
+                    sampleSurface = stairPlane
+                    sampleSource = .stairPlane
+                } else if let buffer = ground.bufferPlatformSurface(at: point, distance: distance,
+                                                                    startBufferEnd: startBufferEnd,
+                                                                    endBufferStart: endBufferStart),
+                          centerSurface.map({ abs($0.height - buffer.height) <= 0.08 }) ?? true {
+                    sampleSurface = buffer
+                    sampleSource = .detected
+                } else {
+                    sampleSurface = nil
+                    sampleSource = .mesh
+                }
+
+                guard let surface = sampleSurface else {
+                    if (lower...upper).contains(distance) {
+                        if centerSurface != nil { stats.rejectNormal += 1 }
+                        else if centerLookup.isHeightRejected { stats.rejectHeight += 1 }
+                        else { stats.rejectNoHit += 1 }
+                    }
+                    continue
+                }
+
+                if let previous = current.last, let leading = current.first,
+                   index - previous.index > 2 || abs(surface.height - leading.surface.height) > 0.045 {
                     plateaus.append(current)
                     current = []
                 }
-                current.append(Sample(index: index, surface: surface, fromMesh: sensed != nil))
+                current.append(Sample(index: index, surface: surface, source: sampleSource))
             }
             if !current.isEmpty { plateaus.append(current) }
 
-            var placements: [ArrowPlacement] = []
+            var placed: [(distance: Float, arrow: ArrowPlacement)] = []
             var observed: [ClosedRange<Float>] = []
             for samples in plateaus where samples.count >= 3 {
                 let start = Float(samples[0].index) * spacing
@@ -205,26 +364,67 @@ extension RouteLayout {
                     let firstStation = ceil((start + 0.12 - 0.25) / 0.50) * 0.50 + 0.25
                     distances = Array(stride(from: firstStation, through: end - 0.12, by: 0.50))
                 }
-                let source: GroundMatch.Source = samples.contains { $0.fromMesh } ? .mesh : .detected
+                let source: GroundMatch.Source
+                if samples.contains(where: { $0.source == .mesh }) { source = .mesh }
+                else if samples.contains(where: { $0.source == .stairPlane }) { source = .stairPlane }
+                else { source = .detected }
                 for distance in distances where (lower...upper).contains(distance) {
                     let point = scope.point(at: distance)
                     let id = Int((distance / spacing).rounded())
-                    placements.append(ArrowPlacement(id: "\(scope.startID)-\(scope.endID)-step-\(id)", segment: scope.index,
-                        position: [point.x, height + clearance, point.z], direction: direction, isActive: active,
-                        ground: GroundMatch(height: height, source: source),
-                        scale: isStep ? min(0.72, (end - start + spacing) / 0.24) : 1))
+                    let scale: Float = isStep ? min(0.72, (end - start + spacing) / 0.24) : 1
+                    placed.append((distance, ArrowPlacement(id: "\(scope.startID)-\(scope.endID)-step-\(id)",
+                        segment: scope.index, position: [point.x, height + clearance, point.z],
+                        direction: direction, isActive: active,
+                        ground: GroundMatch(height: height, source: source), scale: scale)))
+                    if isStep && (source == .mesh || source == .stairPlane) { stats.stepArrows += 1 }
+                    if source == .stairPlane { stats.stairPlaneArrows += 1 }
                 }
             }
-            var unobserved = 0
+
+            // L2: Fill gaps where TSDF reconstructed a smooth sloped flight instead of discrete flat treads.
+            var gaps: [ClosedRange<Float>] = []
             var cursor = lower
-            for interval in observed {
+            for interval in observed.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                if interval.lowerBound - cursor >= 0.45 { gaps.append(cursor...interval.lowerBound) }
+                cursor = max(cursor, interval.upperBound)
+            }
+            if upper - cursor >= 0.45 { gaps.append(cursor...upper) }
+
+            let l1Distances = placed.map(\.distance)
+            for gap in gaps {
+                let firstStation = ceil((gap.lowerBound + 0.18 - 0.25) / 0.50) * 0.50 + 0.25
+                var stations = Array(stride(from: firstStation, through: gap.upperBound - 0.18, by: 0.50))
+                if stations.isEmpty { stations = [(gap.lowerBound + gap.upperBound) / 2] }
+                for distance in stations where (lower...upper).contains(distance) {
+                    guard !l1Distances.contains(where: { abs($0 - distance) < 0.24 }) else { continue }
+                    let point = scope.point(at: distance)
+                    guard let surface = mesh.surface(at: point, eyeHeight: eyeHeight, radius: 0.08,
+                                                     heightTolerance: heightTolerance, heightRange: heightRange)
+                    else { continue }
+                    let rawTangent = direction - surface.normal * simd_dot(direction, surface.normal)
+                    let tangent = simd_length(rawTangent) > 0.001 ? simd_normalize(rawTangent) : direction
+                    let id = Int((distance / spacing).rounded())
+                    placed.append((distance, ArrowPlacement(id: "\(scope.startID)-\(scope.endID)-slope-\(id)",
+                        segment: scope.index, position: [point.x, surface.height + clearance, point.z],
+                        direction: tangent, isActive: active,
+                        ground: GroundMatch(height: surface.height, source: .mesh),
+                        scale: 0.85, surfaceNormal: surface.normal)))
+                    stats.slopeArrows += 1
+                    observed.append(max(lower, distance - 0.25)...min(upper, distance + 0.25))
+                }
+            }
+
+            var unobserved = 0
+            cursor = lower
+            for interval in observed.sorted(by: { $0.lowerBound < $1.lowerBound }) {
                 let gap = interval.lowerBound - cursor
                 if gap >= 0.38 { unobserved += max(1, Int(gap / 0.28)) }
                 cursor = max(cursor, interval.upperBound)
             }
             if upper - cursor >= 0.38 { unobserved += max(1, Int((upper - cursor) / 0.28)) }
-            arrows = placements
+            arrows = placed.sorted { $0.distance < $1.distance }.map(\.arrow)
             missing = unobserved
+            diagnostics = stats
         }
     }
 }
