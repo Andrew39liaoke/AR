@@ -1,0 +1,696 @@
+import Foundation
+import simd
+
+/// Semantic surface classes aligned with ARKit `MeshAnchor.MeshClassification` raw values.
+public enum SemanticSurfaceClass: UInt8, Codable, Sendable, Equatable {
+    case none = 0
+    case wall = 1
+    case floor = 2
+    case ceiling = 3
+    case table = 4
+    case seat = 5
+    case window = 6
+    case door = 7
+    case stairs = 8
+    case bed = 9
+    case cabinet = 10
+    case homeAppliance = 11
+    case tv = 12
+    case plant = 13
+
+    public var isStaticObstacleClass: Bool {
+        switch self {
+        case .wall, .table, .seat, .bed, .cabinet, .homeAppliance, .tv, .plant:
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var isFurnitureClass: Bool {
+        switch self {
+        case .table, .seat, .bed, .cabinet, .homeAppliance, .tv, .plant:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Six semantic layers for RoomPlan-style layered 3D inspection and `.usdz` / `.obj` export.
+public enum MapVisualLayer: String, Codable, Sendable, CaseIterable, Identifiable {
+    case floor
+    case wall
+    case doorWindow
+    case furniture
+    case stairs
+    case ceiling
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .floor: return "地面"
+        case .wall: return "墙体"
+        case .doorWindow: return "门窗"
+        case .furniture: return "家具"
+        case .stairs: return "楼梯"
+        case .ceiling: return "天花板"
+        }
+    }
+
+    public var usdPrimName: String {
+        switch self {
+        case .floor: return "Floor"
+        case .wall: return "Wall"
+        case .doorWindow: return "DoorWindow"
+        case .furniture: return "Furniture"
+        case .stairs: return "Stairs"
+        case .ceiling: return "Ceiling"
+        }
+    }
+
+    public var defaultVisibleInInspector: Bool {
+        self != .ceiling
+    }
+
+    /// RoomPlan-inspired clean architectural RGB palette (linear-friendly sRGB 0...1).
+    public var rgbColor: SIMD3<Float> {
+        switch self {
+        case .floor:      return SIMD3(0.42, 0.78, 0.74) // Soft sage-teal
+        case .wall:       return SIMD3(0.84, 0.90, 0.96) // Crisp pale blue-white
+        case .doorWindow: return SIMD3(0.32, 0.76, 0.98) // Bright sky highlight
+        case .furniture:  return SIMD3(0.71, 0.75, 0.79) // Calm muted slate
+        case .stairs:     return SIMD3(0.98, 0.72, 0.28) // Warm amber gold
+        case .ceiling:    return SIMD3(0.92, 0.93, 0.95) // Soft light gray
+        }
+    }
+}
+
+/// Nursing home POI category presets for rapid on-the-fly tagging.
+public enum POICategory: String, Codable, Sendable, CaseIterable, Identifiable {
+    case room
+    case nurseStation
+    case corridor
+    case activityRoom
+    case dining
+    case restroom
+    case entrance
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .room: return "房间"
+        case .nurseStation: return "护理站"
+        case .corridor: return "走廊"
+        case .activityRoom: return "活动室"
+        case .dining: return "餐厅"
+        case .restroom: return "卫生间"
+        case .entrance: return "出入口"
+        case .custom: return "自定义"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .room: return "bed.double.fill"
+        case .nurseStation: return "cross.case.fill"
+        case .corridor: return "arrow.left.and.right"
+        case .activityRoom: return "figure.socialdance"
+        case .dining: return "fork.knife"
+        case .restroom: return "figure.stand"
+        case .entrance: return "door.left.hand.open"
+        case .custom: return "mappin.circle.fill"
+        }
+    }
+
+    public var rgbColor: SIMD3<Float> {
+        switch self {
+        case .room:         return SIMD3(0.24, 0.64, 0.98)
+        case .nurseStation: return SIMD3(0.96, 0.30, 0.34)
+        case .corridor:     return SIMD3(0.20, 0.80, 0.78)
+        case .activityRoom: return SIMD3(0.98, 0.66, 0.18)
+        case .dining:       return SIMD3(0.32, 0.84, 0.44)
+        case .restroom:     return SIMD3(0.66, 0.48, 0.98)
+        case .entrance:     return SIMD3(0.96, 0.46, 0.70)
+        case .custom:       return SIMD3(0.98, 0.84, 0.24)
+        }
+    }
+}
+
+/// Named point of interest tagged along the scan or edited later during inspection.
+public struct NamedPOI: Codable, Sendable, Identifiable, Equatable {
+    public let id: UUID
+    public var name: String
+    public var category: POICategory
+    public var floorID: Int
+    public var roomID: UUID?
+    public var positionInMap: SIMD3<Float>
+    public var nearestAnchorID: UUID?
+    public var note: String
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        category: POICategory,
+        floorID: Int = 1,
+        roomID: UUID? = nil,
+        positionInMap: SIMD3<Float>,
+        nearestAnchorID: UUID? = nil,
+        note: String = "",
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.category = category
+        self.floorID = floorID
+        self.roomID = roomID
+        self.positionInMap = positionInMap
+        self.nearestAnchorID = nearestAnchorID
+        self.note = note
+        self.createdAt = createdAt
+    }
+}
+
+public enum AnchorKind: String, Codable, Sendable, Equatable {
+    case origin
+    case corridor
+    case roomTransition
+    case poi
+    case stairBoundary
+}
+
+/// Persisted WorldAnchor entry in Map Space forming the local relocalization anchor chain.
+public struct AnchorNode: Codable, Sendable, Identifiable, Equatable {
+    public var id: UUID { worldAnchorID }
+    public let worldAnchorID: UUID
+    /// Column-major 4x4 matrix (`mapFromAnchor`) stored as 16 floats.
+    public let mapFromAnchor: [Float]
+    public let floorID: Int
+    public let kind: AnchorKind
+
+    public init(
+        worldAnchorID: UUID,
+        matrix: simd_float4x4,
+        floorID: Int = 1,
+        kind: AnchorKind = .corridor
+    ) {
+        self.worldAnchorID = worldAnchorID
+        self.mapFromAnchor = matrix.flatColumnMajorArray
+        self.floorID = floorID
+        self.kind = kind
+    }
+
+    public init(
+        worldAnchorID: UUID,
+        mapFromAnchor: [Float],
+        floorID: Int = 1,
+        kind: AnchorKind = .corridor
+    ) {
+        self.worldAnchorID = worldAnchorID
+        self.mapFromAnchor = mapFromAnchor
+        self.floorID = floorID
+        self.kind = kind
+    }
+
+    public var matrix: simd_float4x4 {
+        simd_float4x4(flatColumnMajorArray: mapFromAnchor)
+    }
+
+    public var positionInMap: SIMD3<Float> {
+        let m = matrix
+        return SIMD3(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+    }
+}
+
+/// Sample along the user's physically walked floor trajectory recorded during scanning.
+public struct WalkedTrajectoryPoint: Codable, Sendable, Equatable {
+    public let positionInMap: SIMD3<Float>
+    public let floorID: Int
+    public let roomID: UUID?
+
+    public init(positionInMap: SIMD3<Float>, floorID: Int = 1, roomID: UUID? = nil) {
+        self.positionInMap = positionInMap
+        self.floorID = floorID
+        self.roomID = roomID
+    }
+}
+
+/// Summary of an ARKit `RoomAnchor` captured during scanning.
+public struct SavedRoomSummary: Codable, Sendable, Identifiable, Equatable {
+    public let id: UUID
+    public var label: String
+    public let boundsMin: SIMD3<Float>
+    public let boundsMax: SIMD3<Float>
+
+    public init(id: UUID, label: String, boundsMin: SIMD3<Float>, boundsMax: SIMD3<Float>) {
+        self.id = id
+        self.label = label
+        self.boundsMin = boundsMin
+        self.boundsMax = boundsMax
+    }
+
+    public func contains(_ point: SIMD3<Float>, margin: Float = 0.25) -> Bool {
+        point.x >= boundsMin.x - margin && point.x <= boundsMax.x + margin &&
+        point.y >= boundsMin.y - margin && point.y <= boundsMax.y + margin &&
+        point.z >= boundsMin.z - margin && point.z <= boundsMax.z + margin
+    }
+}
+
+/// A single cached mesh block captured from ARKit `SceneReconstructionProvider` in Map Space.
+/// Bounds are always computed from real vertices rather than the anchor origin.
+public struct CapturedMeshChunk: Codable, Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let vertices: [SIMD3<Float>]
+    public let triangleIndices: [UInt32]
+    public let faceClassifications: [UInt8]
+    public let boundsMin: SIMD3<Float>
+    public let boundsMax: SIMD3<Float>
+    public let approximateFloorArea: Float
+
+    public init(
+        id: UUID,
+        vertices: [SIMD3<Float>],
+        triangleIndices: [UInt32],
+        faceClassifications: [UInt8],
+        approximateFloorArea: Float = 0
+    ) {
+        self.id = id
+        self.vertices = vertices
+        self.triangleIndices = triangleIndices
+        self.faceClassifications = faceClassifications
+        self.approximateFloorArea = approximateFloorArea
+
+        if let first = vertices.first {
+            var minV = first
+            var maxV = first
+            for vertex in vertices.dropFirst() {
+                minV = simd_min(minV, vertex)
+                maxV = simd_max(maxV, vertex)
+            }
+            self.boundsMin = minV
+            self.boundsMax = maxV
+        } else {
+            self.boundsMin = .zero
+            self.boundsMax = .zero
+        }
+    }
+
+    public var faceCount: Int {
+        triangleIndices.count / 3
+    }
+}
+
+/// Horizontal plane patch captured from ARKit `PlaneDetectionProvider` in Map Space.
+public struct CapturedFloorPlane: Codable, Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let worldCorners: [SIMD3<Float>]
+    public let elevationY: Float
+    public let width: Float
+    public let depth: Float
+    public let isStairs: Bool
+
+    public init(
+        id: UUID,
+        worldCorners: [SIMD3<Float>],
+        elevationY: Float,
+        width: Float,
+        depth: Float,
+        isStairs: Bool = false
+    ) {
+        self.id = id
+        self.worldCorners = worldCorners
+        self.elevationY = elevationY
+        self.width = width
+        self.depth = depth
+        self.isStairs = isStairs
+    }
+
+    public var area: Float {
+        max(0, width * depth)
+    }
+}
+
+/// Raw triangle buffers ready for RealityKit `NavigationMeshResource` or `OcclusionMaterial`.
+public struct RawMeshBuffers: Sendable, Equatable {
+    public var vertices: [SIMD3<Float>]
+    public var triangleIndices: [UInt32]
+
+    public init(vertices: [SIMD3<Float>] = [], triangleIndices: [UInt32] = []) {
+        self.vertices = vertices
+        self.triangleIndices = triangleIndices
+    }
+
+    public var triangleCount: Int {
+        triangleIndices.count / 3
+    }
+
+    public var isEmpty: Bool {
+        vertices.isEmpty || triangleIndices.count < 3
+    }
+}
+
+/// Triangle buffers with area-weighted crease-preserving smooth vertex normals for 3D rendering & export.
+public struct SmoothMeshBuffers: Sendable, Equatable {
+    public var vertices: [SIMD3<Float>]
+    public var normals: [SIMD3<Float>]
+    public var triangleIndices: [UInt32]
+
+    public init(
+        vertices: [SIMD3<Float>] = [],
+        normals: [SIMD3<Float>] = [],
+        triangleIndices: [UInt32] = []
+    ) {
+        self.vertices = vertices
+        self.normals = normals
+        self.triangleIndices = triangleIndices
+    }
+
+    public var triangleCount: Int {
+        triangleIndices.count / 3
+    }
+
+    public var isEmpty: Bool {
+        vertices.isEmpty || triangleIndices.count < 3
+    }
+}
+
+/// Upward-facing walkable floor triangle stored for vertical floor projection raycasts.
+public struct FloorTriangle: Sendable, Equatable {
+    public let a: SIMD3<Float>
+    public let b: SIMD3<Float>
+    public let c: SIMD3<Float>
+    public let minX: Float
+    public let maxX: Float
+    public let minZ: Float
+    public let maxZ: Float
+    public let centroidY: Float
+
+    public init(a: SIMD3<Float>, b: SIMD3<Float>, c: SIMD3<Float>) {
+        self.a = a
+        self.b = b
+        self.c = c
+        self.minX = min(a.x, min(b.x, c.x))
+        self.maxX = max(a.x, max(b.x, c.x))
+        self.minZ = min(a.z, min(b.z, c.z))
+        self.maxZ = max(a.z, max(b.z, c.z))
+        self.centroidY = (a.y + b.y + c.y) / 3.0
+    }
+}
+
+/// Floor level metadata detected from floor height clustering.
+public struct FloorCluster: Codable, Sendable, Identifiable, Equatable {
+    public let id: Int
+    public let label: String
+    public let baseElevationY: Float
+    public let minY: Float
+    public let maxY: Float
+    public let estimatedArea: Float
+
+    public init(
+        id: Int,
+        label: String,
+        baseElevationY: Float,
+        minY: Float,
+        maxY: Float,
+        estimatedArea: Float
+    ) {
+        self.id = id
+        self.label = label
+        self.baseElevationY = baseElevationY
+        self.minY = minY
+        self.maxY = maxY
+        self.estimatedArea = estimatedArea
+    }
+}
+
+/// Candidate walkable floor point used for random destination sampling.
+public struct WalkableSample: Codable, Sendable, Equatable {
+    public let floorID: Int
+    public let position: SIMD3<Float>
+    public let roomID: UUID?
+
+    public init(floorID: Int, position: SIMD3<Float>, roomID: UUID? = nil) {
+        self.floorID = floorID
+        self.position = position
+        self.roomID = roomID
+    }
+}
+
+/// Semantic path segment classification shared by path post-processing and visual rendering.
+public enum PathSegmentKind: String, Codable, Sendable, Equatable {
+    case flatCorridor
+    case stairsUp
+    case stairsDown
+    case localDetour
+}
+
+/// Resampled navigation waypoint along a processed route.
+public struct NavigationWaypoint: Sendable, Equatable {
+    public let position: SIMD3<Float>
+    public let forward: SIMD3<Float>
+    public let segmentKind: PathSegmentKind
+    public let distanceFromStart: Float
+
+    public init(
+        position: SIMD3<Float>,
+        forward: SIMD3<Float>,
+        segmentKind: PathSegmentKind,
+        distanceFromStart: Float
+    ) {
+        self.position = position
+        self.forward = forward
+        self.segmentKind = segmentKind
+        self.distanceFromStart = distanceFromStart
+    }
+}
+
+/// Scope filter for one-tap random destination selection.
+public enum RandomSelectionScope: String, Codable, Sendable, CaseIterable, Identifiable {
+    case entireBuilding
+    case crossFloorOnly
+    case sameFloorOnly
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .entireBuilding: return "全楼随机"
+        case .crossFloorOnly: return "仅跨楼层"
+        case .sameFloorOnly: return "仅本层"
+        }
+    }
+}
+
+/// Byte offset index entry for a chunk stored inside `geometry.bin`.
+public struct MeshChunkRecord: Codable, Sendable, Equatable {
+    public let chunkID: UUID
+    public let vertexByteOffset: Int
+    public let vertexCount: Int
+    public let indexByteOffset: Int
+    public let indexCount: Int
+    public let classificationByteOffset: Int
+    public let faceCount: Int
+    public let approximateFloorArea: Float
+
+    public init(
+        chunkID: UUID,
+        vertexByteOffset: Int,
+        vertexCount: Int,
+        indexByteOffset: Int,
+        indexCount: Int,
+        classificationByteOffset: Int,
+        faceCount: Int,
+        approximateFloorArea: Float
+    ) {
+        self.chunkID = chunkID
+        self.vertexByteOffset = vertexByteOffset
+        self.vertexCount = vertexCount
+        self.indexByteOffset = indexByteOffset
+        self.indexCount = indexCount
+        self.classificationByteOffset = classificationByteOffset
+        self.faceCount = faceCount
+        self.approximateFloorArea = approximateFloorArea
+    }
+}
+
+/// Persistent map manifest written as `manifest.json` alongside compact `geometry.bin`.
+public struct BuildingMapManifest: Codable, Sendable, Identifiable, Equatable {
+    public var id: UUID { mapID }
+    public let schemaVersion: Int
+    public let mapID: UUID
+    public var displayName: String
+    public let createdAt: Date
+    public var updatedAt: Date
+    public var estimatedFloorArea: Float
+    public var maxSpanMeters: Float
+    public var boundsMin: SIMD3<Float>
+    public var boundsMax: SIMD3<Float>
+    public var floors: [FloorCluster]
+    public var rooms: [SavedRoomSummary]
+    public var anchorNodes: [AnchorNode]
+    public var pois: [NamedPOI]
+    public var walkedTrajectory: [WalkedTrajectoryPoint]
+    public var chunkTable: [MeshChunkRecord]
+
+    public init(
+        schemaVersion: Int = 2,
+        mapID: UUID = UUID(),
+        displayName: String,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        estimatedFloorArea: Float,
+        maxSpanMeters: Float,
+        boundsMin: SIMD3<Float>,
+        boundsMax: SIMD3<Float>,
+        floors: [FloorCluster],
+        rooms: [SavedRoomSummary],
+        anchorNodes: [AnchorNode],
+        pois: [NamedPOI],
+        walkedTrajectory: [WalkedTrajectoryPoint],
+        chunkTable: [MeshChunkRecord] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.mapID = mapID
+        self.displayName = displayName
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.estimatedFloorArea = estimatedFloorArea
+        self.maxSpanMeters = maxSpanMeters
+        self.boundsMin = boundsMin
+        self.boundsMax = boundsMax
+        self.floors = floors
+        self.rooms = rooms
+        self.anchorNodes = anchorNodes
+        self.pois = pois
+        self.walkedTrajectory = walkedTrajectory
+        self.chunkTable = chunkTable
+    }
+}
+
+/// Lightweight list row metadata for the Map Library without reading `geometry.bin`.
+public struct SavedMapListItem: Sendable, Identifiable, Equatable {
+    public var id: UUID { mapID }
+    public let mapID: UUID
+    public let displayName: String
+    public let createdAt: Date
+    public let updatedAt: Date
+    public let estimatedFloorArea: Float
+    public let maxSpanMeters: Float
+    public let roomCount: Int
+    public let poiCount: Int
+    public let anchorCount: Int
+    public let chunkCount: Int
+
+    public init(manifest: BuildingMapManifest) {
+        self.mapID = manifest.mapID
+        self.displayName = manifest.displayName
+        self.createdAt = manifest.createdAt
+        self.updatedAt = manifest.updatedAt
+        self.estimatedFloorArea = manifest.estimatedFloorArea
+        self.maxSpanMeters = manifest.maxSpanMeters
+        self.roomCount = max(1, manifest.rooms.count)
+        self.poiCount = manifest.pois.count
+        self.anchorCount = manifest.anchorNodes.count
+        self.chunkCount = manifest.chunkTable.count
+    }
+}
+
+/// Full hydrated map bundle loaded from `BuildingMapStore`.
+public struct LoadedBuildingMap: Sendable, Equatable {
+    public var manifest: BuildingMapManifest
+    public let chunks: [CapturedMeshChunk]
+    public let planes: [CapturedFloorPlane]
+
+    public init(manifest: BuildingMapManifest, chunks: [CapturedMeshChunk], planes: [CapturedFloorPlane]) {
+        self.manifest = manifest
+        self.chunks = chunks
+        self.planes = planes
+    }
+}
+
+/// Complete cleaned spatial bundle produced from captured scan chunks, planes, and walked trajectory.
+public struct CleanedBuildingGeometry: Sendable, Equatable {
+    public let floors: [FloorCluster]
+    public let layeredMeshes: [MapVisualLayer: SmoothMeshBuffers]
+    public let navMeshBuffers: RawMeshBuffers
+    public let occlusionBuffers: RawMeshBuffers
+    public let floorTriangles: [FloorTriangle]
+    public let walkableSamples: [WalkableSample]
+    public let totalFloorArea: Float
+    public let boundsMin: SIMD3<Float>
+    public let boundsMax: SIMD3<Float>
+    public let maxSpanMeters: Float
+    public let removedNoiseTriangles: Int
+
+    public init(
+        floors: [FloorCluster],
+        layeredMeshes: [MapVisualLayer: SmoothMeshBuffers] = [:],
+        navMeshBuffers: RawMeshBuffers,
+        occlusionBuffers: RawMeshBuffers,
+        floorTriangles: [FloorTriangle],
+        walkableSamples: [WalkableSample],
+        totalFloorArea: Float,
+        boundsMin: SIMD3<Float> = .zero,
+        boundsMax: SIMD3<Float> = .zero,
+        maxSpanMeters: Float = 0,
+        removedNoiseTriangles: Int = 0
+    ) {
+        self.floors = floors
+        self.layeredMeshes = layeredMeshes
+        self.navMeshBuffers = navMeshBuffers
+        self.occlusionBuffers = occlusionBuffers
+        self.floorTriangles = floorTriangles
+        self.walkableSamples = walkableSamples
+        self.totalFloorArea = totalFloorArea
+        self.boundsMin = boundsMin
+        self.boundsMax = boundsMax
+        self.maxSpanMeters = maxSpanMeters
+        self.removedNoiseTriangles = removedNoiseTriangles
+    }
+
+    public var boundsCenter: SIMD3<Float> {
+        (boundsMin + boundsMax) * 0.5
+    }
+}
+
+public extension SIMD3 where Scalar == Float {
+    var isAllFinite: Bool {
+        x.isFinite && y.isFinite && z.isFinite
+    }
+
+    func horizontalDistance(to other: SIMD3<Float>) -> Float {
+        hypot(x - other.x, z - other.z)
+    }
+}
+
+public extension simd_float4x4 {
+    var flatColumnMajorArray: [Float] {
+        [
+            columns.0.x, columns.0.y, columns.0.z, columns.0.w,
+            columns.1.x, columns.1.y, columns.1.z, columns.1.w,
+            columns.2.x, columns.2.y, columns.2.z, columns.2.w,
+            columns.3.x, columns.3.y, columns.3.z, columns.3.w
+        ]
+    }
+
+    init(flatColumnMajorArray a: [Float]) {
+        guard a.count == 16 else {
+            self = matrix_identity_float4x4
+            return
+        }
+        self.init(
+            SIMD4(a[0], a[1], a[2], a[3]),
+            SIMD4(a[4], a[5], a[6], a[7]),
+            SIMD4(a[8], a[9], a[10], a[11]),
+            SIMD4(a[12], a[13], a[14], a[15])
+        )
+    }
+
+    var translation: SIMD3<Float> {
+        SIMD3(columns.3.x, columns.3.y, columns.3.z)
+    }
+}

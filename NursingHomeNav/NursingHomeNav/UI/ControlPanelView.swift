@@ -1,0 +1,672 @@
+import NursingHomeNavCore
+import SwiftUI
+
+struct ControlPanelView: View {
+    @Bindable var coordinator: AppCoordinator
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
+    @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+
+    @State private var customPOIName = ""
+    @State private var selectedPOICategory: POICategory = .room
+    @State private var editingPOI: NamedPOI?
+    @State private var editPOINameText = ""
+    @State private var editPOICategory: POICategory = .room
+    @State private var showRenameMapSheet = false
+    @State private var renameMapText = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                headerBanner
+
+                switch coordinator.phase {
+                case .library, .error:
+                    librarySection
+                case .scanning:
+                    scanningSection
+                case .processing:
+                    processingSection
+                case .inspectingMiniature, .relocalizingForRealScale, .inspectingRealScale:
+                    inspectionSection
+                }
+            }
+            .padding(26)
+        }
+        .background(.regularMaterial)
+        .sheet(item: $editingPOI) { poi in
+            poiEditSheet(poi: poi)
+        }
+        .sheet(isPresented: $showRenameMapSheet) {
+            renameMapSheet
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("NursingHomeNav · 空间建图工作台")
+                    .font(.title2.bold())
+                Spacer()
+                Text(coordinator.phase.title)
+                    .font(.headline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(statusBadgeColor.opacity(0.22), in: Capsule())
+                    .foregroundStyle(statusBadgeColor)
+            }
+            Text(coordinator.statusMessage)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+    }
+
+    // MARK: - 1. Map Library
+
+    private var librarySection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Button {
+                coordinator.prepareNewScanAction()
+                Task {
+                    if !coordinator.isImmersiveSpaceOpen {
+                        _ = await openImmersiveSpace(id: "NavigationSpace")
+                    } else {
+                        await coordinator.beginScanning()
+                    }
+                }
+            } label: {
+                HStack(spacing: 16) {
+                    Image(systemName: "viewfinder.circle.fill")
+                        .font(.largeTitle)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("新建室内扫描地图")
+                            .font(.title2.bold())
+                        Text("实时语义建图 · 随身沿途标 POI · 自动锚点链持久化")
+                            .font(.callout)
+                            .opacity(0.9)
+                    }
+                    Spacer()
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .controlSize(.extraLarge)
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("已保存的室内地图（\(coordinator.savedMaps.count)）")
+                        .font(.title3.bold())
+                    Spacer()
+                    Button {
+                        coordinator.refreshSavedMaps()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if coordinator.savedMaps.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "map")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text("暂无已保存地图")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                        Text("点击上方“新建室内扫描地图”走一遍房间和走廊即可自动保存。")
+                            .font(.footnote)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(28)
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                } else {
+                    ForEach(coordinator.savedMaps) { item in
+                        savedMapRow(item)
+                    }
+                }
+            }
+        }
+    }
+
+    private func savedMapRow(_ item: SavedMapListItem) -> some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.displayName)
+                    .font(.title3.bold())
+                Text("\(String(format: "%.1f", item.estimatedFloorArea)) m² · 最大跨度 \(String(format: "%.1f", item.maxSpanMeters)) m · \(item.poiCount) 个 POI · \(item.anchorCount) 个锚点")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Text(item.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            Spacer()
+
+            Button("3D 查看") {
+                coordinator.prepareOpenSavedMapAction(mapID: item.mapID)
+                Task {
+                    if !coordinator.isImmersiveSpaceOpen {
+                        _ = await openImmersiveSpace(id: "NavigationSpace")
+                    } else {
+                        await coordinator.loadAndInspectSavedMap(mapID: item.mapID)
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .controlSize(.large)
+
+            Button(role: .destructive) {
+                coordinator.deleteSavedMap(mapID: item.mapID)
+            } label: {
+                Image(systemName: "trash")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+        }
+        .padding(16)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - 2. Scanning Controls
+
+    private var scanningSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+                metricCard(title: "估算扫描面积", value: "\(String(format: "%.1f", coordinator.scannedFloorArea)) m²")
+                metricCard(title: "已标 POI / 空间锚点", value: "\(coordinator.scannedPOICount) / \(coordinator.scannedAnchorCount)")
+                metricCard(title: "累计网格块 / 平面", value: "\(coordinator.scannedChunkCount) / \(coordinator.scannedPlaneCount)")
+                metricCard(title: "反裁剪保留旧块", value: "\(coordinator.ignoredRemovalCount) 次")
+            }
+
+            // On-the-fly POI tagging card (mirrors wearable HUD + supports custom name input)
+            VStack(alignment: .leading, spacing: 12) {
+                Text("沿途标记 POI（也可直接用随身悬浮胶囊一键标）")
+                    .font(.headline)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(POICategory.allCases) { category in
+                            Button {
+                                selectedPOICategory = category
+                            } label: {
+                                Label(category.displayTitle, systemImage: category.systemImage)
+                                    .font(.subheadline.bold())
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(selectedPOICategory == category ? color(for: category) : .gray.opacity(0.35))
+                        }
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    TextField("留空自动编号（如：208房间 / 一楼护理站）", text: $customPOIName)
+                        .textFieldStyle(.roundedBorder)
+                    Button {
+                        coordinator.addQuickPOIAtCurrentPosition(
+                            category: selectedPOICategory,
+                            customName: customPOIName
+                        )
+                        customPOIName = ""
+                    } label: {
+                        Label("标记当前脚下", systemImage: "mappin.and.ellipse")
+                            .font(.headline.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.large)
+                }
+
+                if !coordinator.liveScannedPOIs.isEmpty {
+                    Divider()
+                    HStack {
+                        Text("本次已标 POI（\(coordinator.liveScannedPOIs.count)）")
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(role: .destructive) {
+                            coordinator.undoLastPOI()
+                        } label: {
+                            Label("撤销上一个", systemImage: "arrow.uturn.backward")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    ForEach(coordinator.liveScannedPOIs.reversed()) { poi in
+                        HStack(spacing: 10) {
+                            Image(systemName: poi.category.systemImage)
+                                .foregroundStyle(color(for: poi.category))
+                            Text(poi.name)
+                                .font(.subheadline.bold())
+                            Text(poi.category.displayTitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(role: .destructive) {
+                                coordinator.deletePOI(id: poi.id)
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                                    .font(.caption.bold())
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .padding(16)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+            Button {
+                Task { await coordinator.finishScanningAndSave() }
+            } label: {
+                HStack(spacing: 14) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("完成建图并保存查看 3D 效果")
+                            .font(.title3.bold())
+                        Text("自动降噪、计算平滑语义图层、保存至地图库并弹出 3D 沙盘")
+                            .font(.caption)
+                            .opacity(0.9)
+                    }
+                    Spacer()
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.green)
+            .controlSize(.extraLarge)
+
+            Button("放弃本次扫描并返回地图库", role: .destructive) {
+                Task { await dismissImmersiveSpace() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+        }
+    }
+
+    private var processingSection: some View {
+        HStack(spacing: 14) {
+            ProgressView()
+                .controlSize(.large)
+            Text("正在处理 3D 语义网格、平滑法线与持久化存盘...")
+                .font(.title3.bold())
+        }
+        .frame(maxWidth: .infinity)
+        .padding(30)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    // MARK: - 3. Dual-View Inspection Studio
+
+    private var inspectionSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if let manifest = coordinator.activeManifest {
+                // Map summary + rename + mode switch
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(manifest.displayName)
+                                .font(.title2.bold())
+                            Text("\(String(format: "%.1f", manifest.estimatedFloorArea)) m² · 跨度 \(String(format: "%.1f", manifest.maxSpanMeters)) m · 降噪 \(coordinator.removedNoiseTriangles) 碎面 · NavMesh \(coordinator.navMeshPolygonCount) 区")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            renameMapText = manifest.displayName
+                            showRenameMapSheet = true
+                        } label: {
+                            Label("重命名", systemImage: "pencil")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    // Dual-view toggle buttons
+                    HStack(spacing: 12) {
+                        Button {
+                            coordinator.switchToMiniatureInspection()
+                        } label: {
+                            Label("3D 迷你沙盘（免重定位）", systemImage: "cube.transparent.fill")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(coordinator.phase == .inspectingMiniature ? .teal : .gray.opacity(0.4))
+
+                        Button {
+                            Task { await coordinator.switchToRealScaleInspection() }
+                        } label: {
+                            Label("1:1 实景语义叠加", systemImage: "arkit")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(coordinator.phase == .inspectingRealScale ? .green : .blue)
+                    }
+
+                    // Miniature turntable helper buttons
+                    if coordinator.phase == .inspectingMiniature {
+                        HStack(spacing: 10) {
+                            Button {
+                                coordinator.rotateMiniature(deltaYaw: -.pi / 6, deltaPitch: 0)
+                            } label: {
+                                Label("左转", systemImage: "rotate.left")
+                            }
+                            Button {
+                                coordinator.rotateMiniature(deltaYaw: .pi / 6, deltaPitch: 0)
+                            } label: {
+                                Label("右转", systemImage: "rotate.right")
+                            }
+                            Button {
+                                coordinator.scaleMiniature(multiplier: 1.2)
+                            } label: {
+                                Label("放大", systemImage: "plus.magnifyingglass")
+                            }
+                            Button {
+                                coordinator.scaleMiniature(multiplier: 0.83)
+                            } label: {
+                                Label("缩小", systemImage: "minus.magnifyingglass")
+                            }
+                            Spacer()
+                            Button("复位") {
+                                coordinator.resetMiniatureView()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(16)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+                // 6 Semantic Layers + Overlay Toggles
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("语义图层与连通性检视开关")
+                        .font(.headline)
+
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                        layerChip("地面", color: layerColor(.floor), isOn: $coordinator.layerFloorVisible)
+                        layerChip("墙体", color: layerColor(.wall), isOn: $coordinator.layerWallVisible)
+                        layerChip("门窗", color: layerColor(.doorWindow), isOn: $coordinator.layerDoorWindowVisible)
+                        layerChip("家具", color: layerColor(.furniture), isOn: $coordinator.layerFurnitureVisible)
+                        layerChip("楼梯", color: layerColor(.stairs), isOn: $coordinator.layerStairsVisible)
+                        layerChip("天花板", color: layerColor(.ceiling), isOn: $coordinator.layerCeilingVisible)
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 10) {
+                        layerChip("步行轨迹", color: .mint, isOn: $coordinator.showTrajectory)
+                        layerChip("空间锚点", color: .cyan, isOn: $coordinator.showAnchors)
+                        layerChip("POI 标牌", color: .orange, isOn: $coordinator.showPOIs)
+                    }
+
+                    Toggle("叠加 NavMesh 可通行区域预览（绿色检查门洞连通）", isOn: $coordinator.showNavMeshPreview)
+                        .font(.subheadline.bold())
+                        .tint(.green)
+                }
+                .padding(16)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+                // POI List + Highlight / Edit / Delete
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("沿途 POI 标注（\(manifest.pois.count)）")
+                            .font(.headline)
+                        Spacer()
+                        if coordinator.highlightedPOIID != nil {
+                            Button("取消高亮") {
+                                coordinator.selectAndHighlightPOI(nil)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if manifest.pois.isEmpty {
+                        Text("本次建图暂未添加 POI。可切换至 1:1 实景模式补标，或新建扫描时随手打点。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(manifest.pois) { poi in
+                            let isSelected = coordinator.highlightedPOIID == poi.id
+                            HStack(spacing: 12) {
+                                Image(systemName: poi.category.systemImage)
+                                    .font(.title3)
+                                    .foregroundStyle(color(for: poi.category))
+                                    .frame(width: 28)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(poi.name)
+                                        .font(.headline)
+                                    Text("\(poi.category.displayTitle) · (\(String(format: "%.1f, %.1f", poi.positionInMap.x, poi.positionInMap.z))) m")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+
+                                Button(isSelected ? "已高亮" : "定位") {
+                                    coordinator.selectAndHighlightPOI(isSelected ? nil : poi.id)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(isSelected ? .orange : .gray.opacity(0.4))
+                                .controlSize(.small)
+
+                                Button {
+                                    editPOINameText = poi.name
+                                    editPOICategory = poi.category
+                                    editingPOI = poi
+                                } label: {
+                                    Image(systemName: "pencil")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button(role: .destructive) {
+                                    coordinator.deletePOI(id: poi.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .fill(isSelected ? color(for: poi.category).opacity(0.18) : Color.clear)
+                            )
+                        }
+                    }
+                }
+                .padding(16)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+                // Export .usdz / .obj + AirDrop ShareLink
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("导出 3D 模型（供 Mac / Reality Composer Pro 查看）")
+                        .font(.headline)
+
+                    HStack(spacing: 12) {
+                        Button {
+                            Task { await coordinator.exportCurrentMapModels() }
+                        } label: {
+                            Label(
+                                coordinator.isExportingModel ? "正在导出..." : "生成 .usdz 与 .obj 模型",
+                                systemImage: "square.and.arrow.up.on.square"
+                            )
+                            .font(.headline)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.indigo)
+                        .disabled(coordinator.isExportingModel)
+
+                        if let usdzURL = coordinator.exportedUSDZURL {
+                            ShareLink(item: usdzURL) {
+                                Label("分享 .usdz", systemImage: "arkit")
+                                    .font(.headline)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.teal)
+                        }
+
+                        if let objURL = coordinator.exportedOBJURL {
+                            ShareLink(item: objURL) {
+                                Label("分享 .obj", systemImage: "doc")
+                                    .font(.headline)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    if !coordinator.exportStatusText.isEmpty {
+                        Text(coordinator.exportStatusText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(16)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+                HStack(spacing: 12) {
+                    Button {
+                        coordinator.returnToLibrary()
+                    } label: {
+                        Label("返回地图库", systemImage: "folder")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+
+                    Button(role: .destructive) {
+                        Task { await dismissImmersiveSpace() }
+                    } label: {
+                        Label("关闭 3D 空间", systemImage: "xmark.circle")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
+            }
+        }
+    }
+
+    // MARK: - Sheets & Helpers
+
+    private func poiEditSheet(poi: NamedPOI) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("编辑 POI 标注")
+                .font(.title2.bold())
+            TextField("地点名称", text: $editPOINameText)
+                .textFieldStyle(.roundedBorder)
+            Picker("分类", selection: $editPOICategory) {
+                ForEach(POICategory.allCases) { cat in
+                    Label(cat.displayTitle, systemImage: cat.systemImage).tag(cat)
+                }
+            }
+            .pickerStyle(.menu)
+            HStack {
+                Button("取消") { editingPOI = nil }
+                    .buttonStyle(.bordered)
+                Spacer()
+                Button("保存修改") {
+                    coordinator.updatePOI(id: poi.id, newName: editPOINameText, newCategory: editPOICategory)
+                    editingPOI = nil
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(24)
+        .frame(width: 400)
+    }
+
+    private var renameMapSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("重命名地图")
+                .font(.title2.bold())
+            TextField("输入地图名称", text: $renameMapText)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("取消") { showRenameMapSheet = false }
+                    .buttonStyle(.bordered)
+                Spacer()
+                Button("保存") {
+                    coordinator.renameActiveMap(to: renameMapText)
+                    showRenameMapSheet = false
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(24)
+        .frame(width: 380)
+    }
+
+    private func layerChip(_ title: String, color: Color, isOn: Binding<Bool>) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isOn.wrappedValue ? color : .gray.opacity(0.4))
+                    .frame(width: 10, height: 10)
+                Text(title)
+                    .font(.subheadline.bold())
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(isOn.wrappedValue ? color.opacity(0.32) : .gray.opacity(0.18))
+    }
+
+    private func metricCard(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.bold().monospacedDigit())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func layerColor(_ layer: MapVisualLayer) -> Color {
+        let c = layer.rgbColor
+        return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
+    }
+
+    private func color(for category: POICategory) -> Color {
+        let c = category.rgbColor
+        return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
+    }
+
+    private var statusBadgeColor: Color {
+        switch coordinator.phase {
+        case .library: return .blue
+        case .scanning: return .cyan
+        case .processing: return .purple
+        case .inspectingMiniature: return .teal
+        case .relocalizingForRealScale: return .orange
+        case .inspectingRealScale: return .green
+        case .error: return .red
+        }
+    }
+}

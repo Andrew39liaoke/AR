@@ -1,0 +1,496 @@
+import Foundation
+import simd
+import Testing
+@testable import NursingHomeNavCore
+
+struct MeshCleanerTests {
+    @Test("Cleans ceiling/door for NavMesh, builds 6 smooth semantic layers, prunes floating debris, and carves doorways")
+    func cleansLayersDebrisAndDoorways() {
+        let vertices: [SIMD3<Float>] = [
+            // Floor (0..3): 10m x 10m at y = 0
+            SIMD3(0, 0, 0), SIMD3(0, 0, 10), SIMD3(10, 0, 10), SIMD3(10, 0, 0),
+            // Ceiling (4..7) at y = 2.8 facing down
+            SIMD3(0, 2.8, 0), SIMD3(10, 2.8, 0), SIMD3(10, 2.8, 10), SIMD3(0, 2.8, 10),
+            // Wall along x = 0 (8..11)
+            SIMD3(0, 0, 0), SIMD3(0, 2.5, 0), SIMD3(0, 2.5, 10), SIMD3(0, 0, 10),
+            // Door across x = 5 (12..15)
+            SIMD3(5, 0, 4), SIMD3(5, 2.0, 4), SIMD3(5, 2.0, 5), SIMD3(5, 0, 5),
+            // Floating tiny LiDAR noise triangle at y = 1.5, area ~0.005 m² (16..18)
+            SIMD3(3.0, 1.5, 3.0), SIMD3(3.1, 1.5, 3.0), SIMD3(3.0, 1.6, 3.0),
+            // Bloated doorframe obstacle misclassified as wall right on walked path (19..22)
+            SIMD3(5.0, 0.2, 4.3), SIMD3(5.0, 1.6, 4.3), SIMD3(5.0, 1.6, 4.7), SIMD3(5.0, 0.2, 4.7)
+        ]
+        let indices: [UInt32] = [
+            0, 1, 2, 0, 2, 3,          // floor (2)
+            4, 5, 6, 4, 6, 7,          // ceiling (2)
+            8, 9, 10, 8, 10, 11,       // wall (2)
+            12, 13, 14, 12, 14, 15,    // door (2)
+            16, 17, 18,                // floating tiny debris (1)
+            19, 20, 21, 19, 21, 22     // doorframe bloat right in walked doorway (2)
+        ]
+        let classifications: [UInt8] = [
+            SemanticSurfaceClass.floor.rawValue, SemanticSurfaceClass.floor.rawValue,
+            SemanticSurfaceClass.ceiling.rawValue, SemanticSurfaceClass.ceiling.rawValue,
+            SemanticSurfaceClass.wall.rawValue, SemanticSurfaceClass.wall.rawValue,
+            SemanticSurfaceClass.door.rawValue, SemanticSurfaceClass.door.rawValue,
+            SemanticSurfaceClass.none.rawValue,
+            SemanticSurfaceClass.wall.rawValue, SemanticSurfaceClass.wall.rawValue
+        ]
+
+        let chunk = CapturedMeshChunk(
+            id: UUID(),
+            vertices: vertices,
+            triangleIndices: indices,
+            faceClassifications: classifications
+        )
+        let plane = CapturedFloorPlane(
+            id: UUID(),
+            worldCorners: [
+                SIMD3(10, 0.01, 0), SIMD3(10, 0.01, 4), SIMD3(12, 0.01, 4), SIMD3(12, 0.01, 0)
+            ],
+            elevationY: 0.01,
+            width: 2,
+            depth: 4,
+            isStairs: false
+        )
+        // User physically walked straight through x=4.0 -> x=6.0 along z=4.5
+        let walkedTrajectory = [
+            WalkedTrajectoryPoint(positionInMap: SIMD3(4.0, 0, 4.5)),
+            WalkedTrajectoryPoint(positionInMap: SIMD3(5.0, 0, 4.5)),
+            WalkedTrajectoryPoint(positionInMap: SIMD3(6.0, 0, 4.5))
+        ]
+
+        let cleaned = MeshCleaner().clean(
+            chunks: [chunk],
+            planes: [plane],
+            walkedTrajectory: walkedTrajectory
+        )
+
+        #expect(cleaned.removedNoiseTriangles == 1)
+        #expect(cleaned.floors.count == 1)
+        #expect(abs(cleaned.floors[0].baseElevationY - 0.0) < 0.05)
+
+        // Visual semantic layers preserved cleanly with smooth normals.
+        // Coarse PlaneDetection quads stay out of the visual floor layer when real floor mesh exists
+        // (while still participating in NavMesh hole-filling).
+        #expect((cleaned.layeredMeshes[.floor]?.triangleCount ?? 0) == 2)      // 2 real scanned floor
+        #expect((cleaned.layeredMeshes[.wall]?.triangleCount ?? 0) == 4)       // 2 main wall + 2 doorframe visually kept
+        #expect((cleaned.layeredMeshes[.doorWindow]?.triangleCount ?? 0) == 2) // 2 door faces visually kept
+        #expect((cleaned.layeredMeshes[.ceiling]?.triangleCount ?? 0) == 2)
+
+        // Every smooth vertex normal must be normalized.
+        if let floorMesh = cleaned.layeredMeshes[.floor] {
+            #expect(floorMesh.normals.count == floorMesh.vertices.count)
+            #expect(floorMesh.normals.allSatisfy { abs(simd_length($0) - 1.0) < 1e-3 })
+        }
+
+        // NavMesh buffers: ceiling (2), door (2), and walked-doorframe bloat (2) are all carved/excluded,
+        // while 2 main floor + 2 plane patch + 2 main wall + 4 walked floor ribbon = 10 triangles remain.
+        #expect(cleaned.navMeshBuffers.triangleCount == 10)
+    }
+
+    @Test("Rejects rogue vertical PlaneAnchor slabs so saved maps and USDZ exports stay clean")
+    func rejectsVerticalPlaneSlabs() {
+        let floorChunk = CapturedMeshChunk(
+            id: UUID(),
+            vertices: [
+                SIMD3(-4, 0, -4), SIMD3(-4, 0, 4), SIMD3(4, 0, 4), SIMD3(4, 0, -4),
+                SIMD3(-4, 0, -4), SIMD3(-4, 2.8, -4), SIMD3(-4, 2.8, 4), SIMD3(-4, 0, 4)
+            ],
+            triangleIndices: [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+            faceClassifications: [
+                SemanticSurfaceClass.floor.rawValue, SemanticSurfaceClass.floor.rawValue,
+                SemanticSurfaceClass.wall.rawValue, SemanticSurfaceClass.wall.rawValue
+            ]
+        )
+        // Reproduces the real-device vertical green slab (9.84m x 19.95m standing vertically along Y).
+        let rogueVerticalPlane = CapturedFloorPlane(
+            id: UUID(),
+            worldCorners: [
+                SIMD3(-0.25, -4.93,  9.97),
+                SIMD3(-0.55, -4.93, -9.97),
+                SIMD3(-0.55,  4.91, -9.97),
+                SIMD3(-0.25,  4.91,  9.97)
+            ],
+            elevationY: -0.01,
+            width: 9.84,
+            depth: 19.95,
+            isStairs: false
+        )
+
+        let cleaned = MeshCleaner().clean(chunks: [floorChunk], planes: [rogueVerticalPlane])
+        #expect((cleaned.layeredMeshes[.floor]?.triangleCount ?? 0) == 2)
+        #expect(cleaned.navMeshBuffers.triangleCount == 4) // 2 floor + 2 wall; vertical plane completely rejected
+        #expect(cleaned.boundsMin.y >= -0.05)
+        #expect(cleaned.boundsMax.y <= 2.85)
+        #expect(cleaned.boundsMax.z <= 4.05)
+
+        // When no real LiDAR floor mesh exists, a valid horizontal plane acts as visual fallback,
+        // whereas a vertical plane is still rejected.
+        let validHorizontalPlane = CapturedFloorPlane(
+            id: UUID(),
+            worldCorners: [
+                SIMD3(0, 0, 0), SIMD3(0, 0, 3), SIMD3(3, 0, 3), SIMD3(3, 0, 0)
+            ],
+            elevationY: 0,
+            width: 3,
+            depth: 3,
+            isStairs: false
+        )
+        let fallbackCleaned = MeshCleaner().clean(
+            chunks: [],
+            planes: [rogueVerticalPlane, validHorizontalPlane]
+        )
+        #expect((fallbackCleaned.layeredMeshes[.floor]?.triangleCount ?? 0) == 2)
+        #expect(fallbackCleaned.boundsMax.y <= 0.05)
+        #expect(fallbackCleaned.boundsMin.y >= -0.05)
+    }
+
+    @Test("Extracts deduplicated walkable samples directly from baked NavMesh polygons")
+    func extractsSamplesFromNavMeshPolygons() {
+        let vertices: [SIMD3<Float>] = [
+            SIMD3(0, 0, 0), SIMD3(0, 0, 2), SIMD3(2, 0, 2), SIMD3(2, 0, 0),
+            SIMD3(4, 3.5, 0), SIMD3(4, 3.5, 2), SIMD3(6, 3.5, 2), SIMD3(6, 3.5, 0)
+        ]
+        let polygons = [[0, 1, 2, 3], [4, 5, 6, 7]]
+        let floors = [
+            FloorCluster(id: 1, label: "1楼", baseElevationY: 0.0, minY: -0.8, maxY: 2.1, estimatedArea: 20),
+            FloorCluster(id: 2, label: "2楼", baseElevationY: 3.5, minY: 2.7, maxY: 5.6, estimatedArea: 20)
+        ]
+
+        let samples = MeshCleaner().extractSamplesFromNavMeshPolygons(
+            vertices: vertices,
+            polygonIndices: polygons,
+            floors: floors
+        )
+        #expect(samples.count == 2)
+        #expect(samples.contains { $0.floorID == 1 && abs($0.position.x - 1.0) < 0.01 })
+        #expect(samples.contains { $0.floorID == 2 && abs($0.position.x - 5.0) < 0.01 })
+    }
+}
+
+struct BuildingMapStoreTests {
+    @Test("Saves, lists, reloads losslessly, updates POIs in-place, and deletes maps")
+    func roundTripMultiMapPersistence() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NursingHomeNavStoreTests_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = BuildingMapStore(baseDirectory: tempDir)
+        let chunk = CapturedMeshChunk(
+            id: UUID(),
+            vertices: [SIMD3(0, 0, 0), SIMD3(0, 0, 4), SIMD3(4, 0, 4)],
+            triangleIndices: [0, 1, 2],
+            faceClassifications: [SemanticSurfaceClass.floor.rawValue],
+            approximateFloorArea: 8.0
+        )
+        let plane = CapturedFloorPlane(
+            id: UUID(),
+            worldCorners: [SIMD3(0, 0, 0), SIMD3(0, 0, 2), SIMD3(2, 0, 2), SIMD3(2, 0, 0)],
+            elevationY: 0,
+            width: 2,
+            depth: 2
+        )
+        let poi1 = NamedPOI(name: "护理站 1", category: .nurseStation, positionInMap: SIMD3(1.5, 0, 2.0))
+        let anchor = AnchorNode(worldAnchorID: UUID(), matrix: matrix_identity_float4x4, floorID: 1, kind: .origin)
+        let manifest = BuildingMapManifest(
+            displayName: "测试养老院1层",
+            estimatedFloorArea: 42.5,
+            maxSpanMeters: 12.0,
+            boundsMin: SIMD3(0, 0, 0),
+            boundsMax: SIMD3(12, 2.8, 8),
+            floors: [FloorCluster(id: 1, label: "1楼", baseElevationY: 0, minY: -0.8, maxY: 2.1, estimatedArea: 42.5)],
+            rooms: [],
+            anchorNodes: [anchor],
+            pois: [poi1],
+            walkedTrajectory: [WalkedTrajectoryPoint(positionInMap: SIMD3(1, 0, 1))]
+        )
+
+        let saved = try store.save(manifest: manifest, chunks: [chunk], planes: [plane])
+        let listed = store.listSavedMaps()
+        #expect(listed.count == 1)
+        #expect(listed[0].displayName == "测试养老院1层")
+        #expect(listed[0].poiCount == 1)
+
+        let loaded = try store.load(mapID: saved.mapID)
+        #expect(loaded.chunks.count == 1)
+        #expect(loaded.chunks[0].vertices == chunk.vertices)
+        #expect(loaded.chunks[0].triangleIndices == chunk.triangleIndices)
+        #expect(loaded.chunks[0].faceClassifications == chunk.faceClassifications)
+        #expect(loaded.planes.count == 1)
+
+        // Update POIs & rename without rewriting geometry.bin
+        let poi2 = NamedPOI(name: "208 房间", category: .room, positionInMap: SIMD3(3.0, 0, 1.0))
+        let updated = try store.updateManifest(mapID: saved.mapID) { m in
+            m.displayName = "康乐养老院西区"
+            m.pois.append(poi2)
+        }
+        #expect(updated.pois.count == 2)
+        #expect(updated.displayName == "康乐养老院西区")
+
+        let reloaded = try store.load(mapID: saved.mapID)
+        #expect(reloaded.manifest.pois.count == 2)
+        #expect(reloaded.chunks[0].vertices == chunk.vertices)
+
+        try store.delete(mapID: saved.mapID)
+        #expect(store.listSavedMaps().isEmpty)
+    }
+}
+
+struct AnchorChainRelocalizerTests {
+    @Test("Solves worldFromMap accurately, respects hysteresis, and hard-snaps on large jumps")
+    func relocalizesAndBlendsCorrectly() {
+        let relocalizer = AnchorChainRelocalizer(hysteresisMeters: 1.5, hardSnapDistanceMeters: 0.5, hardSnapAngleDegrees: 10)
+
+        // True worldFromMap = rotate +90deg around Y, translate (10, 0, -5)
+        var trueWorldFromMap = simd_matrix4x4(simd_quatf(angle: .pi / 2, axis: SIMD3(0, 1, 0)))
+        trueWorldFromMap.columns.3 = SIMD4(10, 0, -5, 1)
+
+        var savedMapFromAnchorA = matrix_identity_float4x4
+        savedMapFromAnchorA.columns.3 = SIMD4(2, 0, 3, 1)
+        var savedMapFromAnchorB = matrix_identity_float4x4
+        savedMapFromAnchorB.columns.3 = SIMD4(8, 0, 3, 1)
+
+        let idA = UUID()
+        let idB = UUID()
+        let nodeA = AnchorNode(worldAnchorID: idA, matrix: savedMapFromAnchorA, floorID: 1, kind: .origin)
+        let nodeB = AnchorNode(worldAnchorID: idB, matrix: savedMapFromAnchorB, floorID: 1, kind: .corridor)
+
+        let liveA = trueWorldFromMap * savedMapFromAnchorA
+        let liveB = trueWorldFromMap * savedMapFromAnchorB
+
+        // Head near anchor A
+        let match1 = relocalizer.selectBestAlignment(
+            headPositionInWorld: liveA.translation + SIMD3(0.2, 1.5, 0),
+            liveTrackedAnchors: [idA: liveA, idB: liveB],
+            savedNodes: [nodeA, nodeB],
+            currentAnchorID: nil
+        )
+        #expect(match1?.anchorID == idA)
+        if let solved = match1?.worldFromMap {
+            #expect(simd_distance(solved.translation, trueWorldFromMap.translation) < 0.001)
+        }
+
+        // Head slightly closer to B (by 0.5m < 1.5m hysteresis) -> keeps A
+        let mid = (liveA.translation + liveB.translation) * 0.5 + simd_normalize(liveB.translation - liveA.translation) * 0.25
+        let matchHysteresis = relocalizer.selectBestAlignment(
+            headPositionInWorld: mid,
+            liveTrackedAnchors: [idA: liveA, idB: liveB],
+            savedNodes: [nodeA, nodeB],
+            currentAnchorID: idA
+        )
+        #expect(matchHysteresis?.anchorID == idA)
+
+        // Small drift blends smoothly; large jump hard-snaps
+        var smallTarget = matrix_identity_float4x4
+        smallTarget.columns.3 = SIMD4(0.2, 0, 0, 1)
+        let smooth = relocalizer.blendTransform(current: matrix_identity_float4x4, target: smallTarget, alpha: 0.2)
+        #expect(!smooth.didHardSnap)
+        #expect(abs(smooth.transform.translation.x - 0.04) < 0.001)
+
+        var bigTarget = matrix_identity_float4x4
+        bigTarget.columns.3 = SIMD4(2.0, 0, 0, 1)
+        let snap = relocalizer.blendTransform(current: matrix_identity_float4x4, target: bigTarget, alpha: 0.2)
+        #expect(snap.didHardSnap)
+        #expect(abs(snap.transform.translation.x - 2.0) < 0.001)
+    }
+}
+
+struct MapModelExporterTests {
+    @Test("Exports semantic OBJ+MTL and spec-compliant 64-byte-aligned USDZ containing map.usda")
+    func exportsOBJAndAlignedUSDZ() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NursingHomeNavExportTests_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let floorMesh = SmoothMeshBuffers(
+            vertices: [SIMD3(0, 0, 0), SIMD3(0, 0, 4), SIMD3(4, 0, 4)],
+            normals: [SIMD3(0, 1, 0), SIMD3(0, 1, 0), SIMD3(0, 1, 0)],
+            triangleIndices: [0, 1, 2]
+        )
+        let wallMesh = SmoothMeshBuffers(
+            vertices: [SIMD3(0, 0, 0), SIMD3(0, 2.5, 0), SIMD3(0, 2.5, 4)],
+            normals: [SIMD3(1, 0, 0), SIMD3(1, 0, 0), SIMD3(1, 0, 0)],
+            triangleIndices: [0, 1, 2]
+        )
+        let cleaned = CleanedBuildingGeometry(
+            floors: [FloorCluster(id: 1, label: "1楼", baseElevationY: 0, minY: -0.8, maxY: 2.1, estimatedArea: 8)],
+            layeredMeshes: [.floor: floorMesh, .wall: wallMesh],
+            navMeshBuffers: RawMeshBuffers(),
+            occlusionBuffers: RawMeshBuffers(),
+            floorTriangles: [],
+            walkableSamples: [],
+            totalFloorArea: 8,
+            boundsMin: SIMD3(0, 0, 0),
+            boundsMax: SIMD3(4, 2.5, 4),
+            maxSpanMeters: 4
+        )
+        let pois = [NamedPOI(name: "护理站", category: .nurseStation, positionInMap: SIMD3(2, 0, 2))]
+        let exporter = MapModelExporter()
+
+        // 1. OBJ + MTL + POIs
+        let objRes = try exporter.exportOBJ(mapName: "TestMap", cleaned: cleaned, pois: pois, toDirectory: tempDir)
+        let objText = try String(contentsOf: objRes.objURL, encoding: .utf8)
+        let mtlText = try String(contentsOf: objRes.mtlURL, encoding: .utf8)
+        #expect(objText.contains("g Floor"))
+        #expect(objText.contains("g Wall"))
+        #expect(objText.contains("vn "))
+        #expect(mtlText.contains("newmtl Floor"))
+        #expect(FileManager.default.fileExists(atPath: objRes.poisURL.path))
+
+        // 2. USDZ (ZIP Store + exact 64-byte payload alignment)
+        let usdzURL = tempDir.appendingPathComponent("TestMap.usdz")
+        try exporter.exportUSDZ(mapName: "TestMap", cleaned: cleaned, pois: pois, to: usdzURL)
+        let usdzData = try Data(contentsOf: usdzURL)
+
+        // Verify local file header signature PK\x03\x04
+        #expect(usdzData.count > 64)
+        #expect(usdzData[0] == 0x50 && usdzData[1] == 0x4B && usdzData[2] == 0x03 && usdzData[3] == 0x04)
+
+        // Parse name length (offset 26) & extra length (offset 28) -> verify payload starts at multiple of 64
+        let nameLen = Int(UInt16(usdzData[26]) | (UInt16(usdzData[27]) << 8))
+        let extraLen = Int(UInt16(usdzData[28]) | (UInt16(usdzData[29]) << 8))
+        let payloadOffset = 30 + nameLen + extraLen
+        #expect(payloadOffset % 64 == 0)
+
+        let payloadStr = String(decoding: usdzData[payloadOffset..<(payloadOffset + 200)], as: UTF8.self)
+        #expect(payloadStr.hasPrefix("#usda 1.0"))
+        #expect(String(decoding: usdzData, as: UTF8.self).contains("def Mesh \"Floor\""))
+        #expect(String(decoding: usdzData, as: UTF8.self).contains("poiName = \"护理站\""))
+    }
+}
+
+struct FloorProjectorTests {
+    @Test("Projects headset eye position using downward floor triangle raycast")
+    func projectsViaTriangleHit() {
+        let floorTris = [
+            FloorTriangle(a: SIMD3(-5, 0.1, -5), b: SIMD3(-5, 0.1, 5), c: SIMD3(5, 0.1, 5)),
+            FloorTriangle(a: SIMD3(-5, 0.1, -5), b: SIMD3(5, 0.1, 5), c: SIMD3(5, 0.1, -5))
+        ]
+        let floors = [
+            FloorCluster(id: 1, label: "1楼", baseElevationY: 0.1, minY: -0.8, maxY: 2.2, estimatedArea: 100)
+        ]
+
+        let result = FloorProjector().project(
+            headPosition: SIMD3(1.2, 1.72, -0.8),
+            floorTriangles: floorTris,
+            floors: floors
+        )
+        #expect(result.usedTriangleRaycast == true)
+        #expect(result.floorID == 1)
+        #expect(abs(result.floorPosition.y - 0.1) < 0.01)
+    }
+
+    @Test("Falls back to floor cluster elevation when raycast hits a LiDAR hole")
+    func fallsBackToFloorCluster() {
+        let floors = [
+            FloorCluster(id: 1, label: "1楼", baseElevationY: 0.0, minY: -0.8, maxY: 2.1, estimatedArea: 50),
+            FloorCluster(id: 2, label: "2楼", baseElevationY: 3.4, minY: 2.6, maxY: 5.5, estimatedArea: 50)
+        ]
+
+        let result = FloorProjector().project(
+            headPosition: SIMD3(20, 5.0, 20),
+            floorTriangles: [],
+            floors: floors
+        )
+        #expect(result.usedTriangleRaycast == false)
+        #expect(result.floorID == 2)
+        #expect(abs(result.floorPosition.y - 3.4) < 0.01)
+    }
+}
+
+struct RandomDestinationSamplerTests {
+    private struct DeterministicRNG: RandomNumberGenerator {
+        var state: UInt64 = 0x1234_5678_9ABC_DEF0
+        mutating func next() -> UInt64 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return state
+        }
+    }
+
+    private struct MockPathfinder: PathfindingEngineProtocol {
+        let blockedXThreshold: Float
+        func computePath(from start: SIMD3<Float>, to goal: SIMD3<Float>) async -> [SIMD3<Float>]? {
+            if goal.x > blockedXThreshold { return nil }
+            return [start, (start + goal) * 0.5, goal]
+        }
+    }
+
+    @Test("Retries disconnected candidates and guarantees reachable destinations above min distance")
+    func retriesUntilReachable() async {
+        let candidates: [WalkableSample] = [
+            WalkableSample(floorID: 1, position: SIMD3(1, 0, 0)),
+            WalkableSample(floorID: 1, position: SIMD3(20, 0, 0)),
+            WalkableSample(floorID: 1, position: SIMD3(25, 0, 0)),
+            WalkableSample(floorID: 1, position: SIMD3(6, 0, 2)),
+            WalkableSample(floorID: 1, position: SIMD3(5, 0, -4))
+        ]
+        let pathfinder = MockPathfinder(blockedXThreshold: 10)
+        let sampler = RandomDestinationSampler(minDistanceMeters: 3.5, maxAttempts: 12)
+        var rng = DeterministicRNG()
+
+        for _ in 0..<20 {
+            let selection = await sampler.pickReachableDestination(
+                from: .zero,
+                currentFloorID: 1,
+                candidates: candidates,
+                scope: .sameFloorOnly,
+                pathfinder: pathfinder,
+                using: &rng
+            )
+            #expect(selection != nil)
+            if let selection {
+                #expect(simd_distance(.zero, selection.sample.position) >= 3.5)
+                #expect(selection.sample.position.x <= 10)
+            }
+        }
+    }
+}
+
+struct PathPostProcessorTests {
+    @Test("Resamples arrows evenly, hides passed arrows, detects off-route and arrival")
+    func resamplesAndTracksProgress() {
+        let processor = PathPostProcessor(
+            arrowSpacing: 0.65,
+            offRouteThreshold: 1.2,
+            arrivalHorizontalThreshold: 0.8,
+            arrivalVerticalThreshold: 0.6
+        )
+        let raw = [
+            SIMD3<Float>(0, 0, 0),
+            SIMD3<Float>(4, 0, 0),
+            SIMD3<Float>(4, 0, 4)
+        ]
+
+        let route = processor.process(rawPoints: raw)
+        #expect(abs(route.totalLength - 8.0) < 0.01)
+        #expect(route.waypoints.count >= 10)
+        #expect(route.waypoints.allSatisfy { $0.segmentKind == .flatCorridor })
+
+        let midProgress = processor.evaluateProgress(userFloorPosition: SIMD3(2.0, 0, 0.1), along: route)
+        #expect(!midProgress.isOffRoute)
+        #expect(!midProgress.hasArrived)
+        #expect(abs(midProgress.remainingDistance - 6.0) < 0.2)
+        #expect(midProgress.activeWaypointIndex > 0)
+
+        let offProgress = processor.evaluateProgress(userFloorPosition: SIMD3(2.0, 0, 2.0), along: route)
+        #expect(offProgress.isOffRoute)
+
+        let arrivedProgress = processor.evaluateProgress(userFloorPosition: SIMD3(4.0, 0.1, 3.6), along: route)
+        #expect(arrivedProgress.hasArrived)
+        #expect(arrivedProgress.remainingDistance == 0)
+    }
+
+    @Test("Classifies steep ascending segments as stairsUp")
+    func classifiesStairsBySlope() {
+        let processor = PathPostProcessor(arrowSpacing: 0.5, stairSlopeThreshold: 0.22)
+        let raw = [
+            SIMD3<Float>(0, 0, 0),
+            SIMD3<Float>(2, 0, 0),
+            SIMD3<Float>(5, 1.8, 0)
+        ]
+        let route = processor.process(rawPoints: raw)
+        #expect(route.waypoints.contains { $0.segmentKind == .flatCorridor })
+        #expect(route.waypoints.contains { $0.segmentKind == .stairsUp })
+    }
+}
