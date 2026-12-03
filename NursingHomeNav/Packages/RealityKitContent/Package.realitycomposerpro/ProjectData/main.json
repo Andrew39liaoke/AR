@@ -1,0 +1,14 @@
+{
+  "pathsToIds" : {
+    "/RealityKitContent/Sources/RealityKitContent/RealityKitContent.rkassets/Scene.usda" : "8D7F2A0E-11A1-4B2C-9E3A-100000000001",
+    "/RealityKitContent/Sources/RealityKitContent/RealityKitContent.rkassets/Prefabs/FlatArrow.usda" : "8D7F2A0E-11A1-4B2C-9E3A-100000000002",
+    "/RealityKitContent/Sources/RealityKitContent/RealityKitContent.rkassets/Prefabs/ArrivalEffect.usda" : "8D7F2A0E-11A1-4B2C-9E3A-100000000003"
+  },
+  "projectID" : 2700000000000000001,
+  "uuidToIntID" : {
+    "8D7F2A0E-11A1-4B2C-9E3A-100000000001" : 1,
+    "8D7F2A0E-11A1-4B2C-9E3A-100000000002" : 2,
+    "8D7F2A0E-11A1-4B2C-9E3A-100000000003" : 3
+  },
+  "version" : 1.0
+}

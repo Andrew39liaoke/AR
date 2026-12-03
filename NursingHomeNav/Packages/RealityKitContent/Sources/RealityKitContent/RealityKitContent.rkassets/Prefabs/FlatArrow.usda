@@ -1,0 +1,12 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "Root"
+{
+    # TODO: Replace with custom flat corridor arrow mesh / ShaderGraphMaterial in Reality Composer Pro.
+    # Convention: arrow tip faces -Z, up is +Y, pivot at bottom-center (0, 0, 0), meters scale.
+}

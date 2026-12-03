@@ -1,0 +1,256 @@
+import Foundation
+import NursingHomeNavCore
+import simd
+
+/// Records an entire floor scan in Map Space:
+/// - Anti-culling retention of all scanned MeshAnchors and PlaneAnchors,
+/// - Walked floor trajectory sampling (every 0.35m) for doorway carving & visual breadcrumbs,
+/// - Local WorldAnchor chain tracking (every 6.5m, room transitions, and POIs),
+/// - On-the-fly POI tagging with category auto-numbering.
+@MainActor
+final class BuildingMapRecorder {
+    private(set) var mapOriginTransform: simd_float4x4 = matrix_identity_float4x4
+    private(set) var mapFromWorld: simd_float4x4 = matrix_identity_float4x4
+    private(set) var hasEstablishedOrigin: Bool = false
+
+    private(set) var meshChunks: [UUID: CapturedMeshChunk] = [:]
+    private(set) var floorPlanes: [UUID: CapturedFloorPlane] = [:]
+    private(set) var anchorNodes: [AnchorNode] = []
+    private(set) var walkedTrajectory: [WalkedTrajectoryPoint] = []
+    private(set) var pois: [NamedPOI] = []
+    private(set) var ignoredRemovalCount: Int = 0
+    private(set) var estimatedFloorYInMap: Float = -1.55
+
+    private var lastAnchorRoomID: UUID?
+
+    var chunkCount: Int { meshChunks.count }
+    var planeCount: Int { floorPlanes.count }
+    var anchorCount: Int { anchorNodes.count }
+    var poiCount: Int { pois.count }
+
+    var totalTriangleCount: Int {
+        meshChunks.values.reduce(0) { $0 + $1.faceCount }
+    }
+
+    var estimatedFloorArea: Float {
+        let meshFloorArea = meshChunks.values.reduce(0) { $0 + $1.approximateFloorArea }
+        if meshFloorArea > 0.5 { return meshFloorArea }
+        return floorPlanes.values.reduce(0) { $0 + $1.area }
+    }
+
+    func reset() {
+        mapOriginTransform = matrix_identity_float4x4
+        mapFromWorld = matrix_identity_float4x4
+        hasEstablishedOrigin = false
+        meshChunks.removeAll()
+        floorPlanes.removeAll()
+        anchorNodes.removeAll()
+        walkedTrajectory.removeAll()
+        pois.removeAll()
+        ignoredRemovalCount = 0
+        estimatedFloorYInMap = -1.55
+        lastAnchorRoomID = nil
+    }
+
+    /// Locks Map Space origin on the first tracked pose so `+Y` is strictly gravity up.
+    func establishOriginIfNeeded(from headPoseInWorld: simd_float4x4) -> Bool {
+        guard !hasEstablishedOrigin else { return false }
+        let horizontalOrigin = AnchorChainRelocalizer.horizontalOriginTransform(from: headPoseInWorld)
+        mapOriginTransform = horizontalOrigin
+        mapFromWorld = simd_inverse(horizontalOrigin)
+        hasEstablishedOrigin = true
+        estimatedFloorYInMap = -1.55
+        return true
+    }
+
+    func worldToMapPosition(_ worldPos: SIMD3<Float>) -> SIMD3<Float> {
+        let p = mapFromWorld * SIMD4(worldPos, 1)
+        return SIMD3(p.x, p.y, p.z)
+    }
+
+    func worldToMapTransform(_ worldTransform: simd_float4x4) -> simd_float4x4 {
+        mapFromWorld * worldTransform
+    }
+
+    func ingestMesh(id: UUID, worldChunk: CapturedMeshChunk?, isRemoval: Bool) -> CapturedMeshChunk? {
+        if isRemoval {
+            ignoredRemovalCount += 1
+            return nil
+        }
+        guard let worldChunk else { return nil }
+        let mapChunk = transformChunkToMap(worldChunk)
+        meshChunks[id] = mapChunk
+        return mapChunk
+    }
+
+    func ingestPlane(id: UUID, worldPlane: CapturedFloorPlane?, isRemoval: Bool) {
+        if isRemoval { return }
+        guard let worldPlane else { return }
+        let mapCorners = worldPlane.worldCorners.map { worldToMapPosition($0) }
+        let mapY = mapCorners.reduce(Float(0)) { $0 + $1.y } / max(1, Float(mapCorners.count))
+        let mapPlane = CapturedFloorPlane(
+            id: worldPlane.id,
+            worldCorners: mapCorners,
+            elevationY: mapY,
+            width: worldPlane.width,
+            depth: worldPlane.depth,
+            isStairs: worldPlane.isStairs
+        )
+        floorPlanes[id] = mapPlane
+
+        // Refine floor elevation estimate from non-stair floor planes.
+        if !worldPlane.isStairs && worldPlane.area >= 0.4 {
+            let floorPlanesOnly = floorPlanes.values.filter { !$0.isStairs }
+            if !floorPlanesOnly.isEmpty {
+                let weightedSum = floorPlanesOnly.reduce(Float(0)) { $0 + $1.elevationY * $1.area }
+                let totalArea = floorPlanesOnly.reduce(Float(0)) { $0 + $1.area }
+                if totalArea > 0.1 {
+                    estimatedFloorYInMap = weightedSum / totalArea
+                }
+            }
+        }
+    }
+
+    func mergeWorldSnapshot(_ worldChunks: [CapturedMeshChunk]) {
+        for chunk in worldChunks {
+            meshChunks[chunk.id] = transformChunkToMap(chunk)
+        }
+    }
+
+    /// Estimates the user's current floor position in Map Space from their live world head pose.
+    func estimateFloorPositionInMap(from headPoseInWorld: simd_float4x4) -> SIMD3<Float> {
+        let headInMap = worldToMapPosition(headPoseInWorld.translation)
+        // Use detected floor plane elevation if within plausible eye-height range [0.8m, 2.2m].
+        let drop = headInMap.y - estimatedFloorYInMap
+        let floorY: Float = (drop >= 0.8 && drop <= 2.2) ? estimatedFloorYInMap : (headInMap.y - 1.55)
+        return SIMD3(headInMap.x, floorY, headInMap.z)
+    }
+
+    /// Appends a walked trajectory sample if the user moved >= 0.35m horizontally from the last sample.
+    @discardableResult
+    func recordTrajectoryIfMoved(
+        headPoseInWorld: simd_float4x4,
+        roomID: UUID?
+    ) -> WalkedTrajectoryPoint? {
+        let floorPos = estimateFloorPositionInMap(from: headPoseInWorld)
+        if let last = walkedTrajectory.last,
+           simd_distance(last.positionInMap, floorPos) < 0.35 {
+            return nil
+        }
+        let point = WalkedTrajectoryPoint(positionInMap: floorPos, floorID: 1, roomID: roomID)
+        walkedTrajectory.append(point)
+        return point
+    }
+
+    /// Decides whether to drop another persisted WorldAnchor along the scan path (every ~6.5m or new room).
+    func suggestedAnchorKind(for headPoseInWorld: simd_float4x4, roomID: UUID?) -> AnchorKind? {
+        if anchorNodes.isEmpty {
+            return .origin
+        }
+        let posInMap = worldToMapPosition(headPoseInWorld.translation)
+        let nearestDist = anchorNodes.map { simd_distance($0.positionInMap, posInMap) }.min() ?? .greatestFiniteMagnitude
+
+        if let roomID, roomID != lastAnchorRoomID, nearestDist >= 2.5 {
+            return .roomTransition
+        }
+        if nearestDist >= 6.5 {
+            return .corridor
+        }
+        return nil
+    }
+
+    func recordAnchorNode(id: UUID, worldTransform: simd_float4x4, kind: AnchorKind, roomID: UUID?) -> AnchorNode {
+        let mapFromAnchor = worldToMapTransform(worldTransform)
+        let node = AnchorNode(worldAnchorID: id, matrix: mapFromAnchor, floorID: 1, kind: kind)
+        anchorNodes.append(node)
+        lastAnchorRoomID = roomID
+        return node
+    }
+
+    func nextDefaultPOIName(for category: POICategory) -> String {
+        let existingCount = pois.filter { $0.category == category }.count
+        return "\(category.displayTitle) \(existingCount + 1)"
+    }
+
+    @discardableResult
+    func addPOI(
+        name: String?,
+        category: POICategory,
+        headPoseInWorld: simd_float4x4,
+        roomID: UUID?,
+        note: String = ""
+    ) -> NamedPOI {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedName = trimmed.isEmpty ? nextDefaultPOIName(for: category) : trimmed
+        let floorPos = estimateFloorPositionInMap(from: headPoseInWorld)
+        let nearestAnchor = anchorNodes.min {
+            simd_distance($0.positionInMap, floorPos) < simd_distance($1.positionInMap, floorPos)
+        }?.worldAnchorID
+
+        let poi = NamedPOI(
+            name: resolvedName,
+            category: category,
+            floorID: 1,
+            roomID: roomID,
+            positionInMap: floorPos,
+            nearestAnchorID: nearestAnchor,
+            note: note
+        )
+        pois.append(poi)
+        return poi
+    }
+
+    @discardableResult
+    func removeLastPOI() -> NamedPOI? {
+        pois.popLast()
+    }
+
+    @discardableResult
+    func removePOI(id: UUID) -> NamedPOI? {
+        guard let index = pois.firstIndex(where: { $0.id == id }) else { return nil }
+        return pois.remove(at: index)
+    }
+
+    func buildCleanedGeometry(
+        rooms: [SavedRoomSummary],
+        using cleaner: MeshCleaner = MeshCleaner()
+    ) -> CleanedBuildingGeometry {
+        cleaner.clean(
+            chunks: Array(meshChunks.values),
+            planes: Array(floorPlanes.values),
+            walkedTrajectory: walkedTrajectory,
+            rooms: rooms
+        )
+    }
+
+    func makeManifest(
+        displayName: String,
+        cleaned: CleanedBuildingGeometry,
+        rooms: [SavedRoomSummary]
+    ) -> BuildingMapManifest {
+        BuildingMapManifest(
+            displayName: displayName,
+            estimatedFloorArea: cleaned.totalFloorArea,
+            maxSpanMeters: cleaned.maxSpanMeters,
+            boundsMin: cleaned.boundsMin,
+            boundsMax: cleaned.boundsMax,
+            floors: cleaned.floors,
+            rooms: rooms,
+            anchorNodes: anchorNodes,
+            pois: pois,
+            walkedTrajectory: walkedTrajectory
+        )
+    }
+
+    private func transformChunkToMap(_ worldChunk: CapturedMeshChunk) -> CapturedMeshChunk {
+        guard hasEstablishedOrigin else { return worldChunk }
+        let mapVertices = worldChunk.vertices.map { worldToMapPosition($0) }
+        return CapturedMeshChunk(
+            id: worldChunk.id,
+            vertices: mapVertices,
+            triangleIndices: worldChunk.triangleIndices,
+            faceClassifications: worldChunk.faceClassifications,
+            approximateFloorArea: worldChunk.approximateFloorArea
+        )
+    }
+}

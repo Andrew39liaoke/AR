@@ -1,0 +1,404 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		F10000000000000000000101 /* NursingHomeNavApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000101 /* NursingHomeNavApp.swift */; };
+		F10000000000000000000102 /* AppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000102 /* AppCoordinator.swift */; };
+		F10000000000000000000103 /* ARKitSensingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000103 /* ARKitSensingService.swift */; };
+		F10000000000000000000104 /* BuildingMapRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000104 /* BuildingMapRecorder.swift */; };
+		F10000000000000000000105 /* NativeNavMeshEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000105 /* NativeNavMeshEngine.swift */; };
+		F10000000000000000000106 /* VisualAssetProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000106 /* VisualAssetProtocol.swift */; };
+		F10000000000000000000107 /* DefaultPlaceholderVisualAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */; };
+		F10000000000000000000108 /* OcclusionMeshBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000108 /* OcclusionMeshBuilder.swift */; };
+		F10000000000000000000109 /* NavigationPathRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000109 /* NavigationPathRenderer.swift */; };
+		F10000000000000000000110 /* ControlPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000110 /* ControlPanelView.swift */; };
+		F10000000000000000000111 /* NavigationImmersiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000111 /* NavigationImmersiveView.swift */; };
+		F10000000000000000000113 /* SemanticMapEntityBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000113 /* SemanticMapEntityBuilder.swift */; };
+		F10000000000000000000114 /* MapWorkspaceRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000114 /* MapWorkspaceRenderer.swift */; };
+		F10000000000000000000115 /* FloatingScanHUDView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000115 /* FloatingScanHUDView.swift */; };
+		F10000000000000000000201 /* NursingHomeNavCore in Frameworks */ = {isa = PBXBuildFile; productRef = F70000000000000000000001 /* NursingHomeNavCore */; };
+		F10000000000000000000202 /* RealityKitContent in Frameworks */ = {isa = PBXBuildFile; productRef = F70000000000000000000002 /* RealityKitContent */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		F20000000000000000000001 /* NursingHomeNav.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NursingHomeNav.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F20000000000000000000100 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F20000000000000000000101 /* NursingHomeNavApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NursingHomeNavApp.swift; sourceTree = "<group>"; };
+		F20000000000000000000102 /* AppCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppCoordinator.swift; sourceTree = "<group>"; };
+		F20000000000000000000103 /* ARKitSensingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARKitSensingService.swift; sourceTree = "<group>"; };
+		F20000000000000000000104 /* BuildingMapRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildingMapRecorder.swift; sourceTree = "<group>"; };
+		F20000000000000000000105 /* NativeNavMeshEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeNavMeshEngine.swift; sourceTree = "<group>"; };
+		F20000000000000000000106 /* VisualAssetProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualAssetProtocol.swift; sourceTree = "<group>"; };
+		F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DefaultPlaceholderVisualAssets.swift; sourceTree = "<group>"; };
+		F20000000000000000000108 /* OcclusionMeshBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OcclusionMeshBuilder.swift; sourceTree = "<group>"; };
+		F20000000000000000000109 /* NavigationPathRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationPathRenderer.swift; sourceTree = "<group>"; };
+		F20000000000000000000110 /* ControlPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlPanelView.swift; sourceTree = "<group>"; };
+		F20000000000000000000111 /* NavigationImmersiveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationImmersiveView.swift; sourceTree = "<group>"; };
+		F20000000000000000000112 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
+		F20000000000000000000113 /* SemanticMapEntityBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SemanticMapEntityBuilder.swift; sourceTree = "<group>"; };
+		F20000000000000000000114 /* MapWorkspaceRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapWorkspaceRenderer.swift; sourceTree = "<group>"; };
+		F20000000000000000000115 /* FloatingScanHUDView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingScanHUDView.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		F30000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F10000000000000000000201 /* NursingHomeNavCore in Frameworks */,
+				F10000000000000000000202 /* RealityKitContent in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		F40000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				F40000000000000000000002 /* NursingHomeNav */,
+				F40000000000000000000020 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		F40000000000000000000002 /* NursingHomeNav */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000100 /* Info.plist */,
+				F40000000000000000000010 /* App */,
+				F40000000000000000000011 /* Sensing */,
+				F40000000000000000000012 /* Mapping */,
+				F40000000000000000000013 /* Navigation */,
+				F40000000000000000000014 /* Rendering */,
+				F40000000000000000000016 /* Resources */,
+				F40000000000000000000018 /* UI */,
+			);
+			path = NursingHomeNav;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000010 /* App */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000101 /* NursingHomeNavApp.swift */,
+				F20000000000000000000102 /* AppCoordinator.swift */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000011 /* Sensing */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000103 /* ARKitSensingService.swift */,
+			);
+			path = Sensing;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000012 /* Mapping */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000104 /* BuildingMapRecorder.swift */,
+			);
+			path = Mapping;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000013 /* Navigation */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000105 /* NativeNavMeshEngine.swift */,
+			);
+			path = Navigation;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000014 /* Rendering */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000106 /* VisualAssetProtocol.swift */,
+				F20000000000000000000108 /* OcclusionMeshBuilder.swift */,
+				F20000000000000000000109 /* NavigationPathRenderer.swift */,
+				F20000000000000000000113 /* SemanticMapEntityBuilder.swift */,
+				F20000000000000000000114 /* MapWorkspaceRenderer.swift */,
+				F40000000000000000000015 /* CustomVisuals */,
+			);
+			path = Rendering;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000015 /* CustomVisuals */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */,
+			);
+			path = CustomVisuals;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000016 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				F40000000000000000000017 /* VisualAssets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000017 /* VisualAssets */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000112 /* README.md */,
+			);
+			path = VisualAssets;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000018 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000110 /* ControlPanelView.swift */,
+				F20000000000000000000111 /* NavigationImmersiveView.swift */,
+				F20000000000000000000115 /* FloatingScanHUDView.swift */,
+			);
+			path = UI;
+			sourceTree = "<group>";
+		};
+		F40000000000000000000020 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F20000000000000000000001 /* NursingHomeNav.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		F50000000000000000000001 /* NursingHomeNav */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F80000000000000000000002 /* Build configuration list for PBXNativeTarget "NursingHomeNav" */;
+			buildPhases = (
+				F50000000000000000000010 /* Sources */,
+				F30000000000000000000001 /* Frameworks */,
+				F50000000000000000000011 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NursingHomeNav;
+			packageProductDependencies = (
+				F70000000000000000000001 /* NursingHomeNavCore */,
+				F70000000000000000000002 /* RealityKitContent */,
+			);
+			productName = NursingHomeNav;
+			productReference = F20000000000000000000001 /* NursingHomeNav.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		F50000000000000000000099 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					F50000000000000000000001 = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = F80000000000000000000001 /* Build configuration list for PBXProject "NursingHomeNav" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				zh_CN,
+				en,
+				Base,
+			);
+			mainGroup = F40000000000000000000001;
+			packageReferences = (
+				F60000000000000000000001 /* XCLocalSwiftPackageReference "Packages/NursingHomeNavCore" */,
+				F60000000000000000000002 /* XCLocalSwiftPackageReference "Packages/RealityKitContent" */,
+			);
+			productRefGroup = F40000000000000000000020 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				F50000000000000000000001 /* NursingHomeNav */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		F50000000000000000000011 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		F50000000000000000000010 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F10000000000000000000101 /* NursingHomeNavApp.swift in Sources */,
+				F10000000000000000000102 /* AppCoordinator.swift in Sources */,
+				F10000000000000000000103 /* ARKitSensingService.swift in Sources */,
+				F10000000000000000000104 /* BuildingMapRecorder.swift in Sources */,
+				F10000000000000000000105 /* NativeNavMeshEngine.swift in Sources */,
+				F10000000000000000000106 /* VisualAssetProtocol.swift in Sources */,
+				F10000000000000000000107 /* DefaultPlaceholderVisualAssets.swift in Sources */,
+				F10000000000000000000108 /* OcclusionMeshBuilder.swift in Sources */,
+				F10000000000000000000109 /* NavigationPathRenderer.swift in Sources */,
+				F10000000000000000000110 /* ControlPanelView.swift in Sources */,
+				F10000000000000000000111 /* NavigationImmersiveView.swift in Sources */,
+				F10000000000000000000113 /* SemanticMapEntityBuilder.swift in Sources */,
+				F10000000000000000000114 /* MapWorkspaceRenderer.swift in Sources */,
+				F10000000000000000000115 /* FloatingScanHUDView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		F90000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 4NR3W5RJJ9;
+				ENABLE_PREVIEWS = YES;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = xros;
+				SUPPORTED_PLATFORMS = "xros xrsimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 7;
+				XROS_DEPLOYMENT_TARGET = 27.0;
+			};
+			name = Debug;
+		};
+		F90000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 4NR3W5RJJ9;
+				ENABLE_PREVIEWS = YES;
+				MARKETING_VERSION = 1.0;
+				MTL_FAST_MATH = YES;
+				SDKROOT = xros;
+				SUPPORTED_PLATFORMS = "xros xrsimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 7;
+				XROS_DEPLOYMENT_TARGET = 27.0;
+			};
+			name = Release;
+		};
+		F90000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 4NR3W5RJJ9;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = NursingHomeNav/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.lixinyao.NursingHomeNav;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "xros xrsimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 7;
+				XROS_DEPLOYMENT_TARGET = 27.0;
+			};
+			name = Debug;
+		};
+		F90000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 4NR3W5RJJ9;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = NursingHomeNav/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.lixinyao.NursingHomeNav;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "xros xrsimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = 7;
+				XROS_DEPLOYMENT_TARGET = 27.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		F80000000000000000000001 /* Build configuration list for PBXProject "NursingHomeNav" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F90000000000000000000001 /* Debug */,
+				F90000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F80000000000000000000002 /* Build configuration list for PBXNativeTarget "NursingHomeNav" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F90000000000000000000003 /* Debug */,
+				F90000000000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		F60000000000000000000001 /* XCLocalSwiftPackageReference "Packages/NursingHomeNavCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/NursingHomeNavCore;
+		};
+		F60000000000000000000002 /* XCLocalSwiftPackageReference "Packages/RealityKitContent" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/RealityKitContent;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		F70000000000000000000001 /* NursingHomeNavCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F60000000000000000000001 /* XCLocalSwiftPackageReference "Packages/NursingHomeNavCore" */;
+			productName = NursingHomeNavCore;
+		};
+		F70000000000000000000002 /* RealityKitContent */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F60000000000000000000002 /* XCLocalSwiftPackageReference "Packages/RealityKitContent" */;
+			productName = RealityKitContent;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = F50000000000000000000099 /* Project object */;
+}
