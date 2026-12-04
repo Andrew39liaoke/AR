@@ -52,6 +52,16 @@ final class ARKitSensingService {
     private var tasks: [Task<Void, Never>] = []
     private var generation = 0
 
+    // Mesh update throttling with a trailing flush: an update that arrives < 0.25s after the previous
+    // processed one is parked here and decoded shortly after, so the FINAL geometry of every MeshAnchor
+    // is always ingested (dropping it left chunk-aligned, straight-edged holes in saved maps).
+    private static let meshThrottleInterval: TimeInterval = 0.25
+    private var meshLastProcessedTime: [UUID: TimeInterval] = [:]
+    private var pendingMeshAnchors: [UUID: (anchor: MeshAnchor, version: Int, timestamp: TimeInterval)] = [:]
+    private var pendingMeshFlushTasks: [UUID: Task<Void, Never>] = [:]
+    private var meshReceivedVersion: [UUID: Int] = [:]
+    private var meshDeliveredVersion: [UUID: Int] = [:]
+
     var isRunning: Bool {
         worldTracking?.state == .running
     }
@@ -132,6 +142,12 @@ final class ARKitSensingService {
         generation += 1
         tasks.forEach { $0.cancel() }
         tasks.removeAll()
+        pendingMeshFlushTasks.values.forEach { $0.cancel() }
+        pendingMeshFlushTasks.removeAll()
+        pendingMeshAnchors.removeAll()
+        meshLastProcessedTime.removeAll()
+        meshReceivedVersion.removeAll()
+        meshDeliveredVersion.removeAll()
         session?.stop()
         session = nil
         worldTracking = nil
@@ -181,12 +197,24 @@ final class ARKitSensingService {
         return anchor.id
     }
 
+    /// Snapshot of every mesh anchor ARKit still holds, plus any parked (throttled) latest updates for
+    /// anchors ARKit has meanwhile dropped from `allAnchors` (far-away areas), so nothing is lost at save.
     func captureAllExistingMeshChunks() async -> [CapturedMeshChunk] {
-        guard let sceneReconstruction, sceneReconstruction.state == .running else {
-            return []
+        var anchorsByID: [UUID: MeshAnchor] = [:]
+        for (id, pending) in pendingMeshAnchors {
+            anchorsByID[id] = pending.anchor
         }
-        let anchors = sceneReconstruction.allAnchors
-        guard !anchors.isEmpty else { return [] }
+        pendingMeshFlushTasks.values.forEach { $0.cancel() }
+        pendingMeshFlushTasks.removeAll()
+        pendingMeshAnchors.removeAll()
+
+        if let sceneReconstruction, sceneReconstruction.state == .running {
+            for anchor in sceneReconstruction.allAnchors {
+                anchorsByID[anchor.id] = anchor
+            }
+        }
+        guard !anchorsByID.isEmpty else { return [] }
+        let anchors = Array(anchorsByID.values)
         return await Task.detached(priority: .utility) {
             anchors.compactMap { MeshAnchorDecoder.decode($0) }
         }.value
@@ -281,29 +309,56 @@ final class ARKitSensingService {
 
     private func subscribeMeshes(reconstruction: SceneReconstructionProvider, token: Int) {
         tasks.append(Task { [weak self] in
-            var lastProcessedTime: [UUID: TimeInterval] = [:]
             for await update in reconstruction.anchorUpdates {
                 guard let self, !Task.isCancelled, token == self.generation else { return }
                 let anchor = update.anchor
                 if update.event == .removed {
-                    lastProcessedTime.removeValue(forKey: anchor.id)
+                    // Removal is ignored by the recorder (keeps the last geometry), but a parked update
+                    // for this anchor is still worth ingesting before it goes away.
+                    self.meshLastProcessedTime.removeValue(forKey: anchor.id)
                     self.onMeshUpdate?(anchor.id, nil, true)
                     continue
                 }
-                if let prev = lastProcessedTime[anchor.id], update.timestamp - prev < 0.25 {
+
+                let version = (self.meshReceivedVersion[anchor.id] ?? 0) + 1
+                self.meshReceivedVersion[anchor.id] = version
+
+                if let prev = self.meshLastProcessedTime[anchor.id],
+                   update.timestamp - prev < Self.meshThrottleInterval {
+                    self.parkMeshUpdate(anchor, version: version, timestamp: update.timestamp, token: token)
                     continue
                 }
-                lastProcessedTime[anchor.id] = update.timestamp
-
-                let decoded = await Task.detached(priority: .utility) {
-                    MeshAnchorDecoder.decode(anchor)
-                }.value
-                guard !Task.isCancelled, token == self.generation else { return }
-                if let decoded {
-                    self.onMeshUpdate?(anchor.id, decoded, false)
-                }
+                self.meshLastProcessedTime[anchor.id] = update.timestamp
+                self.pendingMeshAnchors.removeValue(forKey: anchor.id)
+                await self.decodeAndDeliverMesh(anchor, version: version, token: token)
             }
         })
+    }
+
+    /// Keeps only the newest throttled update per anchor and schedules one trailing decode for it.
+    private func parkMeshUpdate(_ anchor: MeshAnchor, version: Int, timestamp: TimeInterval, token: Int) {
+        pendingMeshAnchors[anchor.id] = (anchor, version, timestamp)
+        guard pendingMeshFlushTasks[anchor.id] == nil else { return }
+        let id = anchor.id
+        pendingMeshFlushTasks[id] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(Self.meshThrottleInterval * 1000) + 50))
+            guard let self, !Task.isCancelled, token == self.generation else { return }
+            self.pendingMeshFlushTasks[id] = nil
+            guard let pending = self.pendingMeshAnchors.removeValue(forKey: id) else { return }
+            self.meshLastProcessedTime[id] = pending.timestamp
+            await self.decodeAndDeliverMesh(pending.anchor, version: pending.version, token: token)
+        }
+    }
+
+    /// Decodes off the main actor and delivers only if no newer version of this anchor was delivered meanwhile.
+    private func decodeAndDeliverMesh(_ anchor: MeshAnchor, version: Int, token: Int) async {
+        let decoded = await Task.detached(priority: .utility) {
+            MeshAnchorDecoder.decode(anchor)
+        }.value
+        guard !Task.isCancelled, token == generation else { return }
+        guard let decoded, version > (meshDeliveredVersion[anchor.id] ?? 0) else { return }
+        meshDeliveredVersion[anchor.id] = version
+        onMeshUpdate?(anchor.id, decoded, false)
     }
 }
 

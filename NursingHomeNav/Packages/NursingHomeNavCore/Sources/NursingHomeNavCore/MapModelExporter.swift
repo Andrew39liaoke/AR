@@ -34,7 +34,7 @@ public struct MapModelExporter: Sendable {
             mtlLines.append("newmtl \(layer.usdPrimName)")
             mtlLines.append(String(format: "Kd %.4f %.4f %.4f", c.x, c.y, c.z))
             mtlLines.append("Ks 0.0800 0.0800 0.0800")
-            mtlLines.append("d 1.0000")
+            mtlLines.append(String(format: "d %.2f", layer.defaultExportOpacity))
             mtlLines.append("")
         }
         try mtlLines.joined(separator: "\n").write(to: mtlURL, atomically: true, encoding: .utf8)
@@ -132,7 +132,10 @@ public struct MapModelExporter: Sendable {
             if layer == .ceiling && !includeCeiling { continue }
             guard let mesh = cleaned.layeredMeshes[layer], !mesh.isEmpty else { continue }
             let c = layer.rgbColor
-            lines.append(contentsOf: [
+            let opacityLine = layer.defaultExportOpacity < 0.999
+                ? String(format: "                float inputs:opacity = %.2f", layer.defaultExportOpacity)
+                : nil
+            var shaderLines = [
                 "        def Material \"Mat_\(layer.usdPrimName)\"",
                 "        {",
                 "            token outputs:surface.connect = </NursingHomeMap/Materials/Mat_\(layer.usdPrimName)/PreviewSurface.outputs:surface>",
@@ -140,12 +143,18 @@ public struct MapModelExporter: Sendable {
                 "            {",
                 "                uniform token info:id = \"UsdPreviewSurface\"",
                 String(format: "                color3f inputs:diffuseColor = (%.4f, %.4f, %.4f)", c.x, c.y, c.z),
-                "                float inputs:roughness = 0.78",
-                "                float inputs:metallic = 0.0",
+                String(format: "                float inputs:roughness = %.2f", layer.defaultExportRoughness),
+                "                float inputs:metallic = 0.0"
+            ]
+            if let opacityLine {
+                shaderLines.append(opacityLine)
+            }
+            shaderLines.append(contentsOf: [
                 "                token outputs:surface",
                 "            }",
                 "        }"
             ])
+            lines.append(contentsOf: shaderLines)
         }
 
         lines.append("    }")

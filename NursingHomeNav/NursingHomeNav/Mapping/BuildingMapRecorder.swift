@@ -180,7 +180,16 @@ final class BuildingMapRecorder {
            simd_distance(last.positionInMap, floorPos) < 0.35 {
             return nil
         }
-        let point = WalkedTrajectoryPoint(positionInMap: floorPos, floorID: 1, roomID: roomID)
+        // Also keep the raw head height + capture time so offline analysis can separate real steps
+        // from vertical drift and explain trajectory jumps.
+        let headInMap = worldToMapPosition(headPoseInWorld.translation)
+        let point = WalkedTrajectoryPoint(
+            positionInMap: floorPos,
+            floorID: 1,
+            roomID: roomID,
+            headYInMap: headInMap.y,
+            capturedAt: Date().timeIntervalSince1970
+        )
         walkedTrajectory.append(point)
         return point
     }

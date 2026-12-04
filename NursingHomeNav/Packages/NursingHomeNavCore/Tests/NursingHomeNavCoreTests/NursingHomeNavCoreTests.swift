@@ -78,7 +78,7 @@ struct MeshCleanerTests {
         // Main 2.5m wall clipped flat at 2.35m (3 tris) + 2 doorframe tris = 5 visual wall triangles.
         #expect((cleaned.layeredMeshes[.wall]?.triangleCount ?? 0) == 5)
         #expect((cleaned.layeredMeshes[.wall]?.vertices.allSatisfy { $0.y <= 2.351 }) == true)
-        #expect((cleaned.layeredMeshes[.doorWindow]?.triangleCount ?? 0) == 2) // 2 door faces visually kept
+        #expect((cleaned.layeredMeshes[.door]?.triangleCount ?? 0) == 2)       // 2 door faces visually kept
         #expect((cleaned.layeredMeshes[.ceiling]?.triangleCount ?? 0) == 2)
 
         // Every smooth vertex normal must be normalized and every index must be in bounds.
@@ -88,9 +88,12 @@ struct MeshCleanerTests {
             #expect(floorMesh.triangleIndices.allSatisfy { Int($0) < floorMesh.vertices.count })
         }
 
-        // NavMesh buffers: ceiling (2), door (2), and walked-doorframe bloat (2) are all carved/excluded,
-        // while 2 main floor + 2 plane patch + 2 main wall + 4 walked floor ribbon = 10 triangles remain.
-        #expect(cleaned.navMeshBuffers.triangleCount == 10)
+        // NavMesh buffers: ceiling (2), door (2), and walked-doorframe bloat (2) are all carved/excluded.
+        // The plane rectangle lies entirely OUTSIDE the scanned floor (x 10..12), so it must not become
+        // phantom walkable floor: 2 main floor + 2 main wall + 4 walked floor ribbon = 8 triangles remain.
+        #expect(cleaned.navMeshBuffers.triangleCount == 8)
+        #expect(cleaned.planeHoleFillArea == 0)
+        #expect(cleaned.navMeshBuffers.vertices.allSatisfy { $0.x <= 10.01 })
     }
 
     @Test("Decimates dense 1cm mesh via 2.5cm clustering, shares smooth indices, preserves 90° creases, clips wall tops, and reclassifies tiny false stairs")
@@ -170,6 +173,131 @@ struct MeshCleanerTests {
         #expect(cleaned.navMeshBuffers.triangleCount >= 20000)
     }
 
+    @Test("Splits doors from oversized glass partitions, exports translucent Window material, and only carves traversed doors from NavMesh")
+    func separatesDoorsFromGlassAndCarvesOnlyTraversedDoors() {
+        let vertices: [SIMD3<Float>] = [
+            // Floor 10m x 10m at y=0 (0..3)
+            SIMD3(0, 0, 0), SIMD3(0, 0, 10), SIMD3(10, 0, 10), SIMD3(10, 0, 0),
+            // Door A (traversed by walked trajectory at x=5, z=4..5, area=2m²) (4..7)
+            SIMD3(5, 0, 4), SIMD3(5, 2.0, 4), SIMD3(5, 2.0, 5), SIMD3(5, 0, 5),
+            // Door B (un-traversed closed door at x=8, z=1..2, area=2m²) (8..11)
+            SIMD3(8, 0, 1), SIMD3(8, 2.0, 1), SIMD3(8, 2.0, 2), SIMD3(8, 0, 2),
+            // Oversized glass partition misclassified as .door (5m x 2.2m = 11m² > 6.5m²) at x=9.5 (12..15)
+            SIMD3(9.5, 0, 2), SIMD3(9.5, 2.2, 2), SIMD3(9.5, 2.2, 7), SIMD3(9.5, 0, 7),
+            // Elevated window panel misclassified as .door (bottom at y=0.9m > 0.45m) (16..19)
+            SIMD3(2, 0.9, 0), SIMD3(2, 2.0, 0), SIMD3(4, 2.0, 0), SIMD3(4, 0.9, 0)
+        ]
+        let indices: [UInt32] = [
+            0, 1, 2, 0, 2, 3,
+            4, 5, 6, 4, 6, 7,
+            8, 9, 10, 8, 10, 11,
+            12, 13, 14, 12, 14, 15,
+            16, 17, 18, 16, 18, 19
+        ]
+        let classes: [UInt8] = [
+            SemanticSurfaceClass.floor.rawValue, SemanticSurfaceClass.floor.rawValue,
+            SemanticSurfaceClass.door.rawValue, SemanticSurfaceClass.door.rawValue,
+            SemanticSurfaceClass.door.rawValue, SemanticSurfaceClass.door.rawValue,
+            SemanticSurfaceClass.door.rawValue, SemanticSurfaceClass.door.rawValue,
+            SemanticSurfaceClass.door.rawValue, SemanticSurfaceClass.door.rawValue
+        ]
+        let chunk = CapturedMeshChunk(id: UUID(), vertices: vertices, triangleIndices: indices, faceClassifications: classes)
+        // User walked ONLY through Door A (x=4 -> x=6 at z=4.5).
+        let trajectory = [
+            WalkedTrajectoryPoint(positionInMap: SIMD3(4.0, 0, 4.5)),
+            WalkedTrajectoryPoint(positionInMap: SIMD3(5.0, 0, 4.5)),
+            WalkedTrajectoryPoint(positionInMap: SIMD3(6.0, 0, 4.5))
+        ]
+
+        let cleaned = MeshCleaner().clean(chunks: [chunk], planes: [], walkedTrajectory: trajectory)
+
+        // Door A + Door B stay in `.door` (4 tris); oversized partition + elevated window move to `.window` (4 tris).
+        #expect(cleaned.reclassifiedWindowTriangles == 4)
+        #expect((cleaned.layeredMeshes[.door]?.triangleCount ?? 0) == 4)
+        #expect((cleaned.layeredMeshes[.window]?.triangleCount ?? 0) == 4)
+
+        // NavMesh: 2 floor + 4 walked floor ribbon + 2 un-traversed Door B + 2 glass partition + 2 window = 12 tris.
+        // Only traversed Door A (2 tris) was safely carved!
+        #expect(cleaned.navMeshBuffers.triangleCount == 12)
+
+        // Exported USDA must emit semi-transparent Mat_Window with opacity 0.42.
+        let usda = MapModelExporter().buildUSDA(mapName: "GlassCheck", cleaned: cleaned, pois: [])
+        #expect(usda.contains("def Material \"Mat_Window\""))
+        #expect(usda.contains("float inputs:opacity = 0.42"))
+        #expect(usda.contains("def Mesh \"Door\""))
+        #expect(usda.contains("def Mesh \"Window\""))
+    }
+
+    @Test("Cleans floor height outliers, snaps floor ripples flat, applies Taubin smoothing, and prunes far glass-bleed shards")
+    func cleansFloorOutliersFlattensSmoothsAndPrunesFarBleed() {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        var classes: [UInt8] = []
+
+        // 1. 4m x 4m floor with ±4cm LiDAR ripples around y=0 (10x10 grid = 200 tris).
+        let grid = 10
+        let step: Float = 0.4
+        for iz in 0...grid {
+            for ix in 0...grid {
+                let ripple: Float = ((ix + iz) % 2 == 0) ? 0.04 : -0.04
+                vertices.append(SIMD3(Float(ix) * step, ripple, Float(iz) * step))
+            }
+        }
+        let row = grid + 1
+        for iz in 0..<grid {
+            for ix in 0..<grid {
+                let i0 = UInt32(iz * row + ix)
+                let i1 = UInt32((iz + 1) * row + ix)
+                let i2 = UInt32((iz + 1) * row + (ix + 1))
+                let i3 = UInt32(iz * row + (ix + 1))
+                indices.append(contentsOf: [i0, i1, i2, i0, i2, i3])
+                classes.append(SemanticSurfaceClass.floor.rawValue)
+                classes.append(SemanticSurfaceClass.floor.rawValue)
+            }
+        }
+
+        // 2. Elevated +0.38m floor outlier (should move to .furniture) & underground -0.28m reflection (dropped).
+        let oBase = UInt32(vertices.count)
+        vertices.append(contentsOf: [
+            SIMD3(1.0, 0.38, 1.0), SIMD3(1.0, 0.38, 1.5), SIMD3(1.5, 0.38, 1.5), SIMD3(1.5, 0.38, 1.0),
+            SIMD3(2.0, -0.28, 2.0), SIMD3(2.0, -0.28, 2.5), SIMD3(2.5, -0.28, 2.5), SIMD3(2.5, -0.28, 2.0)
+        ])
+        indices.append(contentsOf: [
+            oBase, oBase + 1, oBase + 2, oBase, oBase + 2, oBase + 3,
+            oBase + 4, oBase + 5, oBase + 6, oBase + 4, oBase + 6, oBase + 7
+        ])
+        classes.append(contentsOf: Array(repeating: SemanticSurfaceClass.floor.rawValue, count: 4))
+
+        // 3. Disconnected far glass-bleed shard at x=11.0 (area 0.5m² < 1.2m², > 4.5m from trajectory).
+        let gBase = UInt32(vertices.count)
+        vertices.append(contentsOf: [
+            SIMD3(11.0, 0.0, 1.0), SIMD3(11.0, 1.0, 1.0), SIMD3(11.0, 1.0, 1.5), SIMD3(11.0, 0.0, 1.5)
+        ])
+        indices.append(contentsOf: [gBase, gBase + 1, gBase + 2, gBase, gBase + 2, gBase + 3])
+        classes.append(contentsOf: [SemanticSurfaceClass.wall.rawValue, SemanticSurfaceClass.wall.rawValue])
+
+        let chunk = CapturedMeshChunk(id: UUID(), vertices: vertices, triangleIndices: indices, faceClassifications: classes)
+        let trajectory = [
+            WalkedTrajectoryPoint(positionInMap: SIMD3(1.0, 0, 2.0)),
+            WalkedTrajectoryPoint(positionInMap: SIMD3(2.0, 0, 2.0)),
+            WalkedTrajectoryPoint(positionInMap: SIMD3(3.0, 0, 2.0))
+        ]
+
+        let cleaned = MeshCleaner().clean(chunks: [chunk], planes: [], walkedTrajectory: trajectory)
+
+        // Floor ripples (±4cm) snapped flat to within ±1cm; underground reflection dropped; elevated patch moved to furniture.
+        let floorVerts = cleaned.layeredMeshes[.floor]?.vertices ?? []
+        #expect(!floorVerts.isEmpty)
+        let maxAbsFloorY = floorVerts.map { abs($0.y) }.max() ?? 1.0
+        #expect(maxAbsFloorY < 0.015)
+        #expect(cleaned.boundsMin.y >= -0.05)
+        #expect((cleaned.layeredMeshes[.furniture]?.triangleCount ?? 0) == 2)
+
+        // Far glass-bleed shard at x=11.0 was pruned.
+        #expect(cleaned.removedFarOutlierTriangles == 2)
+        #expect(cleaned.boundsMax.x <= 4.5)
+    }
+
     @Test("Rejects rogue vertical PlaneAnchor slabs so saved maps and USDZ exports stay clean")
     func rejectsVerticalPlaneSlabs() {
         let floorChunk = CapturedMeshChunk(
@@ -225,6 +353,168 @@ struct MeshCleanerTests {
         #expect((fallbackCleaned.layeredMeshes[.floor]?.triangleCount ?? 0) == 2)
         #expect(fallbackCleaned.boundsMax.y <= 0.05)
         #expect(fallbackCleaned.boundsMin.y >= -0.05)
+    }
+
+    /// Appends a flat floor grid (spacing `step`) covering [x0,x1]×[z0,z1] at height `y`,
+    /// skipping cells whose centre lies inside the optional rectangular `hole`.
+    private static func appendFloorGrid(
+        x0: Float, x1: Float, z0: Float, z1: Float, y: Float, step: Float = 0.2,
+        hole: (minX: Float, maxX: Float, minZ: Float, maxZ: Float)? = nil,
+        vertices: inout [SIMD3<Float>], indices: inout [UInt32], classes: inout [UInt8]
+    ) {
+        let nx = Int(((x1 - x0) / step).rounded())
+        let nz = Int(((z1 - z0) / step).rounded())
+        for iz in 0..<nz {
+            for ix in 0..<nx {
+                let ax = x0 + Float(ix) * step, az = z0 + Float(iz) * step
+                let cx = ax + step / 2, cz = az + step / 2
+                if let hole, cx > hole.minX, cx < hole.maxX, cz > hole.minZ, cz < hole.maxZ { continue }
+                let base = UInt32(vertices.count)
+                vertices.append(contentsOf: [
+                    SIMD3(ax, y, az), SIMD3(ax, y, az + step), SIMD3(ax + step, y, az + step), SIMD3(ax + step, y, az)
+                ])
+                indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+                classes.append(contentsOf: [SemanticSurfaceClass.floor.rawValue, SemanticSurfaceClass.floor.rawValue])
+            }
+        }
+    }
+
+    @Test("PlaneDetection rectangles only fill holes inside the scanned floor and never extend it outward")
+    func planeRectanglesOnlyFillInteriorHoles() {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        var classes: [UInt8] = []
+        // 6m x 6m scanned floor with a 0.8m x 0.8m LiDAR hole in the middle (e.g. under a bench).
+        Self.appendFloorGrid(
+            x0: 0, x1: 6, z0: 0, z1: 6, y: 0,
+            hole: (2.6, 3.4, 2.6, 3.4),
+            vertices: &vertices, indices: &indices, classes: &classes
+        )
+        let chunk = CapturedMeshChunk(id: UUID(), vertices: vertices, triangleIndices: indices, faceClassifications: classes)
+        // Real-device style oversized PlaneAnchor bounding rectangle (26m x 26m) reaching far outside the building.
+        let hugePlane = CapturedFloorPlane(
+            id: UUID(),
+            worldCorners: [SIMD3(-10, 0.01, -10), SIMD3(-10, 0.01, 16), SIMD3(16, 0.01, 16), SIMD3(16, 0.01, -10)],
+            elevationY: 0.01,
+            width: 26,
+            depth: 26,
+            isStairs: false
+        )
+        let cleaned = MeshCleaner().clean(chunks: [chunk], planes: [hugePlane])
+
+        // The interior hole (0.64 m²) is filled; the 600+ m² outside the building is discarded.
+        #expect(cleaned.planeHoleFillArea > 0.4)
+        #expect(cleaned.planeHoleFillArea < 1.2)
+        #expect(cleaned.discardedPlaneOverreachArea > 600)
+        let navXs = cleaned.navMeshBuffers.vertices.map(\.x)
+        let navZs = cleaned.navMeshBuffers.vertices.map(\.z)
+        #expect((navXs.min() ?? -99) >= -0.01 && (navXs.max() ?? 99) <= 6.01)
+        #expect((navZs.min() ?? -99) >= -0.01 && (navZs.max() ?? 99) <= 6.01)
+        // Hole fill is also shown in the visual floor so the miniature has no hole there.
+        let visualFloor = cleaned.layeredMeshes[.floor]?.vertices ?? []
+        #expect(visualFloor.contains { abs($0.x - 3) < 0.2 && abs($0.z - 3) < 0.2 })
+    }
+
+    @Test("Keeps a real 18cm step flat on both levels and rejects a phantom ceiling-fixture '2nd floor'")
+    func keepsRealStepAndRejectsPhantomFloor() {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        var classes: [UInt8] = []
+        // Corridor at y = 0 (z 0..4) and a lobby one real step lower at y = -0.18 (z 4..10).
+        Self.appendFloorGrid(x0: 0, x1: 6, z0: 0, z1: 4, y: 0, vertices: &vertices, indices: &indices, classes: &classes)
+        Self.appendFloorGrid(x0: 0, x1: 6, z0: 4, z1: 10, y: -0.18, vertices: &vertices, indices: &indices, classes: &classes)
+        // 1.2 m² upward-facing ceiling fixture top at 3.5m (previously became a phantom "2楼").
+        let fBase = UInt32(vertices.count)
+        vertices.append(contentsOf: [SIMD3(2, 3.5, 6), SIMD3(2, 3.5, 7.2), SIMD3(3, 3.5, 7.2), SIMD3(3, 3.5, 6)])
+        indices.append(contentsOf: [fBase, fBase + 1, fBase + 2, fBase, fBase + 2, fBase + 3])
+        classes.append(contentsOf: [SemanticSurfaceClass.none.rawValue, SemanticSurfaceClass.none.rawValue])
+        // 3.2m wall so the 2.35m top cut is observable.
+        let wBase = UInt32(vertices.count)
+        vertices.append(contentsOf: [SIMD3(0, 0, 0), SIMD3(0, 3.2, 0), SIMD3(0, 3.2, 4), SIMD3(0, 0, 4)])
+        indices.append(contentsOf: [wBase, wBase + 1, wBase + 2, wBase, wBase + 2, wBase + 3])
+        classes.append(contentsOf: [SemanticSurfaceClass.wall.rawValue, SemanticSurfaceClass.wall.rawValue])
+
+        let chunk = CapturedMeshChunk(id: UUID(), vertices: vertices, triangleIndices: indices, faceClassifications: classes)
+        // Recorded trajectory Y is one global floor estimate (y = 0) even inside the lower lobby.
+        var trajectory: [WalkedTrajectoryPoint] = []
+        for z in stride(from: Float(0.5), through: 9.5, by: 0.4) {
+            trajectory.append(WalkedTrajectoryPoint(positionInMap: SIMD3(3, 0, z)))
+        }
+        let cleaned = MeshCleaner().clean(chunks: [chunk], planes: [], walkedTrajectory: trajectory)
+
+        // Phantom high cluster rejected -> single floor; wall top cut works again; nothing walkable up high.
+        #expect(cleaned.floors.count == 1)
+        #expect(cleaned.rejectedFloorClusters >= 1)
+        #expect((cleaned.layeredMeshes[.wall]?.vertices.map(\.y).max() ?? 9) < 2.4)
+        let nav = cleaned.navMeshBuffers
+        var highNavTriangles = 0
+        for t in 0..<nav.triangleCount {
+            let cy = (nav.vertices[Int(nav.triangleIndices[t * 3])].y +
+                      nav.vertices[Int(nav.triangleIndices[t * 3 + 1])].y +
+                      nav.vertices[Int(nav.triangleIndices[t * 3 + 2])].y) / 3
+            if cy > 3.0 { highNavTriangles += 1 }
+        }
+        #expect(highNavTriangles == 0) // ceiling-fixture top no longer enters the NavMesh as a floor
+        #expect(cleaned.walkableSamples.allSatisfy { $0.position.y < 0.05 })
+
+        // Both levels stay flat at their own height (no global snapping across the step).
+        let floorVerts = cleaned.layeredMeshes[.floor]?.vertices ?? []
+        let upper = floorVerts.filter { $0.z < 3.6 }
+        let lower = floorVerts.filter { $0.z > 4.4 }
+        #expect(!upper.isEmpty && !lower.isEmpty)
+        #expect(upper.allSatisfy { abs($0.y - 0) < 0.02 })
+        #expect(lower.allSatisfy { abs($0.y + 0.18) < 0.02 })
+
+        // Walkable samples in the lobby sit on the lobby floor, not 18cm above it.
+        let lobbySamples = cleaned.walkableSamples.filter { $0.position.z > 5 }
+        #expect(!lobbySamples.isEmpty)
+        #expect(lobbySamples.allSatisfy { abs($0.position.y + 0.18) < 0.03 })
+    }
+
+    @Test("Floor flattening is continuous: no cliff where ripples cross the snap band edge")
+    func floorSnapHasNoBandEdgeCliff() {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        var classes: [UInt8] = []
+        // 4m x 4m floor around y = 0 plus a smooth 0..12cm bump ramp along x in a 1m strip (z 1.5..2.5).
+        Self.appendFloorGrid(x0: 0, x1: 4, z0: 0, z1: 4, y: 0, step: 0.1,
+                             hole: (0, 4, 1.5, 2.5), vertices: &vertices, indices: &indices, classes: &classes)
+        for i in 0..<40 {
+            for j in 0..<10 {
+                let xa = Float(i) * 0.1, xb = xa + 0.1
+                let za = 1.5 + Float(j) * 0.1, zb = za + 0.1
+                let ya = 0.12 * xa / 4, yb = 0.12 * xb / 4
+                let base = UInt32(vertices.count)
+                vertices.append(contentsOf: [SIMD3(xa, ya, za), SIMD3(xa, ya, zb), SIMD3(xb, yb, zb), SIMD3(xb, yb, za)])
+                indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+                classes.append(contentsOf: [SemanticSurfaceClass.floor.rawValue, SemanticSurfaceClass.floor.rawValue])
+            }
+        }
+        let chunk = CapturedMeshChunk(id: UUID(), vertices: vertices, triangleIndices: indices, faceClassifications: classes)
+        let cleaned = MeshCleaner().clean(chunks: [chunk], planes: [])
+        guard let floor = cleaned.layeredMeshes[.floor] else {
+            Issue.record("missing floor layer")
+            return
+        }
+        // Along the ramp, snapped heights must stay monotonic in x (no step back down past the band edge).
+        let ramp = floor.vertices.filter { $0.z > 1.7 && $0.z < 2.3 }.sorted { $0.x < $1.x }
+        #expect(ramp.count > 10)
+        guard ramp.count > 1 else { return }
+        var maxDrop: Float = 0
+        for i in 1..<ramp.count where ramp[i].x - ramp[i - 1].x > 0.01 {
+            maxDrop = max(maxDrop, ramp[i - 1].y - ramp[i].y)
+        }
+        #expect(maxDrop < 0.01)
+        // No floor triangle may become a near-vertical "cliff".
+        var steep = 0
+        for t in 0..<floor.triangleCount {
+            let a = floor.vertices[Int(floor.triangleIndices[t * 3])]
+            let b = floor.vertices[Int(floor.triangleIndices[t * 3 + 1])]
+            let c = floor.vertices[Int(floor.triangleIndices[t * 3 + 2])]
+            let nrm = simd_normalize(simd_cross(b - a, c - a))
+            if abs(nrm.y) < 0.7 { steep += 1 }
+        }
+        #expect(steep == 0)
     }
 
     @Test("Extracts deduplicated walkable samples directly from baked NavMesh polygons")

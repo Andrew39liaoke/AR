@@ -37,11 +37,13 @@ public enum SemanticSurfaceClass: UInt8, Codable, Sendable, Equatable {
     }
 }
 
-/// Six semantic layers for RoomPlan-style layered 3D inspection and `.usdz` / `.obj` export.
+/// Seven semantic layers for RoomPlan-style layered 3D inspection and `.usdz` / `.obj` export,
+/// cleanly separating traversable doors from translucent glass/window partitions.
 public enum MapVisualLayer: String, Codable, Sendable, CaseIterable, Identifiable {
     case floor
     case wall
-    case doorWindow
+    case door
+    case window
     case furniture
     case stairs
     case ceiling
@@ -52,7 +54,8 @@ public enum MapVisualLayer: String, Codable, Sendable, CaseIterable, Identifiabl
         switch self {
         case .floor: return "地面"
         case .wall: return "墙体"
-        case .doorWindow: return "门窗"
+        case .door: return "门"
+        case .window: return "玻璃/窗"
         case .furniture: return "家具"
         case .stairs: return "楼梯"
         case .ceiling: return "天花板"
@@ -63,7 +66,8 @@ public enum MapVisualLayer: String, Codable, Sendable, CaseIterable, Identifiabl
         switch self {
         case .floor: return "Floor"
         case .wall: return "Wall"
-        case .doorWindow: return "DoorWindow"
+        case .door: return "Door"
+        case .window: return "Window"
         case .furniture: return "Furniture"
         case .stairs: return "Stairs"
         case .ceiling: return "Ceiling"
@@ -74,15 +78,35 @@ public enum MapVisualLayer: String, Codable, Sendable, CaseIterable, Identifiabl
         self != .ceiling
     }
 
-    /// RoomPlan-inspired clean architectural RGB palette (linear-friendly sRGB 0...1).
+    /// RoomPlan-inspired architectural RGB palette with crisp separation between cool walls,
+    /// warm-toned furniture, bright doorway accents, and subtle mist-blue glass partitions.
     public var rgbColor: SIMD3<Float> {
         switch self {
-        case .floor:      return SIMD3(0.42, 0.78, 0.74) // Soft sage-teal
-        case .wall:       return SIMD3(0.84, 0.90, 0.96) // Crisp pale blue-white
-        case .doorWindow: return SIMD3(0.32, 0.76, 0.98) // Bright sky highlight
-        case .furniture:  return SIMD3(0.71, 0.75, 0.79) // Calm muted slate
-        case .stairs:     return SIMD3(0.98, 0.72, 0.28) // Warm amber gold
-        case .ceiling:    return SIMD3(0.92, 0.93, 0.95) // Soft light gray
+        case .floor:     return SIMD3(0.42, 0.76, 0.72) // Crisp architectural sage-teal
+        case .wall:      return SIMD3(0.87, 0.91, 0.96) // Clean cool architectural white
+        case .door:      return SIMD3(0.20, 0.78, 0.88) // Clear cyan doorway accent
+        case .window:    return SIMD3(0.64, 0.82, 0.94) // Subtle translucent mist-blue glass
+        case .furniture: return SIMD3(0.79, 0.76, 0.71) // Warm light sandstone-gray for depth separation
+        case .stairs:    return SIMD3(0.98, 0.72, 0.28) // Warm amber gold
+        case .ceiling:   return SIMD3(0.92, 0.93, 0.95) // Soft light gray
+        }
+    }
+
+    /// Material opacity for `.usdz` / `.mtl` export (glass partitions export semi-transparent).
+    public var defaultExportOpacity: Float {
+        switch self {
+        case .window: return 0.42
+        case .ceiling: return 0.55
+        default: return 1.0
+        }
+    }
+
+    /// Surface roughness for `.usdz` PBR material preview.
+    public var defaultExportRoughness: Float {
+        switch self {
+        case .window: return 0.18
+        case .door: return 0.42
+        default: return 0.78
         }
     }
 }
@@ -231,11 +255,24 @@ public struct WalkedTrajectoryPoint: Codable, Sendable, Equatable {
     public let positionInMap: SIMD3<Float>
     public let floorID: Int
     public let roomID: UUID?
+    /// Raw headset (eye) height in map space when this sample was taken. `nil` for maps saved before schema v3.
+    /// Lets offline analysis tell real floor steps apart from vertical tracking drift.
+    public let headYInMap: Float?
+    /// Capture time (seconds since 1970). `nil` for older maps. Used to diagnose trajectory jumps.
+    public let capturedAt: TimeInterval?
 
-    public init(positionInMap: SIMD3<Float>, floorID: Int = 1, roomID: UUID? = nil) {
+    public init(
+        positionInMap: SIMD3<Float>,
+        floorID: Int = 1,
+        roomID: UUID? = nil,
+        headYInMap: Float? = nil,
+        capturedAt: TimeInterval? = nil
+    ) {
         self.positionInMap = positionInMap
         self.floorID = floorID
         self.roomID = roomID
+        self.headYInMap = headYInMap
+        self.capturedAt = capturedAt
     }
 }
 
@@ -537,7 +574,7 @@ public struct BuildingMapManifest: Codable, Sendable, Identifiable, Equatable {
     public var chunkTable: [MeshChunkRecord]
 
     public init(
-        schemaVersion: Int = 2,
+        schemaVersion: Int = 3,
         mapID: UUID = UUID(),
         displayName: String,
         createdAt: Date = Date(),
@@ -629,6 +666,14 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
     public let optimizedVisualTriangleCount: Int
     public let optimizedVisualVertexCount: Int
     public let reclassifiedStairsTriangles: Int
+    public let reclassifiedWindowTriangles: Int
+    public let removedFarOutlierTriangles: Int
+    /// Area (m²) of hole patches filled from PlaneDetection floor planes inside the scanned floor footprint.
+    public let planeHoleFillArea: Float
+    /// Area (m²) of PlaneDetection floor rectangles discarded because they reached beyond the scanned floor.
+    public let discardedPlaneOverreachArea: Float
+    /// Spurious elevation clusters (tiny / no walked support, e.g. ceiling-mounted fixtures) rejected as floors.
+    public let rejectedFloorClusters: Int
 
     public init(
         floors: [FloorCluster],
@@ -645,7 +690,12 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
         rawVisualTriangleCount: Int = 0,
         optimizedVisualTriangleCount: Int = 0,
         optimizedVisualVertexCount: Int = 0,
-        reclassifiedStairsTriangles: Int = 0
+        reclassifiedStairsTriangles: Int = 0,
+        reclassifiedWindowTriangles: Int = 0,
+        removedFarOutlierTriangles: Int = 0,
+        planeHoleFillArea: Float = 0,
+        discardedPlaneOverreachArea: Float = 0,
+        rejectedFloorClusters: Int = 0
     ) {
         self.floors = floors
         self.layeredMeshes = layeredMeshes
@@ -662,6 +712,11 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
         self.optimizedVisualTriangleCount = optimizedVisualTriangleCount
         self.optimizedVisualVertexCount = optimizedVisualVertexCount
         self.reclassifiedStairsTriangles = reclassifiedStairsTriangles
+        self.reclassifiedWindowTriangles = reclassifiedWindowTriangles
+        self.removedFarOutlierTriangles = removedFarOutlierTriangles
+        self.planeHoleFillArea = planeHoleFillArea
+        self.discardedPlaneOverreachArea = discardedPlaneOverreachArea
+        self.rejectedFloorClusters = rejectedFloorClusters
     }
 
     public var boundsCenter: SIMD3<Float> {

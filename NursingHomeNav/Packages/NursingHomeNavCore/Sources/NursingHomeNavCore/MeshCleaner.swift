@@ -2,9 +2,10 @@ import Foundation
 import simd
 
 /// Cleans captured ARKit meshes and floor planes into:
-/// 1) 6 semantic smooth-shaded visual layers (RoomPlan-style inspection & export),
-/// 2) floating debris removal via connected-component area filtering,
-/// 3) doorway-carved NavMesh buffers + occlusion buffers + walkable samples.
+/// 1) 7 architectural semantic smooth-shaded visual layers (Floor, Wall, Door, Window, Furniture, Stairs, Ceiling),
+/// 2) floating debris & far-from-trajectory glass-bleed outlier removal,
+/// 3) floor planarity snapping, Taubin non-shrinking smoothing, and crease-preserving indexed vertex sharing,
+/// 4) trajectory-gated safe doorway carving for NavMesh buffers + occlusion buffers + walkable samples.
 public struct MeshCleaner: Sendable {
     public struct Configuration: Sendable {
         public var floorNormalMinY: Float
@@ -22,16 +23,42 @@ public struct MeshCleaner: Sendable {
         public var smoothNormalCreaseAngleDegrees: Float
         /// Horizontal carving radius around the user's physically walked trajectory to clear pinched doorways.
         public var trajectoryCarveRadius: Float
+        /// Horizontal margin around walked trajectory within which `.door` triangles are safely carved from NavMesh.
+        public var doorCarveTrajectoryMargin: Float
         /// Half-width of the floor ribbon patched beneath the walked trajectory to close LiDAR doorway holes.
         public var trajectoryFloorHalfWidth: Float
-        /// Voxel size (meters) for detailed visual layers (furniture, doors/windows, stairs); 0 disables clustering.
+        /// Voxel size (meters) for detailed visual layers (furniture, doors, stairs); 0 disables clustering.
         public var visualDecimationVoxelSize: Float
-        /// Voxel size (meters) for broad flat structural layers (floor, wall, ceiling); 0 falls back to `visualDecimationVoxelSize`.
+        /// Voxel size (meters) for broad flat structural layers (floor, wall, window, ceiling); 0 falls back to `visualDecimationVoxelSize`.
         public var visualStructuralVoxelSize: Float
         /// Horizontal cutaway height above the top floor level for trimming jagged upper wall fringes (0 disables).
         public var visualTopCutHeightAboveFloor: Float
         /// Isolated stairs components smaller than this area (m²) are reclassified as furniture/floor.
         public var minStairsComponentArea: Float
+        /// Connected `.door` components larger than this area (m²) are reclassified as `.window` (glass partitions).
+        public var maxSingleDoorArea: Float
+        /// Connected `.door` components whose lowest edge sits higher than this above floor are reclassified as `.window`.
+        public var maxDoorBottomAboveFloor: Float
+        /// Max vertical offset (meters) from nearest floor level before a `.floor` triangle is reclassified/discarded.
+        public var floorOutlierMaxOffset: Float
+        /// Band (meters) within which visual `.floor` vertices softly snap toward the flat floor elevation.
+        public var floorPlanaritySnapBand: Float
+        /// Blend factor (0...1) pulling visual `.floor` vertices inside `floorPlanaritySnapBand` toward flat elevation.
+        public var floorPlanaritySnapFactor: Float
+        /// Number of Taubin non-shrinking smoothing iterations (0 disables).
+        public var taubinSmoothingIterations: Int
+        /// Horizontal distance (meters) from walked trajectory beyond which small disconnected islands are treated as glass bleed.
+        public var maxOutlierDistanceFromTrajectory: Float
+        /// Max area (m²) for disconnected far-from-trajectory glass-bleed islands to be pruned.
+        public var maxFarOutlierComponentArea: Float
+        /// Elevation peaks with less upward-facing area than this (m²) are not accepted as a floor
+        /// (rejects ceiling fixtures / cabinet tops that would otherwise become a phantom "2nd floor").
+        public var minFloorClusterArea: Float
+        /// Cell size (meters) of the local floor height field used for multi-level floors (real steps).
+        public var floorHeightCellSize: Float
+        /// Morphological closing radius (meters): only holes this close to scanned floor may be filled
+        /// from PlaneDetection planes. Plane rectangles never extend the floor beyond the scanned footprint.
+        public var planeHoleFillRadius: Float
 
         public init(
             floorNormalMinY: Float = 0.85,
@@ -46,11 +73,23 @@ public struct MeshCleaner: Sendable {
             minFloatingComponentArea: Float = 0.04,
             smoothNormalCreaseAngleDegrees: Float = 50.0,
             trajectoryCarveRadius: Float = 0.32,
+            doorCarveTrajectoryMargin: Float = 0.85,
             trajectoryFloorHalfWidth: Float = 0.25,
             visualDecimationVoxelSize: Float = 0.025,
             visualStructuralVoxelSize: Float = 0.08,
             visualTopCutHeightAboveFloor: Float = 2.35,
-            minStairsComponentArea: Float = 0.35
+            minStairsComponentArea: Float = 0.35,
+            maxSingleDoorArea: Float = 6.5,
+            maxDoorBottomAboveFloor: Float = 0.45,
+            floorOutlierMaxOffset: Float = 0.18,
+            floorPlanaritySnapBand: Float = 0.08,
+            floorPlanaritySnapFactor: Float = 0.85,
+            taubinSmoothingIterations: Int = 2,
+            maxOutlierDistanceFromTrajectory: Float = 4.5,
+            maxFarOutlierComponentArea: Float = 1.2,
+            minFloorClusterArea: Float = 3.0,
+            floorHeightCellSize: Float = 0.25,
+            planeHoleFillRadius: Float = 0.6
         ) {
             self.floorNormalMinY = floorNormalMinY
             self.elevationBucketSize = elevationBucketSize
@@ -64,11 +103,23 @@ public struct MeshCleaner: Sendable {
             self.minFloatingComponentArea = minFloatingComponentArea
             self.smoothNormalCreaseAngleDegrees = smoothNormalCreaseAngleDegrees
             self.trajectoryCarveRadius = trajectoryCarveRadius
+            self.doorCarveTrajectoryMargin = doorCarveTrajectoryMargin
             self.trajectoryFloorHalfWidth = trajectoryFloorHalfWidth
             self.visualDecimationVoxelSize = visualDecimationVoxelSize
             self.visualStructuralVoxelSize = visualStructuralVoxelSize
             self.visualTopCutHeightAboveFloor = visualTopCutHeightAboveFloor
             self.minStairsComponentArea = minStairsComponentArea
+            self.maxSingleDoorArea = maxSingleDoorArea
+            self.maxDoorBottomAboveFloor = maxDoorBottomAboveFloor
+            self.floorOutlierMaxOffset = floorOutlierMaxOffset
+            self.floorPlanaritySnapBand = floorPlanaritySnapBand
+            self.floorPlanaritySnapFactor = floorPlanaritySnapFactor
+            self.taubinSmoothingIterations = taubinSmoothingIterations
+            self.maxOutlierDistanceFromTrajectory = maxOutlierDistanceFromTrajectory
+            self.maxFarOutlierComponentArea = maxFarOutlierComponentArea
+            self.minFloorClusterArea = minFloorClusterArea
+            self.floorHeightCellSize = floorHeightCellSize
+            self.planeHoleFillRadius = planeHoleFillRadius
         }
     }
 
@@ -87,6 +138,8 @@ public struct MeshCleaner: Sendable {
         let surfaceClass: SemanticSurfaceClass
         let isPlanePatch: Bool
         let isTrajectoryRibbon: Bool
+        /// Plane-backed patch filling a LiDAR hole inside the scanned floor footprint (shown visually too).
+        var isHoleFill: Bool = false
 
         var centroid: SIMD3<Float> {
             (a + b + c) / 3.0
@@ -164,63 +217,130 @@ public struct MeshCleaner: Sendable {
             }
         }
 
-        // Merge strictly validated horizontal PlaneDetectionProvider floor/stairs patches
+        // Validate horizontal PlaneDetectionProvider floor/stairs patches
         // (guards against rotated/vertical extent planes both live and in previously saved maps).
+        // PlaneAnchor extents are bounding rectangles that can reach far outside the building, so
+        // floor rectangles are only merged wholesale when there is (almost) no real LiDAR floor mesh;
+        // otherwise they are only used to fill holes inside the scanned floor footprint (see below).
         var validPlanes: [CapturedFloorPlane] = []
         validPlanes.reserveCapacity(planes.count)
+        var floorPlaneTriangles: [ExtractedTriangle] = []
+        var stairsPlaneTriangles: [ExtractedTriangle] = []
         for plane in planes {
             guard isValidHorizontalPlane(plane) else { continue }
             validPlanes.append(plane)
             let corners = plane.worldCorners
             let surfaceClass: SemanticSurfaceClass = plane.isStairs ? .stairs : .floor
             let minNormalY: Float = plane.isStairs ? 0.35 : configuration.floorNormalMinY
-            appendUpwardTriangle(
-                corners[0], corners[1], corners[2],
-                surfaceClass: surfaceClass,
-                isPlanePatch: true,
-                isTrajectoryRibbon: false,
-                minAbsNormalY: minNormalY,
-                into: &rawTriangles
-            )
-            appendUpwardTriangle(
-                corners[0], corners[2], corners[3],
-                surfaceClass: surfaceClass,
-                isPlanePatch: true,
-                isTrajectoryRibbon: false,
-                minAbsNormalY: minNormalY,
-                into: &rawTriangles
-            )
+            for (i1, i2) in [(1, 2), (2, 3)] {
+                if plane.isStairs {
+                    appendUpwardTriangle(
+                        corners[0], corners[i1], corners[i2],
+                        surfaceClass: surfaceClass, isPlanePatch: true, isTrajectoryRibbon: false,
+                        minAbsNormalY: minNormalY, into: &stairsPlaneTriangles
+                    )
+                } else {
+                    appendUpwardTriangle(
+                        corners[0], corners[i1], corners[i2],
+                        surfaceClass: surfaceClass, isPlanePatch: true, isTrajectoryRibbon: false,
+                        minAbsNormalY: minNormalY, into: &floorPlaneTriangles
+                    )
+                }
+            }
         }
 
-        // Cluster primary floor elevation before floating debris pruning & trajectory floor patching.
+        let meshFloorArea: Float = rawTriangles.reduce(0) { acc, tri in
+            (tri.normal.y >= configuration.floorNormalMinY &&
+             (tri.surfaceClass == .floor || tri.surfaceClass == .none)) ? acc + tri.area : acc
+        }
+        let useWholePlaneQuads = meshFloorArea < 0.5
+        rawTriangles.append(contentsOf: stairsPlaneTriangles)
+        var discardedPlaneOverreachArea: Float = 0
+        if useWholePlaneQuads {
+            rawTriangles.append(contentsOf: floorPlaneTriangles)
+        }
+
+        // Cluster floor elevations (requiring real area + walked support) before debris pruning.
         let floorCandidates = rawTriangles.filter { tri in
             tri.normal.y >= configuration.floorNormalMinY &&
             (tri.surfaceClass == .floor || tri.surfaceClass == .none || tri.isPlanePatch)
         }
-        let floors = clusterFloors(from: floorCandidates)
+        let (floors, rejectedFloorClusters) = clusterFloors(from: floorCandidates, walkedTrajectory: walkedTrajectory)
         let primaryFloorY = floors.first?.baseElevationY ?? walkedTrajectory.first?.positionInMap.y ?? 0
 
-        // Prune small disconnected floating LiDAR debris chunks (area < minFloatingComponentArea).
-        let (denoisedTriangles, removedNoiseTriangles) = removeFloatingDebris(
+        // Prune floating LiDAR debris + far-from-trajectory glass-bleed outlier shards (P2).
+        let (denoisedTriangles, removedNoiseTriangles, removedFarOutlierTriangles) = removeFloatingDebris(
             rawTriangles,
-            primaryFloorY: primaryFloorY
+            primaryFloorY: primaryFloorY,
+            walkedTrajectory: walkedTrajectory
         )
 
         // Reclassify small isolated false-positive stairs islands (< minStairsComponentArea) to furniture/floor.
-        let (reclassifiedTriangles, reclassifiedStairsTriangles) = reclassifySmallStairsIslands(
+        let (stairsCleanedTriangles, reclassifiedStairsTriangles) = reclassifySmallStairsIslands(
             denoisedTriangles,
             primaryFloorY: primaryFloorY
         )
 
-        var workingTriangles = reclassifiedTriangles
+        // Reclassify oversized glass partitions / elevated window sills mistakenly labeled `.door` into `.window` (P0).
+        let (doorWindowCleanedTriangles, reclassifiedWindowTriangles) = reclassifyOversizedDoorPartitions(
+            stairsCleanedTriangles,
+            primaryFloorY: primaryFloorY
+        )
+
+        // Local floor height field: one storey may contain real steps (e.g. a lobby 18cm lower than the corridor),
+        // so floor flattening / outlier tests / trajectory ribbons follow the local floor, not one global Y.
+        let heightField = FloorHeightField.build(
+            from: doorWindowCleanedTriangles,
+            floors: floors,
+            cellSize: configuration.floorHeightCellSize,
+            floorNormalMinY: configuration.floorNormalMinY
+        )
+
+        // Clean floor height-band outliers (P1): move elevated floor speckles to furniture, drop underground reflections.
+        var workingTriangles = cleanFloorHeightOutliers(
+            doorWindowCleanedTriangles,
+            floors: floors,
+            heightField: heightField
+        )
+
+        // Re-ground the walked trajectory onto the local floor (recorded Y is one global floor estimate).
+        let groundedTrajectory: [WalkedTrajectoryPoint] = walkedTrajectory.map { point in
+            let p = point.positionInMap
+            let localY = localFloorY(at: p, floors: floors, heightField: heightField)
+            guard abs(localY - p.y) <= 0.45 else { return point }
+            return WalkedTrajectoryPoint(
+                positionInMap: SIMD3(p.x, localY, p.z),
+                floorID: point.floorID,
+                roomID: point.roomID,
+                headYInMap: point.headYInMap,
+                capturedAt: point.capturedAt
+            )
+        }
+
+        // Fill LiDAR holes inside the scanned floor footprint from PlaneDetection planes (never beyond it).
+        var planeHoleFillArea: Float = 0
+        if !useWholePlaneQuads {
+            let floorOnlyPlanes = validPlanes.filter { !$0.isStairs }
+            let fills = buildPlaneHoleFills(
+                planes: floorOnlyPlanes,
+                floorSource: workingTriangles,
+                trajectory: groundedTrajectory,
+                floors: floors,
+                heightField: heightField
+            )
+            workingTriangles.append(contentsOf: fills)
+            planeHoleFillArea = fills.reduce(0) { $0 + $1.area }
+            let totalPlaneArea = floorPlaneTriangles.reduce(Float(0)) { $0 + $1.area }
+            discardedPlaneOverreachArea = max(0, totalPlaneArea - planeHoleFillArea)
+        }
 
         // Append subtle floor ribbon beneath walked trajectory so doorway thresholds never sever the floor.
-        let trajectorySegments = buildTrajectorySegments(from: walkedTrajectory)
+        let trajectorySegments = buildTrajectorySegments(from: groundedTrajectory)
         for seg in trajectorySegments {
             appendTrajectoryFloorRibbon(from: seg.start, to: seg.end, into: &workingTriangles)
         }
 
-        // Partition into 6 semantic visual layers + NavMesh buffers + Occlusion buffers + FloorTriangles.
+        // Partition into 7 semantic visual layers + NavMesh buffers + Occlusion buffers + FloorTriangles.
         var layerBuckets: [MapVisualLayer: [ExtractedTriangle]] = [:]
         var navVertices: [SIMD3<Float>] = []
         var navIndices: [UInt32] = []
@@ -229,10 +349,6 @@ public struct MeshCleaner: Sendable {
         var floorTriangles: [FloorTriangle] = []
         var totalFloorArea: Float = 0
         var rawVisualTriangleCount = 0
-
-        var boundsMin = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
-        var boundsMax = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
-        var hasVisualBounds = false
 
         let primaryMaxY = floors.map(\.baseElevationY).max() ?? primaryFloorY
         let navCeilingCutoffY = primaryMaxY + 2.35
@@ -256,35 +372,21 @@ public struct MeshCleaner: Sendable {
 
             // Exclude synthetic trajectory ribbon (and coarse plane bounding boxes when real floor exists)
             // from visual layers so 3D miniatures and exported USDZ stay crisp and wall-bounded.
-            if !tri.isTrajectoryRibbon && (!tri.isPlanePatch || includePlanePatchesInVisual) {
+            if !tri.isTrajectoryRibbon && (!tri.isPlanePatch || tri.isHoleFill || includePlanePatchesInVisual) {
                 rawVisualTriangleCount += 1
                 if let topCutY = visualTopCutY, layer != .ceiling && layer != .stairs {
                     let clipped = clipTriangleBelowMaxY(tri, maxY: topCutY)
                     if !clipped.isEmpty {
                         layerBuckets[layer, default: []].append(contentsOf: clipped)
-                        for cTri in clipped {
-                            for p in [cTri.a, cTri.b, cTri.c] {
-                                boundsMin = simd_min(boundsMin, p)
-                                boundsMax = simd_max(boundsMax, p)
-                                hasVisualBounds = true
-                            }
-                        }
                     }
                 } else {
                     layerBuckets[layer, default: []].append(tri)
-                    if layer != .ceiling {
-                        for p in [tri.a, tri.b, tri.c] {
-                            boundsMin = simd_min(boundsMin, p)
-                            boundsMax = simd_max(boundsMax, p)
-                            hasVisualBounds = true
-                        }
-                    }
                 }
             }
 
             // Build occlusion geometry (walls + floors + stairs; avoid protruding coarse plane quads).
             let includeInOcclusion = !tri.isTrajectoryRibbon &&
-                (!tri.isPlanePatch || includePlanePatchesInVisual) &&
+                (!tri.isPlanePatch || tri.isHoleFill || includePlanePatchesInVisual) &&
                 (layer == .wall || layer == .floor || layer == .stairs)
             if includeInOcclusion {
                 let occBase = UInt32(occVertices.count)
@@ -296,11 +398,30 @@ public struct MeshCleaner: Sendable {
                 occIndices.append(occBase + 2)
             }
 
-            // Build NavMesh geometry (exclude ceilings/doors + carve doorway obstacles intruding on walked trajectory).
+            // Build NavMesh geometry:
+            // - Exclude ceilings
+            // - P0 Safe door carving: when walked trajectory is present, ONLY carve `.door` faces
+            //   the user actually walked near (<= doorCarveTrajectoryMargin), keeping un-traversed
+            //   glass partitions & closed doors as solid obstacles.
+            let shouldExcludeDoor: Bool
+            if configuration.excludeDoorsFromNavMesh && tri.surfaceClass == .door {
+                if trajectorySegments.isEmpty {
+                    shouldExcludeDoor = true
+                } else {
+                    shouldExcludeDoor = isNearWalkedTrajectory(
+                        tri,
+                        segments: trajectorySegments,
+                        horizontalRadius: configuration.doorCarveTrajectoryMargin
+                    )
+                }
+            } else {
+                shouldExcludeDoor = false
+            }
+
             let skipForNav: Bool
             if configuration.excludeCeilingFromNavMesh && (layer == .ceiling || (!floors.isEmpty && tri.centroid.y > navCeilingCutoffY && layer != .stairs)) {
                 skipForNav = true
-            } else if configuration.excludeDoorsFromNavMesh && tri.surfaceClass == .door {
+            } else if shouldExcludeDoor {
                 skipForNav = true
             } else if layer != .floor && layer != .stairs && !tri.isTrajectoryRibbon &&
                         isCarvedByWalkedTrajectory(tri, segments: trajectorySegments) {
@@ -311,9 +432,17 @@ public struct MeshCleaner: Sendable {
 
             if !skipForNav {
                 let navBase = UInt32(navVertices.count)
-                navVertices.append(tri.a)
-                navVertices.append(tri.b)
-                navVertices.append(tri.c)
+                if layer == .floor && !tri.isPlanePatch && !tri.isTrajectoryRibbon {
+                    // Flatten raw LiDAR floor ripples (deterministic per position -> no cracks) so the
+                    // NavMesh slope limit can be strict without shredding the walkable floor.
+                    navVertices.append(snapFloorPoint(tri.a, floors: floors, heightField: heightField))
+                    navVertices.append(snapFloorPoint(tri.b, floors: floors, heightField: heightField))
+                    navVertices.append(snapFloorPoint(tri.c, floors: floors, heightField: heightField))
+                } else {
+                    navVertices.append(tri.a)
+                    navVertices.append(tri.b)
+                    navVertices.append(tri.c)
+                }
                 navIndices.append(navBase)
                 navIndices.append(navBase + 1)
                 navIndices.append(navBase + 2)
@@ -332,23 +461,42 @@ public struct MeshCleaner: Sendable {
             totalFloorArea = validPlanes.reduce(0) { $0 + $1.area }
         }
 
-        // Decimate visual layers (structural 8cm for flat floor/wall/ceiling, fine 2.5cm for furniture/doors/stairs)
-        // + crease-preserving indexed vertex sharing.
+        // Decimate visual layers (8cm structural for floor/wall/window/ceiling, 2.5cm fine for furniture/door/stairs),
+        // snap floor planarity, apply Taubin non-shrinking smoothing, and build crease-preserving shared indices.
         var layeredMeshes: [MapVisualLayer: SmoothMeshBuffers] = [:]
         var optimizedVisualTriangleCount = 0
         var optimizedVisualVertexCount = 0
+        var boundsMin = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
+        var boundsMax = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
+        var hasVisualBounds = false
+
         for layer in MapVisualLayer.allCases {
             if let bucket = layerBuckets[layer], !bucket.isEmpty {
                 let pinY: Float? = (layer != .ceiling && layer != .stairs) ? visualTopCutY : nil
-                let isBroadStructural = (layer == .floor || layer == .wall || layer == .ceiling)
+                let isBroadStructural = (layer == .floor || layer == .wall || layer == .window || layer == .ceiling)
                 let voxelSize: Float = isBroadStructural && configuration.visualStructuralVoxelSize > 0
                     ? configuration.visualStructuralVoxelSize
                     : configuration.visualDecimationVoxelSize
-                let smooth = buildSmoothMeshBuffers(from: bucket, voxelSize: voxelSize, topCutY: pinY)
+                let smooth = buildSmoothMeshBuffers(
+                    from: bucket,
+                    layer: layer,
+                    voxelSize: voxelSize,
+                    topCutY: pinY,
+                    floorSnap: layer == .floor
+                        ? { self.snapFloorPoint($0, floors: floors, heightField: heightField) }
+                        : nil
+                )
                 if !smooth.isEmpty {
                     layeredMeshes[layer] = smooth
                     optimizedVisualTriangleCount += smooth.triangleCount
                     optimizedVisualVertexCount += smooth.vertices.count
+                    if layer != .ceiling {
+                        for p in smooth.vertices {
+                            boundsMin = simd_min(boundsMin, p)
+                            boundsMax = simd_max(boundsMax, p)
+                            hasVisualBounds = true
+                        }
+                    }
                 }
             }
         }
@@ -363,7 +511,8 @@ public struct MeshCleaner: Sendable {
         let walkableSamples = buildWalkableSamples(
             from: workingTriangles,
             floors: floors,
-            rooms: rooms
+            rooms: rooms,
+            heightField: heightField
         )
 
         return CleanedBuildingGeometry(
@@ -381,7 +530,12 @@ public struct MeshCleaner: Sendable {
             rawVisualTriangleCount: rawVisualTriangleCount,
             optimizedVisualTriangleCount: optimizedVisualTriangleCount,
             optimizedVisualVertexCount: optimizedVisualVertexCount,
-            reclassifiedStairsTriangles: reclassifiedStairsTriangles
+            reclassifiedStairsTriangles: reclassifiedStairsTriangles,
+            reclassifiedWindowTriangles: reclassifiedWindowTriangles,
+            removedFarOutlierTriangles: removedFarOutlierTriangles,
+            planeHoleFillArea: planeHoleFillArea,
+            discardedPlaneOverreachArea: discardedPlaneOverreachArea,
+            rejectedFloorClusters: rejectedFloorClusters
         )
     }
 
@@ -440,8 +594,10 @@ public struct MeshCleaner: Sendable {
             return .floor
         case .wall:
             return .wall
-        case .door, .window:
-            return .doorWindow
+        case .door:
+            return .door
+        case .window:
+            return .window
         case .stairs:
             return .stairs
         case .ceiling:
@@ -486,13 +642,28 @@ public struct MeshCleaner: Sendable {
         let area: Float
     }
 
-    /// Performs voxel vertex clustering (visual decimation) followed by crease-preserving
-    /// indexed smooth vertex deduplication so flat/smooth surfaces share one vertex index while
-    /// sharp corners (>50°) remain crisp.
+    private struct UndirectedCellEdge: Hashable {
+        let a: Int
+        let b: Int
+
+        init(_ u: Int, _ v: Int) {
+            if u <= v {
+                self.a = u; self.b = v
+            } else {
+                self.a = v; self.b = u
+            }
+        }
+    }
+
+    /// Performs voxel vertex clustering (visual decimation), floor planarity snapping,
+    /// Taubin non-shrinking smoothing, and crease-preserving indexed vertex sharing so
+    /// flat/smooth surfaces share one vertex index while sharp corners (>50°) remain crisp.
     private func buildSmoothMeshBuffers(
         from triangles: [ExtractedTriangle],
+        layer: MapVisualLayer,
         voxelSize: Float,
-        topCutY: Float? = nil
+        topCutY: Float? = nil,
+        floorSnap: ((SIMD3<Float>) -> SIMD3<Float>)? = nil
     ) -> SmoothMeshBuffers {
         guard !triangles.isEmpty else { return SmoothMeshBuffers() }
 
@@ -550,18 +721,45 @@ public struct MeshCleaner: Sendable {
             cellPositions.append(pos)
         }
 
-        // Second pass: deduplicate collapsed/overlapping triangles & compute fresh normals.
+        // P1-A: Continuous floor planarity snap toward the LOCAL floor height (keeps real steps,
+        // flattens LiDAR ripples, and no longer leaves a cliff at the snap-band edge).
+        if let floorSnap {
+            for i in 0..<cellCount {
+                cellPositions[i] = floorSnap(cellPositions[i])
+            }
+        }
+
+        // Deduplicate collapsed/overlapping triangles before smoothing.
         var seenTris: Set<CellTriKey> = []
         seenTris.reserveCapacity(mappedRawIndices.count)
-        var clusteredTris: [ClusteredTriangle] = []
-        clusteredTris.reserveCapacity(mappedRawIndices.count)
+        var dedupedTris: [(Int, Int, Int)] = []
+        dedupedTris.reserveCapacity(mappedRawIndices.count)
+        for (c0, c1, c2) in mappedRawIndices {
+            if seenTris.insert(CellTriKey(c0, c1, c2)).inserted {
+                dedupedTris.append((c0, c1, c2))
+            }
+        }
+        guard !dedupedTris.isEmpty else { return SmoothMeshBuffers() }
 
+        // P1-B: Taubin non-shrinking smoothing (λ = 0.35, μ = -0.37) to remove LiDAR ripples
+        // while preserving room dimensions, top-cut rim flatness, floor flatness, and doorway edges.
+        if configuration.taubinSmoothingIterations > 0 && dedupedTris.count >= 4 {
+            applyTaubinSmoothing(
+                positions: &cellPositions,
+                triangles: dedupedTris,
+                pinTopCut: cellPinTopCut,
+                topCutY: topCutY,
+                lockY: layer == .floor,
+                iterations: configuration.taubinSmoothingIterations
+            )
+        }
+
+        // Compute fresh post-smoothing face normals & build per-cell incidence table.
+        var clusteredTris: [ClusteredTriangle] = []
+        clusteredTris.reserveCapacity(dedupedTris.count)
         var incidentByCell: [[(triIdx: Int, cornerIdx: Int)]] = Array(repeating: [], count: cellCount)
 
-        for (c0, c1, c2) in mappedRawIndices {
-            let triKey = CellTriKey(c0, c1, c2)
-            guard seenTris.insert(triKey).inserted else { continue }
-
+        for (c0, c1, c2) in dedupedTris {
             let pa = cellPositions[c0]
             let pb = cellPositions[c1]
             let pc = cellPositions[c2]
@@ -643,6 +841,80 @@ public struct MeshCleaner: Sendable {
         return SmoothMeshBuffers(vertices: outVertices, normals: outNormals, triangleIndices: outIndices)
     }
 
+    /// Two-step low-pass Taubin mesh smoother (shrink λ followed by counter-inflate μ) that eliminates
+    /// high-frequency LiDAR surface ripples without shrinking walls or furniture volumes.
+    private func applyTaubinSmoothing(
+        positions: inout [SIMD3<Float>],
+        triangles: [(Int, Int, Int)],
+        pinTopCut: [Bool],
+        topCutY: Float?,
+        lockY: Bool,
+        iterations: Int
+    ) {
+        let n = positions.count
+        guard n > 0, iterations > 0 else { return }
+
+        var edgeCounts: [UndirectedCellEdge: Int] = [:]
+        edgeCounts.reserveCapacity(triangles.count * 2)
+        var neighbors: [[Int]] = Array(repeating: [], count: n)
+
+        func addEdge(_ u: Int, _ v: Int) {
+            let e = UndirectedCellEdge(u, v)
+            let prev = edgeCounts[e] ?? 0
+            edgeCounts[e] = prev + 1
+            if prev == 0 {
+                neighbors[u].append(v)
+                neighbors[v].append(u)
+            }
+        }
+
+        for (a, b, c) in triangles {
+            addEdge(a, b)
+            addEdge(b, c)
+            addEdge(c, a)
+        }
+
+        var isBoundary = Array(repeating: false, count: n)
+        for (edge, count) in edgeCounts where count == 1 {
+            isBoundary[edge.a] = true
+            isBoundary[edge.b] = true
+        }
+
+        let lambda: Float = 0.35
+        let mu: Float = -0.37
+        var scratch = positions
+
+        func smoothStep(factor: Float) {
+            for i in 0..<n {
+                let adj = neighbors[i]
+                guard !adj.isEmpty else {
+                    scratch[i] = positions[i]
+                    continue
+                }
+                var sum = SIMD3<Float>.zero
+                for nb in adj {
+                    sum += positions[nb]
+                }
+                let avg = sum / Float(adj.count)
+                let cur = positions[i]
+                let weight = isBoundary[i] ? (factor * 0.25) : factor
+                var next = cur + (avg - cur) * weight
+                if lockY {
+                    next.y = cur.y
+                } else if let cutY = topCutY, pinTopCut[i] {
+                    next.y = cutY
+                }
+                scratch[i] = next
+            }
+            swap(&positions, &scratch)
+        }
+
+        for _ in 0..<iterations {
+            smoothStep(factor: lambda)
+            smoothStep(factor: mu)
+        }
+    }
+
     /// Exact Sutherland–Hodgman horizontal plane clip (`y <= maxY`) to produce crisp architectural cutaway tops.
     private func clipTriangleBelowMaxY(_ tri: ExtractedTriangle, maxY: Float) -> [ExtractedTriangle] {
         let input = [tri.a, tri.b, tri.c]
@@ -701,7 +973,8 @@ public struct MeshCleaner: Sendable {
                     area: doubleArea * 0.5,
                     surfaceClass: tri.surfaceClass,
                     isPlanePatch: tri.isPlanePatch,
-                    isTrajectoryRibbon: tri.isTrajectoryRibbon
+                    isTrajectoryRibbon: tri.isTrajectoryRibbon,
+                    isHoleFill: tri.isHoleFill
                 )
             )
         }
@@ -795,15 +1068,151 @@ public struct MeshCleaner: Sendable {
         return (updated, reclassified)
     }
 
-    // MARK: - Floating Debris Pruning (Connected Components via Union-Find)
+    /// Reclassifies oversized glass partitions (`area > maxSingleDoorArea`) or elevated window panels
+    /// (`minY > primaryFloorY + maxDoorBottomAboveFloor`) mistakenly labeled `.door` into `.window`.
+    private func reclassifyOversizedDoorPartitions(
+        _ triangles: [ExtractedTriangle],
+        primaryFloorY: Float
+    ) -> (triangles: [ExtractedTriangle], reclassifiedCount: Int) {
+        guard configuration.maxSingleDoorArea > 0 else {
+            return (triangles, 0)
+        }
+
+        var doorIndices: [Int] = []
+        for idx in 0..<triangles.count {
+            if triangles[idx].surfaceClass == .door && !triangles[idx].isPlanePatch {
+                doorIndices.append(idx)
+            }
+        }
+        guard !doorIndices.isEmpty else {
+            return (triangles, 0)
+        }
+
+        let m = doorIndices.count
+        var parent = Array(0..<m)
+        func find(_ x: Int) -> Int {
+            var r = x
+            while parent[r] != r {
+                parent[r] = parent[parent[r]]
+                r = parent[r]
+            }
+            return r
+        }
+        func union(_ a: Int, _ b: Int) {
+            let ra = find(a)
+            let rb = find(b)
+            if ra != rb { parent[rb] = ra }
+        }
+
+        let scale: Float = 25.0 // 4cm adjacency
+        var firstLocalForVertex: [QuantizedPointKey: Int] = [:]
+        firstLocalForVertex.reserveCapacity(m * 2)
+
+        for localIdx in 0..<m {
+            let tri = triangles[doorIndices[localIdx]]
+            for p in [tri.a, tri.b, tri.c] {
+                let key = QuantizedPointKey(p, scale: scale)
+                if let existing = firstLocalForVertex[key] {
+                    union(localIdx, existing)
+                } else {
+                    firstLocalForVertex[key] = localIdx
+                }
+            }
+        }
+
+        var componentArea: [Int: Float] = [:]
+        var componentMinY: [Int: Float] = [:]
+        for localIdx in 0..<m {
+            let root = find(localIdx)
+            let tri = triangles[doorIndices[localIdx]]
+            componentArea[root, default: 0] += tri.area
+            componentMinY[root] = min(componentMinY[root] ?? Float.greatestFiniteMagnitude, tri.minY)
+        }
+
+        var updated = triangles
+        var reclassified = 0
+        for localIdx in 0..<m {
+            let root = find(localIdx)
+            let area = componentArea[root] ?? 0
+            let minY = componentMinY[root] ?? primaryFloorY
+            let isOversizedPartition = area > configuration.maxSingleDoorArea
+            let isElevatedWindow = (minY - primaryFloorY) > configuration.maxDoorBottomAboveFloor
+            if isOversizedPartition || isElevatedWindow {
+                let globalIdx = doorIndices[localIdx]
+                let tri = updated[globalIdx]
+                updated[globalIdx] = ExtractedTriangle(
+                    a: tri.a,
+                    b: tri.b,
+                    c: tri.c,
+                    normal: tri.normal,
+                    area: tri.area,
+                    surfaceClass: .window,
+                    isPlanePatch: tri.isPlanePatch,
+                    isTrajectoryRibbon: tri.isTrajectoryRibbon
+                )
+                reclassified += 1
+            }
+        }
+
+        return (updated, reclassified)
+    }
+
+    /// Cleans `.floor` height-band outliers (P1): moves elevated objects misclassified as `.floor`
+    /// (`> baseY + floorOutlierMaxOffset`) to `.table` (furniture) and drops underground glass reflection artifacts.
+    private func cleanFloorHeightOutliers(
+        _ triangles: [ExtractedTriangle],
+        floors: [FloorCluster],
+        heightField: FloorHeightField
+    ) -> [ExtractedTriangle] {
+        guard !floors.isEmpty, configuration.floorOutlierMaxOffset > 0 else {
+            return triangles
+        }
+        let maxOffset = configuration.floorOutlierMaxOffset
+        var result: [ExtractedTriangle] = []
+        result.reserveCapacity(triangles.count)
+
+        for tri in triangles {
+            guard tri.surfaceClass == .floor, !tri.isPlanePatch, !tri.isTrajectoryRibbon else {
+                result.append(tri)
+                continue
+            }
+            let c = tri.centroid
+            let delta = c.y - localFloorY(at: c, floors: floors, heightField: heightField)
+            if delta < -maxOffset {
+                // Drop underground reflection artifact below the real floor.
+                continue
+            } else if delta > maxOffset {
+                // Reclassify elevated box/furniture top mistakenly labeled as floor.
+                result.append(
+                    ExtractedTriangle(
+                        a: tri.a,
+                        b: tri.b,
+                        c: tri.c,
+                        normal: tri.normal,
+                        area: tri.area,
+                        surfaceClass: .table,
+                        isPlanePatch: false,
+                        isTrajectoryRibbon: false
+                    )
+                )
+            } else {
+                result.append(tri)
+            }
+        }
+        return result
+    }
+
+    // MARK: - Floating Debris & Glass-Bleed Outlier Pruning (Union-Find)
 
     private func removeFloatingDebris(
         _ triangles: [ExtractedTriangle],
-        primaryFloorY: Float
-    ) -> (kept: [ExtractedTriangle], removedCount: Int) {
+        primaryFloorY: Float,
+        walkedTrajectory: [WalkedTrajectoryPoint]
+    ) -> (kept: [ExtractedTriangle], removedNoiseCount: Int, removedFarOutlierCount: Int) {
         let count = triangles.count
-        guard count > 0, configuration.minFloatingComponentArea > 0 else {
-            return (triangles, 0)
+        guard count > 0,
+              configuration.minFloatingComponentArea > 0 || configuration.maxFarOutlierComponentArea > 0 else {
+            return (triangles, 0, 0)
         }
 
         var parent = Array(0..<count)
@@ -840,6 +1249,8 @@ public struct MeshCleaner: Sendable {
 
         var componentArea: [Int: Float] = [:]
         var componentTouchesFloor: [Int: Bool] = [:]
+        var componentMinXZ: [Int: SIMD2<Float>] = [:]
+        var componentMaxXZ: [Int: SIMD2<Float>] = [:]
 
         for idx in 0..<count {
             let root = find(idx)
@@ -848,24 +1259,62 @@ public struct MeshCleaner: Sendable {
             if tri.isPlanePatch || tri.minY <= primaryFloorY + 0.30 || tri.surfaceClass == .floor {
                 componentTouchesFloor[root] = true
             }
+            let c = tri.centroid
+            let xz = SIMD2(c.x, c.z)
+            if let curMin = componentMinXZ[root], let curMax = componentMaxXZ[root] {
+                componentMinXZ[root] = simd_min(curMin, xz)
+                componentMaxXZ[root] = simd_max(curMax, xz)
+            } else {
+                componentMinXZ[root] = xz
+                componentMaxXZ[root] = xz
+            }
+        }
+
+        // P2: Identify small disconnected components far beyond walked trajectory (glass-bleed shards).
+        var farOutlierRoots: Set<Int> = []
+        if !walkedTrajectory.isEmpty,
+           configuration.maxOutlierDistanceFromTrajectory > 0,
+           configuration.maxFarOutlierComponentArea > 0 {
+            let maxDistSq = configuration.maxOutlierDistanceFromTrajectory * configuration.maxOutlierDistanceFromTrajectory
+            let trajXZ = walkedTrajectory.map { SIMD2($0.positionInMap.x, $0.positionInMap.z) }
+
+            for (root, area) in componentArea where area < configuration.maxFarOutlierComponentArea {
+                guard let boxMin = componentMinXZ[root], let boxMax = componentMaxXZ[root] else { continue }
+                var minDistSq = Float.greatestFiniteMagnitude
+                for tp in trajXZ {
+                    let clamped = simd_clamp(tp, boxMin, boxMax)
+                    let d = tp - clamped
+                    let dSq = d.x * d.x + d.y * d.y
+                    if dSq < minDistSq {
+                        minDistSq = dSq
+                        if minDistSq <= maxDistSq { break }
+                    }
+                }
+                if minDistSq > maxDistSq {
+                    farOutlierRoots.insert(root)
+                }
+            }
         }
 
         var kept: [ExtractedTriangle] = []
         kept.reserveCapacity(count)
-        var removed = 0
+        var removedNoise = 0
+        var removedFarOutliers = 0
 
         for idx in 0..<count {
             let root = find(idx)
             let area = componentArea[root] ?? 0
             let grounded = componentTouchesFloor[root] ?? false
             if !grounded && area < configuration.minFloatingComponentArea {
-                removed += 1
+                removedNoise += 1
+            } else if farOutlierRoots.contains(root) {
+                removedFarOutliers += 1
             } else {
                 kept.append(triangles[idx])
             }
         }
 
-        return (kept, removed)
+        return (kept, removedNoise, removedFarOutliers)
     }
 
     // MARK: - Walked Trajectory Doorway Carving & Floor Ribbon
@@ -888,6 +1337,25 @@ public struct MeshCleaner: Sendable {
             }
         }
         return segments
+    }
+
+    private func isNearWalkedTrajectory(
+        _ tri: ExtractedTriangle,
+        segments: [TrajectorySegment],
+        horizontalRadius: Float
+    ) -> Bool {
+        guard !segments.isEmpty, horizontalRadius > 0 else { return false }
+        let c = tri.centroid
+        let radiusSq = horizontalRadius * horizontalRadius
+        for seg in segments {
+            let minSegY = min(seg.start.y, seg.end.y) - 0.35
+            let maxSegY = max(seg.start.y, seg.end.y) + 2.40
+            guard c.y >= minSegY && c.y <= maxSegY else { continue }
+            if horizontalDistanceSquaredToSegment(point: c, a: seg.start, b: seg.end) <= radiusSq {
+                return true
+            }
+        }
+        return false
     }
 
     private func isCarvedByWalkedTrajectory(
@@ -986,6 +1454,7 @@ public struct MeshCleaner: Sendable {
         surfaceClass: SemanticSurfaceClass,
         isPlanePatch: Bool,
         isTrajectoryRibbon: Bool,
+        isHoleFill: Bool = false,
         minAbsNormalY: Float? = nil,
         into list: inout [ExtractedTriangle]
     ) {
@@ -1006,7 +1475,8 @@ public struct MeshCleaner: Sendable {
                     area: doubleArea * 0.5,
                     surfaceClass: surfaceClass,
                     isPlanePatch: isPlanePatch,
-                    isTrajectoryRibbon: isTrajectoryRibbon
+                    isTrajectoryRibbon: isTrajectoryRibbon,
+                    isHoleFill: isHoleFill
                 )
             )
         } else {
@@ -1019,16 +1489,306 @@ public struct MeshCleaner: Sendable {
                     area: doubleArea * 0.5,
                     surfaceClass: surfaceClass,
                     isPlanePatch: isPlanePatch,
-                    isTrajectoryRibbon: isTrajectoryRibbon
+                    isTrajectoryRibbon: isTrajectoryRibbon,
+                    isHoleFill: isHoleFill
                 )
             )
         }
     }
 
+    // MARK: - Local Floor Height Field (real steps inside one storey)
+
+    /// Robust local floor elevation grid: area-weighted median per cell, then a 5×5 neighbourhood median,
+    /// so isolated box tops mislabeled as floor are out-voted while real steps (several cells wide) survive.
+    private struct FloorHeightField {
+        let cellSize: Float
+        let heights: [GridCell: Float]
+
+        var isEmpty: Bool { heights.isEmpty }
+
+        static func build(
+            from triangles: [ExtractedTriangle],
+            floors: [FloorCluster],
+            cellSize: Float,
+            floorNormalMinY: Float
+        ) -> FloorHeightField {
+            let size = max(cellSize, 0.05)
+            guard !floors.isEmpty else { return FloorHeightField(cellSize: size, heights: [:]) }
+
+            var samples: [GridCell: [(y: Float, w: Float)]] = [:]
+            for tri in triangles {
+                guard !tri.isPlanePatch, !tri.isTrajectoryRibbon,
+                      tri.normal.y >= floorNormalMinY,
+                      tri.surfaceClass == .floor || tri.surfaceClass == .none else { continue }
+                let cy = tri.centroid.y
+                guard floors.contains(where: { abs($0.baseElevationY - cy) <= 0.45 }) else { continue }
+                MeshCleaner.forEachCoveredCell(tri, cellSize: size) { cell, y, w in
+                    samples[cell, default: []].append((y, w))
+                }
+            }
+
+            var raw: [GridCell: Float] = [:]
+            raw.reserveCapacity(samples.count)
+            for (cell, list) in samples {
+                raw[cell] = weightedMedian(list)
+            }
+
+            var smoothed: [GridCell: Float] = [:]
+            smoothed.reserveCapacity(raw.count)
+            var window: [Float] = []
+            window.reserveCapacity(25)
+            for cell in raw.keys {
+                window.removeAll(keepingCapacity: true)
+                for dx in -2...2 {
+                    for dz in -2...2 {
+                        if let v = raw[GridCell(x: cell.x + dx, z: cell.z + dz)] {
+                            window.append(v)
+                        }
+                    }
+                }
+                window.sort()
+                smoothed[cell] = window[window.count / 2]
+            }
+            return FloorHeightField(cellSize: size, heights: smoothed)
+        }
+
+        private static func weightedMedian(_ list: [(y: Float, w: Float)]) -> Float {
+            if list.count == 1 { return list[0].y }
+            let sorted = list.sorted { $0.y < $1.y }
+            let total = sorted.reduce(Float(0)) { $0 + $1.w }
+            var acc: Float = 0
+            for item in sorted {
+                acc += item.w
+                if acc >= total * 0.5 { return item.y }
+            }
+            return sorted[sorted.count / 2].y
+        }
+
+        /// Local floor height at `p` from the nearest populated cell within `maxRings` cells, or nil.
+        func height(near p: SIMD3<Float>, maxRings: Int = 4) -> Float? {
+            guard !heights.isEmpty else { return nil }
+            let cx = Int(Foundation.floor(p.x / cellSize))
+            let cz = Int(Foundation.floor(p.z / cellSize))
+            if let h = heights[GridCell(x: cx, z: cz)] { return h }
+            guard maxRings > 0 else { return nil }
+            for ring in 1...maxRings {
+                var best: Float?
+                var bestDistSq = Int.max
+                for dx in -ring...ring {
+                    for dz in -ring...ring where abs(dx) == ring || abs(dz) == ring {
+                        if let h = heights[GridCell(x: cx + dx, z: cz + dz)] {
+                            let d = dx * dx + dz * dz
+                            if d < bestDistSq {
+                                bestDistSq = d
+                                best = h
+                            }
+                        }
+                    }
+                }
+                if let best { return best }
+            }
+            return nil
+        }
+    }
+
+    /// Visits grid cells whose centres fall inside the triangle's XZ footprint (or the centroid cell for
+    /// triangles smaller than a cell), reporting the interpolated surface height and a sample weight.
+    private static func forEachCoveredCell(
+        _ tri: ExtractedTriangle,
+        cellSize: Float,
+        _ body: (GridCell, Float, Float) -> Void
+    ) {
+        let a = tri.a, b = tri.b, c = tri.c
+        let minX = min(a.x, min(b.x, c.x)), maxX = max(a.x, max(b.x, c.x))
+        let minZ = min(a.z, min(b.z, c.z)), maxZ = max(a.z, max(b.z, c.z))
+        let x0 = Int(Foundation.floor(minX / cellSize)), x1 = Int(Foundation.floor(maxX / cellSize))
+        let z0 = Int(Foundation.floor(minZ / cellSize)), z1 = Int(Foundation.floor(maxZ / cellSize))
+        let centroid = tri.centroid
+        let centroidCell = GridCell(
+            x: Int(Foundation.floor(centroid.x / cellSize)),
+            z: Int(Foundation.floor(centroid.z / cellSize))
+        )
+        if (x0 == x1 && z0 == z1) || (x1 - x0 + 1) * (z1 - z0 + 1) > 250_000 {
+            body(centroidCell, centroid.y, tri.area)
+            return
+        }
+        let v0x = b.x - a.x, v0z = b.z - a.z
+        let v1x = c.x - a.x, v1z = c.z - a.z
+        let det = v0x * v1z - v1x * v0z
+        guard abs(det) > 1e-9 else {
+            body(centroidCell, centroid.y, tri.area)
+            return
+        }
+        let cellArea = cellSize * cellSize
+        var hit = false
+        for ix in x0...x1 {
+            for iz in z0...z1 {
+                let px = (Float(ix) + 0.5) * cellSize - a.x
+                let pz = (Float(iz) + 0.5) * cellSize - a.z
+                let u = (px * v1z - v1x * pz) / det
+                let v = (v0x * pz - px * v0z) / det
+                if u >= -1e-4 && v >= -1e-4 && u + v <= 1 + 1e-4 {
+                    let y = a.y + u * (b.y - a.y) + v * (c.y - a.y)
+                    body(GridCell(x: ix, z: iz), y, cellArea)
+                    hit = true
+                }
+            }
+        }
+        if !hit {
+            body(centroidCell, centroid.y, tri.area)
+        }
+    }
+
+    /// Local floor elevation under `p`: the height field when it agrees with a floor cluster (±0.45m),
+    /// otherwise the nearest floor cluster's base elevation.
+    private func localFloorY(at p: SIMD3<Float>, floors: [FloorCluster], heightField: FloorHeightField) -> Float {
+        let base = floors.min(by: { abs($0.baseElevationY - p.y) < abs($1.baseElevationY - p.y) })?.baseElevationY
+        if let h = heightField.height(near: p) {
+            guard let base else { return h }
+            return abs(h - base) <= 0.45 ? h : base
+        }
+        return base ?? p.y
+    }
+
+    /// Pulls a floor vertex toward the local floor height with a continuous (piecewise-linear) response:
+    /// offsets inside `floorPlanaritySnapBand` shrink by `floorPlanaritySnapFactor`, offsets beyond
+    /// `2 × band` stay untouched, and the range in between blends linearly — no cliff at the band edge.
+    private func snapFloorPoint(_ p: SIMD3<Float>, floors: [FloorCluster], heightField: FloorHeightField) -> SIMD3<Float> {
+        guard !floors.isEmpty else { return p }
+        let target = localFloorY(at: p, floors: floors, heightField: heightField)
+        let d = p.y - target
+        guard abs(d) <= 0.45 else { return p }
+        return SIMD3(p.x, target + compressFloorOffset(d), p.z)
+    }
+
+    private func compressFloorOffset(_ d: Float) -> Float {
+        let band = configuration.floorPlanaritySnapBand
+        let factor = simd_clamp(configuration.floorPlanaritySnapFactor, 0, 1)
+        guard band > 0, factor > 0 else { return d }
+        let outlierCap = configuration.floorOutlierMaxOffset > 0 ? configuration.floorOutlierMaxOffset : band * 2
+        let upper = max(band * 1.25, min(outlierCap, band * 2))
+        let magnitude = abs(d)
+        let kept: Float
+        if magnitude <= band {
+            kept = magnitude * (1 - factor)
+        } else if magnitude >= upper {
+            kept = magnitude
+        } else {
+            let k0 = band * (1 - factor)
+            kept = k0 + (magnitude - band) * (upper - k0) / (upper - band)
+        }
+        return d < 0 ? -kept : kept
+    }
+
+    // MARK: - Plane-backed Hole Filling (never beyond the scanned footprint)
+
+    /// Fills LiDAR floor holes (under benches, dark carpet, doorway thresholds) with flat patches, but only
+    /// where (1) the hole lies inside the morphological closing of the scanned floor + walked path, and
+    /// (2) a PlaneDetection floor plane at the same local height covers it. Plane rectangles that reach
+    /// outside the building are thereby ignored instead of becoming phantom walkable floor.
+    private func buildPlaneHoleFills(
+        planes: [CapturedFloorPlane],
+        floorSource: [ExtractedTriangle],
+        trajectory: [WalkedTrajectoryPoint],
+        floors: [FloorCluster],
+        heightField: FloorHeightField
+    ) -> [ExtractedTriangle] {
+        guard !planes.isEmpty, !floors.isEmpty, configuration.planeHoleFillRadius > 0 else { return [] }
+        let cell: Float = 0.2
+
+        var occupied = Set<GridCell>()
+        for tri in floorSource {
+            guard !tri.isPlanePatch, !tri.isTrajectoryRibbon,
+                  tri.normal.y >= configuration.floorNormalMinY,
+                  tri.surfaceClass == .floor || tri.surfaceClass == .none else { continue }
+            let cy = tri.centroid.y
+            guard floors.contains(where: { abs($0.baseElevationY - cy) <= 0.45 }) else { continue }
+            MeshCleaner.forEachCoveredCell(tri, cellSize: cell) { c, _, _ in
+                occupied.insert(c)
+            }
+        }
+        for point in trajectory {
+            let p = point.positionInMap
+            occupied.insert(GridCell(x: Int(Foundation.floor(p.x / cell)), z: Int(Foundation.floor(p.z / cell))))
+        }
+        guard !occupied.isEmpty else { return [] }
+
+        let r = max(1, Int(Foundation.ceil(configuration.planeHoleFillRadius / cell)))
+        var disk: [(dx: Int, dz: Int)] = []
+        for dx in -r...r {
+            for dz in -r...r where dx * dx + dz * dz <= r * r {
+                disk.append((dx, dz))
+            }
+        }
+        var dilated = Set<GridCell>()
+        dilated.reserveCapacity(occupied.count * 2)
+        for c in occupied {
+            for o in disk {
+                dilated.insert(GridCell(x: c.x + o.dx, z: c.z + o.dz))
+            }
+        }
+
+        let quads: [(corners: [SIMD2<Float>], y: Float)] = planes.map { plane in
+            let cs = plane.worldCorners
+            let meanY = cs.reduce(Float(0)) { $0 + $1.y } / Float(max(1, cs.count))
+            return (cs.map { SIMD2($0.x, $0.z) }, meanY)
+        }
+
+        var fills: [ExtractedTriangle] = []
+        for c in dilated where !occupied.contains(c) {
+            // Morphological closing = erosion of the dilation: keeps holes/notches, never grows outward.
+            var isClosed = true
+            for o in disk where !dilated.contains(GridCell(x: c.x + o.dx, z: c.z + o.dz)) {
+                isClosed = false
+                break
+            }
+            guard isClosed else { continue }
+
+            let cx = (Float(c.x) + 0.5) * cell
+            let cz = (Float(c.z) + 0.5) * cell
+            let probe = SIMD3<Float>(cx, floors[0].baseElevationY, cz)
+            guard let h = heightField.height(near: probe) else { continue }
+            let xz = SIMD2(cx, cz)
+            guard quads.contains(where: { abs($0.y - h) <= 0.10 && pointInConvexPolygon(xz, $0.corners) }) else {
+                continue
+            }
+
+            let x0 = Float(c.x) * cell, x1 = x0 + cell
+            let z0 = Float(c.z) * cell, z1 = z0 + cell
+            let p00 = SIMD3(x0, h, z0), p10 = SIMD3(x1, h, z0)
+            let p11 = SIMD3(x1, h, z1), p01 = SIMD3(x0, h, z1)
+            appendUpwardTriangle(p00, p10, p11, surfaceClass: .floor, isPlanePatch: true,
+                                 isTrajectoryRibbon: false, isHoleFill: true, into: &fills)
+            appendUpwardTriangle(p00, p11, p01, surfaceClass: .floor, isPlanePatch: true,
+                                 isTrajectoryRibbon: false, isHoleFill: true, into: &fills)
+        }
+        return fills
+    }
+
+    private func pointInConvexPolygon(_ p: SIMD2<Float>, _ poly: [SIMD2<Float>]) -> Bool {
+        guard poly.count >= 3 else { return false }
+        var sign: Float = 0
+        for i in 0..<poly.count {
+            let a = poly[i]
+            let b = poly[(i + 1) % poly.count]
+            let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+            if abs(cross) < 1e-6 { continue }
+            if sign == 0 {
+                sign = cross
+            } else if (cross > 0) != (sign > 0) {
+                return false
+            }
+        }
+        return true
+    }
+
     // MARK: - Floor Clustering & Walkable Samples
 
-    private func clusterFloors(from floorTriangles: [ExtractedTriangle]) -> [FloorCluster] {
-        guard !floorTriangles.isEmpty else { return [] }
+    private func clusterFloors(
+        from floorTriangles: [ExtractedTriangle],
+        walkedTrajectory: [WalkedTrajectoryPoint]
+    ) -> (floors: [FloorCluster], rejected: Int) {
+        guard !floorTriangles.isEmpty else { return ([], 0) }
         let bucketSize = max(0.05, configuration.elevationBucketSize)
         var histogram: [Int: (weightedY: Float, area: Float)] = [:]
 
@@ -1057,8 +1817,23 @@ public struct MeshCleaner: Sendable {
             }
         }
 
+        // Reject spurious peaks: too little area (ceiling fixtures, cabinet tops) or, when a walked
+        // trajectory exists, no walked sample anywhere near that elevation.
+        let allPeaks = peaks
+        peaks = peaks.filter { $0.area >= configuration.minFloorClusterArea }
+        if !walkedTrajectory.isEmpty {
+            let supported = peaks.filter { peak in
+                walkedTrajectory.contains { abs($0.positionInMap.y - peak.meanY) <= 0.6 }
+            }
+            if !supported.isEmpty { peaks = supported }
+        }
+        if peaks.isEmpty, let largest = allPeaks.max(by: { $0.area < $1.area }) {
+            peaks = [largest]
+        }
+        let rejected = allPeaks.count - peaks.count
+
         peaks.sort { $0.meanY < $1.meanY }
-        return peaks.enumerated().map { index, peak in
+        let clusters = peaks.enumerated().map { index, peak in
             let floorNumber = index + 1
             return FloorCluster(
                 id: floorNumber,
@@ -1069,12 +1844,14 @@ public struct MeshCleaner: Sendable {
                 estimatedArea: peak.area
             )
         }
+        return (clusters, rejected)
     }
 
     private func buildWalkableSamples(
         from triangles: [ExtractedTriangle],
         floors: [FloorCluster],
-        rooms: [SavedRoomSummary]
+        rooms: [SavedRoomSummary],
+        heightField: FloorHeightField
     ) -> [WalkableSample] {
         guard !floors.isEmpty else { return [] }
         let obstacleCellSize: Float = 0.15
@@ -1127,7 +1904,8 @@ public struct MeshCleaner: Sendable {
                 z: Int(Foundation.floor(centroid.z / sampleStep))
             )
             if sampledCellsByFloor[floorCluster.id, default: []].insert(sampleCell).inserted {
-                let pos = SIMD3(centroid.x, floorCluster.baseElevationY, centroid.z)
+                let groundY = localFloorY(at: centroid, floors: [floorCluster], heightField: heightField)
+                let pos = SIMD3(centroid.x, groundY, centroid.z)
                 let roomID = rooms.first(where: { $0.contains(pos) })?.id
                 results.append(WalkableSample(floorID: floorCluster.id, position: pos, roomID: roomID))
             }

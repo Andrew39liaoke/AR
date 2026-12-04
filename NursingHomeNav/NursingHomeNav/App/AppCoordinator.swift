@@ -108,7 +108,8 @@ final class AppCoordinator {
     // Layer toggles bound to UI
     var layerFloorVisible: Bool = true { didSet { workspaceRenderer.setLayer(.floor, visible: layerFloorVisible) } }
     var layerWallVisible: Bool = true { didSet { workspaceRenderer.setLayer(.wall, visible: layerWallVisible) } }
-    var layerDoorWindowVisible: Bool = true { didSet { workspaceRenderer.setLayer(.doorWindow, visible: layerDoorWindowVisible) } }
+    var layerDoorVisible: Bool = true { didSet { workspaceRenderer.setLayer(.door, visible: layerDoorVisible) } }
+    var layerWindowVisible: Bool = true { didSet { workspaceRenderer.setLayer(.window, visible: layerWindowVisible) } }
     var layerFurnitureVisible: Bool = true { didSet { workspaceRenderer.setLayer(.furniture, visible: layerFurnitureVisible) } }
     var layerStairsVisible: Bool = true { didSet { workspaceRenderer.setLayer(.stairs, visible: layerStairsVisible) } }
     var layerCeilingVisible: Bool = false { didSet { workspaceRenderer.setLayer(.ceiling, visible: layerCeilingVisible) } }
@@ -425,7 +426,7 @@ final class AppCoordinator {
                 try store.save(manifest: draftManifest, chunks: chunksCopy, planes: planesCopy)
             }.value
 
-            // Silently bake NavMesh connectivity preview (0.06m / 0.22m narrow-doorway parameters).
+            // Silently bake NavMesh connectivity preview (0.06m cells / 0.28m radius / 0.22m climb).
             var bakedPolys: (vertices: [SIMD3<Float>], polygonIndices: [[Int]])?
             if let resource = try? await navEngine.bake(from: cleaned, attachTo: nil) {
                 bakedPolys = (resource.vertices, resource.polygonIndices)
@@ -900,7 +901,8 @@ final class AppCoordinator {
     private func applyAllLayerVisibilityToRenderer() {
         workspaceRenderer.setLayer(.floor, visible: layerFloorVisible)
         workspaceRenderer.setLayer(.wall, visible: layerWallVisible)
-        workspaceRenderer.setLayer(.doorWindow, visible: layerDoorWindowVisible)
+        workspaceRenderer.setLayer(.door, visible: layerDoorVisible)
+        workspaceRenderer.setLayer(.window, visible: layerWindowVisible)
         workspaceRenderer.setLayer(.furniture, visible: layerFurnitureVisible)
         workspaceRenderer.setLayer(.stairs, visible: layerStairsVisible)
         workspaceRenderer.setLayer(.ceiling, visible: layerCeilingVisible)

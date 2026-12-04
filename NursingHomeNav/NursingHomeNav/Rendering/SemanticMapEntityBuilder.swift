@@ -14,7 +14,7 @@ enum MapRenderStyle {
 /// trajectory ribbons, WorldAnchor pins, and Billboard 3D POI nameplates.
 @MainActor
 enum SemanticMapEntityBuilder {
-    /// Builds one `ModelEntity` per non-empty semantic layer (`floor`, `wall`, `doorWindow`, `furniture`, `stairs`, `ceiling`).
+    /// Builds one `ModelEntity` per non-empty semantic layer (`floor`, `wall`, `door`, `window`, `furniture`, `stairs`, `ceiling`).
     static func buildSemanticLayers(
         from cleaned: CleanedBuildingGeometry,
         style: MapRenderStyle
@@ -192,25 +192,26 @@ enum SemanticMapEntityBuilder {
         var mat = PhysicallyBasedMaterial()
         mat.baseColor = .init(tint: baseTint)
         mat.metallic = .init(floatLiteral: 0.0)
-        mat.roughness = .init(floatLiteral: layer == .doorWindow ? 0.35 : 0.78)
+        mat.roughness = .init(floatLiteral: layer.defaultExportRoughness)
         mat.faceCulling = .none
 
         switch style {
         case .miniatureModel:
-            if layer == .doorWindow {
-                mat.blending = .transparent(opacity: .init(floatLiteral: 0.72))
+            if layer == .window {
+                mat.blending = .transparent(opacity: .init(floatLiteral: 0.34))
             } else if layer == .ceiling {
                 mat.blending = .transparent(opacity: .init(floatLiteral: 0.38))
             }
         case .realScaleOverlay:
             let opacity: Float
             switch layer {
-            case .floor:      opacity = 0.34
-            case .wall:       opacity = 0.28
-            case .doorWindow: opacity = 0.46
-            case .furniture:  opacity = 0.32
-            case .stairs:     opacity = 0.50
-            case .ceiling:    opacity = 0.18
+            case .floor:     opacity = 0.34
+            case .wall:      opacity = 0.28
+            case .door:      opacity = 0.48
+            case .window:    opacity = 0.24
+            case .furniture: opacity = 0.32
+            case .stairs:    opacity = 0.50
+            case .ceiling:   opacity = 0.18
             }
             mat.blending = .transparent(opacity: .init(floatLiteral: opacity))
         }

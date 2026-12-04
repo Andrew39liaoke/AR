@@ -120,7 +120,16 @@ public struct BuildingMapStore: Sendable {
     }
 
     public func load(mapID: UUID) throws -> LoadedBuildingMap {
-        let dir = mapDirectory(for: mapID)
+        try Self.load(directory: mapDirectory(for: mapID), mapID: mapID)
+    }
+
+    /// Loads a map bundle (`manifest.json` + `geometry.bin` + `planes.json`) from any directory,
+    /// e.g. a `SavedMaps/<UUID>` folder copied off the device for offline benchmarking.
+    public static func load(directory: URL) throws -> LoadedBuildingMap {
+        try load(directory: directory, mapID: UUID(uuidString: directory.lastPathComponent) ?? UUID())
+    }
+
+    private static func load(directory dir: URL, mapID: UUID) throws -> LoadedBuildingMap {
         let manifestURL = dir.appendingPathComponent("manifest.json")
         let geometryURL = dir.appendingPathComponent("geometry.bin")
         let planesURL = dir.appendingPathComponent("planes.json")
@@ -129,7 +138,7 @@ public struct BuildingMapStore: Sendable {
             throw StoreError.mapNotFound(mapID)
         }
 
-        let decoder = Self.makeDecoder()
+        let decoder = makeDecoder()
         let manifest = try decoder.decode(BuildingMapManifest.self, from: Data(contentsOf: manifestURL))
         let planes = (try? decoder.decode([CapturedFloorPlane].self, from: Data(contentsOf: planesURL))) ?? []
         let binaryData = try Data(contentsOf: geometryURL)
@@ -215,7 +224,7 @@ public struct BuildingMapStore: Sendable {
         withUnsafeBytes(of: &bits) { data.append(contentsOf: $0) }
     }
 
-    private func readFloat32(_ buf: UnsafeRawBufferPointer, at offset: Int) -> Float {
+    private static func readFloat32(_ buf: UnsafeRawBufferPointer, at offset: Int) -> Float {
         let bits = UInt32(littleEndian: buf.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
         return Float(bitPattern: bits)
     }

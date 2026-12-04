@@ -27,8 +27,8 @@ struct NavOffMeshLink: Sendable, Equatable {
 }
 
 /// Native visionOS 27 RealityKit 3D NavMesh engine.
-/// Tuned with `cellSize = 0.06m` and `characterRadius = 0.22m` so standard `0.75-0.85m`
-/// indoor doorways remain open and connected for both inspection preview and future navigation.
+/// Tuned with `cellSize = 0.06m`, `characterRadius = 0.28m`, `walkableClimb = 0.22m` and a 30° slope limit:
+/// single real steps and `0.8m+` doorways stay connected, low furniture tops are no longer walkable.
 @MainActor
 final class NativeNavMeshEngine: PathfindingEngineProtocol {
     enum EngineError: LocalizedError {
@@ -128,14 +128,19 @@ final class NativeNavMeshEngine: PathfindingEngineProtocol {
         vertices: [SIMD3<Float>],
         offMeshLinks: [NavOffMeshLink]
     ) async throws -> NavigationMeshResource {
-        // Fine voxelization & slim 0.22m radius ensure standard 0.75-0.85m doorways stay open.
+        // Elderly / walker / wheelchair friendly limits:
+        // - slope 30°: MeshCleaner flattens raw LiDAR floor ripples before baking, so a strict slope no longer
+        //   shreds the floor, while sloped furniture surfaces stop counting as walkable.
+        // - climb 0.22m: still connects a real single step (~15–20cm, e.g. corridor → lobby) but no longer
+        //   lets the agent "climb" onto 30–35cm low tables, bed frames or box tops.
+        // - radius 0.28m: more wall/obstacle clearance; with 6cm cells a 0.8m doorway keeps ~0.2m free width.
         let configuration = NavigationMeshResource.Configuration(
             cellSize: 0.06,
             cellHeight: 0.06,
-            walkableSlopeAngle: 48.0,
+            walkableSlopeAngle: 30.0,
             characterHeight: 1.85,
-            walkableClimb: 0.35,
-            characterRadius: 0.22
+            walkableClimb: 0.22,
+            characterRadius: 0.28
         )
         let connections = offMeshLinks.map { link in
             NavigationMeshResource.OffMeshConnection(

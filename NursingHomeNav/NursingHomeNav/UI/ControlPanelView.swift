@@ -418,7 +418,7 @@ struct ControlPanelView: View {
                 // Navigation Foundation Health Check Card
                 healthDiagnosticsCard(manifest: manifest)
 
-                // 6 Semantic Layers + Overlay Toggles
+                // 7 Semantic Layers + Overlay Toggles
                 VStack(alignment: .leading, spacing: 10) {
                     Text("语义图层与连通性检视开关")
                         .font(.headline)
@@ -426,7 +426,8 @@ struct ControlPanelView: View {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                         layerChip("地面", color: layerColor(.floor), isOn: $coordinator.layerFloorVisible)
                         layerChip("墙体", color: layerColor(.wall), isOn: $coordinator.layerWallVisible)
-                        layerChip("门窗", color: layerColor(.doorWindow), isOn: $coordinator.layerDoorWindowVisible)
+                        layerChip("门", color: layerColor(.door), isOn: $coordinator.layerDoorVisible)
+                        layerChip("玻璃/窗", color: layerColor(.window), isOn: $coordinator.layerWindowVisible)
                         layerChip("家具", color: layerColor(.furniture), isOn: $coordinator.layerFurnitureVisible)
                         layerChip("楼梯", color: layerColor(.stairs), isOn: $coordinator.layerStairsVisible)
                         layerChip("天花板", color: layerColor(.ceiling), isOn: $coordinator.layerCeilingVisible)
