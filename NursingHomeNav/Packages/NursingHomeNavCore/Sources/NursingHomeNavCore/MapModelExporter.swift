@@ -53,10 +53,10 @@ public struct MapModelExporter: Sendable {
             objLines.append("usemtl \(layer.usdPrimName)")
 
             for v in mesh.vertices {
-                objLines.append(String(format: "v %.4f %.4f %.4f", v.x, v.y, v.z))
+                objLines.append(String(format: "v %.3f %.3f %.3f", v.x, v.y, v.z))
             }
             for n in mesh.normals {
-                objLines.append(String(format: "vn %.4f %.4f %.4f", n.x, n.y, n.z))
+                objLines.append(String(format: "vn %.3f %.3f %.3f", n.x, n.y, n.z))
             }
 
             let triCount = mesh.triangleCount
@@ -161,15 +161,15 @@ public struct MapModelExporter: Sendable {
             guard let mesh = cleaned.layeredMeshes[layer], !mesh.isEmpty else { continue }
 
             let triCount = mesh.triangleCount
-            let faceCounts = Array(repeating: "3", count: triCount).joined(separator: ", ")
-            let indicesStr = mesh.triangleIndices.map(String.init).joined(separator: ", ")
+            let faceCounts = Array(repeating: "3", count: triCount).joined(separator: ",")
+            let indicesStr = mesh.triangleIndices.map(String.init).joined(separator: ",")
             let pointsStr = mesh.vertices.map { v in
                 let p = v - offset
-                return String(format: "(%.4f, %.4f, %.4f)", p.x, p.y, p.z)
-            }.joined(separator: ", ")
+                return String(format: "(%.3f,%.3f,%.3f)", p.x, p.y, p.z)
+            }.joined(separator: ",")
             let normalsStr = mesh.normals.map { n in
-                String(format: "(%.4f, %.4f, %.4f)", n.x, n.y, n.z)
-            }.joined(separator: ", ")
+                String(format: "(%.3f,%.3f,%.3f)", n.x, n.y, n.z)
+            }.joined(separator: ",")
 
             lines.append(contentsOf: [
                 "    def Mesh \"\(layer.usdPrimName)\" (prepend apiSchemas = [\"MaterialBindingAPI\"])",

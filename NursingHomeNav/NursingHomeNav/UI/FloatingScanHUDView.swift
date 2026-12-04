@@ -32,7 +32,7 @@ struct FloatingScanHUDView: View {
                 .padding(.vertical, 6)
             case .inspectingMiniature:
                 miniatureControls
-            case .relocalizingForRealScale:
+            case .relocalizingForRealScale, .relocalizingForResumeScan:
                 relocalizingControls
             case .inspectingRealScale:
                 realScaleControls
@@ -110,16 +110,27 @@ struct FloatingScanHUDView: View {
                 poiDeleteList
             }
 
-            primaryButton("完成保存 · 查看 3D 沙盘", accent: .teal) {
+            primaryButton(
+                coordinator.isResumingExistingMap ? "保存补扫更新 · 看 3D 沙盘" : "完成保存 · 查看 3D 沙盘",
+                accent: .teal
+            ) {
                 showPOICategories = false
                 showPOIManager = false
                 Task { await coordinator.finishScanningAndSave() }
             }
 
-            secondaryButton("返回地图库") {
-                showPOICategories = false
-                showPOIManager = false
-                coordinator.returnToLibrary()
+            if coordinator.isResumingExistingMap {
+                destructiveSecondaryButton("取消补扫（返回沙盘）") {
+                    showPOICategories = false
+                    showPOIManager = false
+                    Task { await coordinator.cancelResumeScanning() }
+                }
+            } else {
+                secondaryButton("返回地图库") {
+                    showPOICategories = false
+                    showPOIManager = false
+                    coordinator.returnToLibrary()
+                }
             }
         }
     }
@@ -139,15 +150,21 @@ struct FloatingScanHUDView: View {
                     showPOIManager = false
                     Task { await coordinator.switchToRealScaleInspection() }
                 }
-                secondaryButton("复位视角") {
-                    coordinator.resetMiniatureView()
+                primaryButton("继续补扫", accent: .orange) {
+                    showPOIManager = false
+                    Task { await coordinator.startResumeScanningCurrentMap() }
                 }
             }
 
-            if !coordinator.currentPOIs.isEmpty {
-                secondaryButton(showPOIManager ? "收起 POI 列表" : "管理/删除 POI（\(coordinator.currentPOIs.count)）") {
-                    withAnimation(.snappy) {
-                        showPOIManager.toggle()
+            HStack(spacing: 6) {
+                secondaryButton("复位视角") {
+                    coordinator.resetMiniatureView()
+                }
+                if !coordinator.currentPOIs.isEmpty {
+                    secondaryButton(showPOIManager ? "收起 POI" : "删 POI(\(coordinator.currentPOIs.count))") {
+                        withAnimation(.snappy) {
+                            showPOIManager.toggle()
+                        }
                     }
                 }
             }
@@ -174,14 +191,14 @@ struct FloatingScanHUDView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("请缓慢环视四周 2~5 秒")
+                Text(coordinator.phase == .relocalizingForResumeScan ? "对齐锚点以开始补扫，请环视四周" : "请缓慢环视四周 2~5 秒")
                     .font(.caption)
                     .foregroundStyle(.yellow)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 2)
 
-            primaryButton("查看 3D 沙盘", accent: .teal) {
+            primaryButton("返回 3D 沙盘", accent: .teal) {
                 coordinator.switchToMiniatureInspection()
             }
             secondaryButton("返回地图库") {
@@ -225,10 +242,17 @@ struct FloatingScanHUDView: View {
                 poiDeleteList
             }
 
-            primaryButton("查看 3D 沙盘", accent: .teal) {
-                showPOICategories = false
-                showPOIManager = false
-                coordinator.switchToMiniatureInspection()
+            HStack(spacing: 6) {
+                primaryButton("看 3D 沙盘", accent: .teal) {
+                    showPOICategories = false
+                    showPOIManager = false
+                    coordinator.switchToMiniatureInspection()
+                }
+                primaryButton("继续补扫", accent: .orange) {
+                    showPOICategories = false
+                    showPOIManager = false
+                    Task { await coordinator.startResumeScanningCurrentMap() }
+                }
             }
 
             HStack(spacing: 6) {
@@ -408,7 +432,7 @@ struct FloatingScanHUDView: View {
         case .scanning: return .cyan
         case .processing: return .purple
         case .inspectingMiniature: return .teal
-        case .relocalizingForRealScale: return .yellow
+        case .relocalizingForRealScale, .relocalizingForResumeScan: return .yellow
         case .inspectingRealScale: return .green
         case .error: return .red
         }

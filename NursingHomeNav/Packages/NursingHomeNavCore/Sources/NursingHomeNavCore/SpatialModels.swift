@@ -625,6 +625,10 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
     public let boundsMax: SIMD3<Float>
     public let maxSpanMeters: Float
     public let removedNoiseTriangles: Int
+    public let rawVisualTriangleCount: Int
+    public let optimizedVisualTriangleCount: Int
+    public let optimizedVisualVertexCount: Int
+    public let reclassifiedStairsTriangles: Int
 
     public init(
         floors: [FloorCluster],
@@ -637,7 +641,11 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
         boundsMin: SIMD3<Float> = .zero,
         boundsMax: SIMD3<Float> = .zero,
         maxSpanMeters: Float = 0,
-        removedNoiseTriangles: Int = 0
+        removedNoiseTriangles: Int = 0,
+        rawVisualTriangleCount: Int = 0,
+        optimizedVisualTriangleCount: Int = 0,
+        optimizedVisualVertexCount: Int = 0,
+        reclassifiedStairsTriangles: Int = 0
     ) {
         self.floors = floors
         self.layeredMeshes = layeredMeshes
@@ -650,10 +658,21 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
         self.boundsMax = boundsMax
         self.maxSpanMeters = maxSpanMeters
         self.removedNoiseTriangles = removedNoiseTriangles
+        self.rawVisualTriangleCount = rawVisualTriangleCount
+        self.optimizedVisualTriangleCount = optimizedVisualTriangleCount
+        self.optimizedVisualVertexCount = optimizedVisualVertexCount
+        self.reclassifiedStairsTriangles = reclassifiedStairsTriangles
     }
 
     public var boundsCenter: SIMD3<Float> {
         (boundsMin + boundsMax) * 0.5
+    }
+
+    /// Percentage reduction in visual triangle count after decimation & deduplication (0...99).
+    public var visualTriangleReductionPercent: Int {
+        guard rawVisualTriangleCount > 0, optimizedVisualTriangleCount <= rawVisualTriangleCount else { return 0 }
+        let ratio = 1.0 - (Double(optimizedVisualTriangleCount) / Double(rawVisualTriangleCount))
+        return max(0, min(99, Int(Foundation.round(ratio * 100.0))))
     }
 }
 

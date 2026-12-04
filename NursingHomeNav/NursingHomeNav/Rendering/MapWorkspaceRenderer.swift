@@ -105,6 +105,39 @@ final class MapWorkspaceRenderer {
         miniatureRoot.isEnabled = false
     }
 
+    /// Starts incremental resume-scanning visuals: keeps previously scanned 1:1 semantic layers
+    /// softly visible so the user sees what is already covered, while rendering newly scanned
+    /// live cyan mesh chunks, trajectory beads, WorldAnchors, and POI pins on top.
+    func beginResumeScanningVisuals(
+        mapOriginTransform: simd_float4x4,
+        existingTrajectory: [WalkedTrajectoryPoint],
+        existingAnchors: [AnchorNode],
+        existingPOIs: [NamedPOI]
+    ) {
+        clearLiveScanVisuals()
+        realScaleRoot.transform = Transform(matrix: mapOriginTransform)
+        realScaleRoot.isEnabled = true
+        miniatureRoot.isEnabled = false
+
+        // Keep existing semantic architecture visible softly; hide static inspection markers
+        // so live containers own trajectory/anchors/POIs without duplicates.
+        realScaleSemanticContainer.isEnabled = true
+        realScaleTrajectoryEntity?.isEnabled = false
+        realScaleAnchorsEntity?.isEnabled = false
+        realScalePOIsContainer.isEnabled = false
+        realScaleNavMeshEntity?.isEnabled = false
+
+        for pt in existingTrajectory {
+            appendLiveTrajectoryPoint(pt)
+        }
+        for node in existingAnchors {
+            appendLiveAnchorMarker(node)
+        }
+        for poi in existingPOIs {
+            appendLivePOIPin(poi)
+        }
+    }
+
     func updateRealScaleTransform(_ worldFromMap: simd_float4x4) {
         realScaleRoot.transform = Transform(matrix: worldFromMap)
     }
@@ -233,9 +266,15 @@ final class MapWorkspaceRenderer {
         positionMiniatureInFrontOfUser(headPose: headPoseInWorld, force: true)
     }
 
+    func cancelResumeScanningVisuals() {
+        clearLiveScanVisuals()
+        applyVisibilityFlags()
+    }
+
     func setInspectionMode(miniature: Bool, realScale: Bool) {
         miniatureRoot.isEnabled = miniature
         realScaleRoot.isEnabled = realScale
+        applyVisibilityFlags()
     }
 
     func positionMiniatureInFrontOfUser(headPose: simd_float4x4?, force: Bool = false) {

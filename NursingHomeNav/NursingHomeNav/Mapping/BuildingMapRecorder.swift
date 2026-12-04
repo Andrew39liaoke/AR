@@ -21,6 +21,13 @@ final class BuildingMapRecorder {
     private(set) var ignoredRemovalCount: Int = 0
     private(set) var estimatedFloorYInMap: Float = -1.55
 
+    // Existing map metadata when resuming/expanding a previously saved map.
+    private(set) var editingMapID: UUID?
+    private(set) var editingMapCreatedAt: Date?
+    private(set) var editingMapDisplayName: String?
+
+    var isResumingExistingMap: Bool { editingMapID != nil }
+
     private var lastAnchorRoomID: UUID?
 
     var chunkCount: Int { meshChunks.count }
@@ -49,7 +56,43 @@ final class BuildingMapRecorder {
         pois.removeAll()
         ignoredRemovalCount = 0
         estimatedFloorYInMap = -1.55
+        editingMapID = nil
+        editingMapCreatedAt = nil
+        editingMapDisplayName = nil
         lastAnchorRoomID = nil
+    }
+
+    /// Hydrates recorder state from an existing saved map aligned to the live world via `worldFromMap`,
+    /// enabling seamless incremental scanning of missed corners or newly entered rooms.
+    func resumeFromSavedMap(_ loaded: LoadedBuildingMap, worldFromMap: simd_float4x4) {
+        reset()
+        mapOriginTransform = worldFromMap
+        mapFromWorld = simd_inverse(worldFromMap)
+        hasEstablishedOrigin = true
+
+        editingMapID = loaded.manifest.mapID
+        editingMapCreatedAt = loaded.manifest.createdAt
+        editingMapDisplayName = loaded.manifest.displayName
+
+        for chunk in loaded.chunks {
+            meshChunks[chunk.id] = chunk
+        }
+        for plane in loaded.planes {
+            floorPlanes[plane.id] = plane
+        }
+        anchorNodes = loaded.manifest.anchorNodes
+        walkedTrajectory = loaded.manifest.walkedTrajectory
+        pois = loaded.manifest.pois
+        estimatedFloorYInMap = loaded.manifest.floors.first?.baseElevationY ?? -1.55
+        lastAnchorRoomID = walkedTrajectory.last?.roomID
+    }
+
+    /// Updates the live `worldFromMap` alignment smoothly during incremental resume-scanning
+    /// so newly scanned meshes stay registered to the saved anchor chain without drift.
+    func updateAlignmentDuringResume(worldFromMap: simd_float4x4) {
+        guard hasEstablishedOrigin else { return }
+        mapOriginTransform = worldFromMap
+        mapFromWorld = simd_inverse(worldFromMap)
     }
 
     /// Locks Map Space origin on the first tracked pose so `+Y` is strictly gravity up.
@@ -229,7 +272,10 @@ final class BuildingMapRecorder {
         rooms: [SavedRoomSummary]
     ) -> BuildingMapManifest {
         BuildingMapManifest(
-            displayName: displayName,
+            mapID: editingMapID ?? UUID(),
+            displayName: editingMapDisplayName ?? displayName,
+            createdAt: editingMapCreatedAt ?? Date(),
+            updatedAt: Date(),
             estimatedFloorArea: cleaned.totalFloorArea,
             maxSpanMeters: cleaned.maxSpanMeters,
             boundsMin: cleaned.boundsMin,

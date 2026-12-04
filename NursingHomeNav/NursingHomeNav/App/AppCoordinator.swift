@@ -17,6 +17,7 @@ final class AppCoordinator {
         case processing
         case inspectingMiniature
         case relocalizingForRealScale
+        case relocalizingForResumeScan
         case inspectingRealScale
         case error(String)
 
@@ -27,6 +28,7 @@ final class AppCoordinator {
             case .processing: return "正在生成 3D 地图"
             case .inspectingMiniature: return "3D 沙盘检视"
             case .relocalizingForRealScale: return "1:1 锚点对齐中"
+            case .relocalizingForResumeScan: return "补扫锚点对齐中"
             case .inspectingRealScale: return "1:1 实景叠加"
             case .error: return "运行异常"
             }
@@ -47,6 +49,7 @@ final class AppCoordinator {
     private let meshCleaner = MeshCleaner()
     private let relocalizer = AnchorChainRelocalizer()
     private let modelExporter = MapModelExporter()
+    private let connectivityAnalyzer = NavMeshConnectivityAnalyzer()
 
     // Observable UI state
     private(set) var phase: Phase = .library
@@ -76,8 +79,31 @@ final class AppCoordinator {
     private(set) var removedNoiseTriangles: Int = 0
     private(set) var navMeshPolygonCount: Int = 0
     private(set) var navMeshBakeMs: Double = 0
+    private(set) var navMeshHealthReport: NavMeshHealthReport?
     private(set) var matchedRelocalizeAnchorID: UUID?
+    private(set) var matchedWorldAnchorCount: Int = 0
+    private(set) var nearestRelocalizeAnchorDistance: Float?
     private(set) var isRealScaleAligned: Bool = false
+
+    var isResumingExistingMap: Bool {
+        recorder.isResumingExistingMap
+    }
+
+    var activeMapCompressionSummary: String {
+        guard let cleaned = activeCleanedGeometry, cleaned.rawVisualTriangleCount > 0 else {
+            return ""
+        }
+        let rawK = Double(cleaned.rawVisualTriangleCount) / 10000.0
+        let optK = Double(cleaned.optimizedVisualTriangleCount) / 10000.0
+        let vertK = Double(cleaned.optimizedVisualVertexCount) / 10000.0
+        return String(
+            format: "%.1f万 → %.1f万面（-%d%% · %.1f万共享顶点）",
+            rawK,
+            optK,
+            cleaned.visualTriangleReductionPercent,
+            vertK
+        )
+    }
 
     // Layer toggles bound to UI
     var layerFloorVisible: Bool = true { didSet { workspaceRenderer.setLayer(.floor, visible: layerFloorVisible) } }
@@ -99,8 +125,10 @@ final class AppCoordinator {
 
     private var pendingAction: PendingSpaceAction?
     private var currentWorldFromMap: simd_float4x4 = matrix_identity_float4x4
+    private var bakedNavMeshPolygons: (vertices: [SIMD3<Float>], polygonIndices: [[Int]])?
     private var backgroundLoopTask: Task<Void, Never>?
     private var isDroppingAnchor = false
+    private var isStartingResumeScan = false
 
     init() {
         wireSensingCallbacks()
@@ -172,14 +200,20 @@ final class AppCoordinator {
     func returnToLibrary() {
         stopBackgroundLoop()
         workspaceRenderer.clearAllMapVisuals()
+        recorder.reset()
         activeManifest = nil
         activeCleanedGeometry = nil
+        bakedNavMeshPolygons = nil
+        navMeshHealthReport = nil
         exportedUSDZURL = nil
         exportedOBJURL = nil
         exportStatusText = ""
         highlightedPOIID = nil
         isRealScaleAligned = false
         matchedRelocalizeAnchorID = nil
+        matchedWorldAnchorCount = 0
+        nearestRelocalizeAnchorDistance = nil
+        isStartingResumeScan = false
         phase = .library
         refreshSavedMaps()
         statusMessage = "已返回地图库，可选择已存地图检视或新建扫描。"
@@ -194,22 +228,104 @@ final class AppCoordinator {
         recorder.reset()
         activeManifest = nil
         activeCleanedGeometry = nil
+        bakedNavMeshPolygons = nil
+        navMeshHealthReport = nil
         exportedUSDZURL = nil
         exportedOBJURL = nil
         exportStatusText = ""
         highlightedPOIID = nil
         isRealScaleAligned = false
         matchedRelocalizeAnchorID = nil
+        matchedWorldAnchorCount = 0
+        nearestRelocalizeAnchorDistance = nil
+        isStartingResumeScan = false
         syncScanStats()
 
         do {
             try await sensing.start(includeSceneReconstruction: true)
             phase = .scanning
-            statusMessage = "请佩戴 Vision Pro 沿本层各房间与走廊慢步走一遍；可用眼前下方随身胶囊随时标 POI 或完成保存。"
+            statusMessage = "请佩戴 Vision Pro 沿本层各房间与走廊慢步走一遍；可用右下角随身面板随时标 POI 或完成保存。"
             startScanningLoop()
         } catch {
             phase = .error(error.localizedDescription)
             statusMessage = error.localizedDescription
+        }
+    }
+
+    /// Starts incremental resume-scanning / map expansion on top of the currently loaded map.
+    /// Aligns to the saved WorldAnchor chain first if not already aligned at 1:1.
+    func startResumeScanningCurrentMap() async {
+        guard let manifest = activeManifest else { return }
+
+        if isRealScaleAligned {
+            await enterResumeScanning(mapID: manifest.mapID, worldFromMap: currentWorldFromMap)
+            return
+        }
+
+        guard !manifest.anchorNodes.isEmpty else {
+            statusMessage = "该地图未记录空间锚点，无法对齐原坐标系进行补扫。"
+            return
+        }
+
+        if !sensing.isRunning {
+            try? await sensing.start(includeSceneReconstruction: false)
+        }
+        workspaceRenderer.setInspectionMode(miniature: false, realScale: false)
+        phase = .relocalizingForResumeScan
+        statusMessage = "请原地缓慢环视四周 2～5 秒，对齐已有空间锚点后将自动开启补扫扩图..."
+        await sensing.syncAllWorldAnchors()
+        tryRelocalizeRealScale(using: sensing.liveTrackedWorldAnchors)
+        startInspectionHUDLoop()
+    }
+
+    /// Aborts incremental resume-scanning without overwriting the saved map and returns to 3D miniature view.
+    func cancelResumeScanning() async {
+        guard recorder.isResumingExistingMap, activeManifest != nil else {
+            returnToLibrary()
+            return
+        }
+        stopBackgroundLoop()
+        recorder.reset()
+        isStartingResumeScan = false
+        try? await sensing.start(includeSceneReconstruction: false)
+        workspaceRenderer.cancelResumeScanningVisuals()
+        switchToMiniatureInspection()
+        statusMessage = "已取消本次补扫，保留原地图数据不变。"
+    }
+
+    private func enterResumeScanning(mapID: UUID, worldFromMap: simd_float4x4) async {
+        guard !isStartingResumeScan else { return }
+        isStartingResumeScan = true
+        defer { isStartingResumeScan = false }
+
+        stopBackgroundLoop()
+        phase = .processing
+        statusMessage = "正在载入原地图网格与锚点链，准备开启增量补扫..."
+
+        do {
+            let store = mapStore
+            let loaded = try await Task.detached(priority: .userInitiated) {
+                try store.load(mapID: mapID)
+            }.value
+
+            recorder.resumeFromSavedMap(loaded, worldFromMap: worldFromMap)
+            currentWorldFromMap = worldFromMap
+            isRealScaleAligned = true
+            syncScanStats()
+
+            try await sensing.start(includeSceneReconstruction: true)
+            workspaceRenderer.beginResumeScanningVisuals(
+                mapOriginTransform: worldFromMap,
+                existingTrajectory: recorder.walkedTrajectory,
+                existingAnchors: recorder.anchorNodes,
+                existingPOIs: recorder.pois
+            )
+            phase = .scanning
+            statusMessage = "已进入「补扫 / 扩图」模式（叠加至“\(loaded.manifest.displayName)”）：半透明为已扫区域，青色为新增网格。可直接走入漏扫角落或新房间！"
+            startScanningLoop()
+        } catch {
+            phase = .error("启动补扫失败：\(error.localizedDescription)")
+            statusMessage = "启动补扫失败：\(error.localizedDescription)"
         }
     }
 
@@ -260,6 +376,7 @@ final class AppCoordinator {
                 activeManifest = updated
                 highlightedPOIID = newPOI.id
                 workspaceRenderer.updatePOIs(updated.pois, highlightedID: newPOI.id)
+                refreshNavMeshHealthReport()
                 refreshSavedMaps()
                 statusMessage = "已在 1:1 实景中补标：\(newPOI.name) 并自动保存。"
             }
@@ -319,12 +436,16 @@ final class AppCoordinator {
                 navMeshBakeMs = 0
             }
 
+            let wasResuming = recorder.isResumingExistingMap
             activeManifest = savedManifest
             activeCleanedGeometry = cleaned
+            bakedNavMeshPolygons = bakedPolys
             removedNoiseTriangles = cleaned.removedNoiseTriangles
             currentWorldFromMap = recorder.mapOriginTransform
             isRealScaleAligned = true
             matchedRelocalizeAnchorID = savedManifest.anchorNodes.first?.worldAnchorID
+            recorder.reset()
+            refreshNavMeshHealthReport()
 
             workspaceRenderer.updateRealScaleTransform(currentWorldFromMap)
             workspaceRenderer.installInspectedMap(
@@ -338,7 +459,8 @@ final class AppCoordinator {
 
             refreshSavedMaps()
             phase = .inspectingMiniature
-            statusMessage = "已保存“\(savedManifest.displayName)”（\(String(format: "%.1f", savedManifest.estimatedFloorArea)) m² · \(savedManifest.pois.count) 个 POI · 清除 \(removedNoiseTriangles) 个浮空碎面）。拖拽可 360° 旋转检视 3D 模型！"
+            let verb = wasResuming ? "已补扫并更新" : "已保存"
+            statusMessage = "\(verb)“\(savedManifest.displayName)”（\(String(format: "%.1f", savedManifest.estimatedFloorArea)) m² · \(savedManifest.pois.count) 个 POI · 面数压缩 -\(cleaned.visualTriangleReductionPercent)%）。"
             startInspectionHUDLoop()
         } catch {
             phase = .error("保存地图失败：\(error.localizedDescription)")
@@ -358,6 +480,10 @@ final class AppCoordinator {
         highlightedPOIID = nil
         isRealScaleAligned = false
         matchedRelocalizeAnchorID = nil
+        matchedWorldAnchorCount = 0
+        nearestRelocalizeAnchorDistance = nil
+        bakedNavMeshPolygons = nil
+        navMeshHealthReport = nil
         statusMessage = "正在加载已保存的 3D 语义地图..."
 
         do {
@@ -391,7 +517,9 @@ final class AppCoordinator {
 
             activeManifest = loaded.manifest
             activeCleanedGeometry = cleaned
+            bakedNavMeshPolygons = bakedPolys
             removedNoiseTriangles = cleaned.removedNoiseTriangles
+            refreshNavMeshHealthReport()
 
             workspaceRenderer.installInspectedMap(
                 cleaned: cleaned,
@@ -478,6 +606,7 @@ final class AppCoordinator {
         }) {
             activeManifest = updated
             workspaceRenderer.updatePOIs(updated.pois, highlightedID: highlightedPOIID)
+            refreshNavMeshHealthReport()
             refreshSavedMaps()
             statusMessage = "已更新标注“\(trimmed)”。"
         }
@@ -511,6 +640,7 @@ final class AppCoordinator {
             activeManifest = updated
             if highlightedPOIID == id { highlightedPOIID = nil }
             workspaceRenderer.updatePOIs(updated.pois, highlightedID: highlightedPOIID)
+            refreshNavMeshHealthReport()
             refreshSavedMaps()
             statusMessage = "已删除该 POI 标注。"
         }
@@ -585,7 +715,7 @@ final class AppCoordinator {
 
         sensing.onWorldAnchorsChanged = { [weak self] liveAnchors in
             guard let self else { return }
-            if self.phase == .relocalizingForRealScale {
+            if self.phase == .relocalizingForRealScale || self.phase == .relocalizingForResumeScan {
                 self.tryRelocalizeRealScale(using: liveAnchors)
             }
         }
@@ -600,6 +730,30 @@ final class AppCoordinator {
                 if sample.isTracked, let pose = sample.pose {
                     if self.recorder.establishOriginIfNeeded(from: pose) {
                         self.workspaceRenderer.beginLiveScanningVisuals(mapOriginTransform: self.recorder.mapOriginTransform)
+                    }
+
+                    // Keep resumed map smoothly registered to the saved WorldAnchor chain as user walks.
+                    if self.recorder.isResumingExistingMap {
+                        let liveAnchors = self.sensing.liveTrackedWorldAnchors
+                        let savedNodes = self.recorder.anchorNodes
+                        self.matchedWorldAnchorCount = savedNodes.filter { liveAnchors[$0.worldAnchorID] != nil }.count
+                        if let match = self.relocalizer.selectBestAlignment(
+                            headPositionInWorld: pose.translation,
+                            liveTrackedAnchors: liveAnchors,
+                            savedNodes: savedNodes,
+                            currentAnchorID: self.matchedRelocalizeAnchorID
+                        ) {
+                            self.matchedRelocalizeAnchorID = match.anchorID
+                            self.nearestRelocalizeAnchorDistance = match.distanceToHead
+                            let blended = self.relocalizer.blendTransform(
+                                current: self.currentWorldFromMap,
+                                target: match.worldFromMap,
+                                alpha: 0.12
+                            )
+                            self.currentWorldFromMap = blended.transform
+                            self.recorder.updateAlignmentDuringResume(worldFromMap: blended.transform)
+                            self.workspaceRenderer.updateRealScaleTransform(blended.transform)
+                        }
                     }
 
                     if let pt = self.recorder.recordTrajectoryIfMoved(
@@ -627,6 +781,10 @@ final class AppCoordinator {
                 guard let self else { return }
                 let sample = self.sensing.sampleDevicePose()
                 if sample.isTracked, let pose = sample.pose {
+                    if let manifest = self.activeManifest {
+                        let liveAnchors = self.sensing.liveTrackedWorldAnchors
+                        self.matchedWorldAnchorCount = manifest.anchorNodes.filter { liveAnchors[$0.worldAnchorID] != nil }.count
+                    }
                     if self.phase == .inspectingRealScale,
                        let manifest = self.activeManifest,
                        self.isRealScaleAligned {
@@ -637,6 +795,7 @@ final class AppCoordinator {
                             currentAnchorID: self.matchedRelocalizeAnchorID
                         ) {
                             self.matchedRelocalizeAnchorID = match.anchorID
+                            self.nearestRelocalizeAnchorDistance = match.distanceToHead
                             let blended = self.relocalizer.blendTransform(
                                 current: self.currentWorldFromMap,
                                 target: match.worldFromMap,
@@ -645,7 +804,7 @@ final class AppCoordinator {
                             self.currentWorldFromMap = blended.transform
                             self.workspaceRenderer.updateRealScaleTransform(blended.transform)
                         }
-                    } else if self.phase == .relocalizingForRealScale {
+                    } else if self.phase == .relocalizingForRealScale || self.phase == .relocalizingForResumeScan {
                         self.tryRelocalizeRealScale(using: self.sensing.liveTrackedWorldAnchors)
                     }
                 }
@@ -678,10 +837,11 @@ final class AppCoordinator {
     }
 
     private func tryRelocalizeRealScale(using liveAnchors: [UUID: simd_float4x4]) {
-        guard phase == .relocalizingForRealScale,
+        guard (phase == .relocalizingForRealScale || phase == .relocalizingForResumeScan),
               let manifest = activeManifest else {
             return
         }
+        matchedWorldAnchorCount = manifest.anchorNodes.filter { liveAnchors[$0.worldAnchorID] != nil }.count
         let headPos = sensing.sampleDevicePose().pose?.translation ?? .zero
         guard let match = relocalizer.selectBestAlignment(
             headPositionInWorld: headPos,
@@ -693,12 +853,37 @@ final class AppCoordinator {
         }
 
         matchedRelocalizeAnchorID = match.anchorID
+        nearestRelocalizeAnchorDistance = match.distanceToHead
         currentWorldFromMap = match.worldFromMap
         isRealScaleAligned = true
+
+        if phase == .relocalizingForResumeScan {
+            Task { @MainActor [weak self] in
+                await self?.enterResumeScanning(mapID: manifest.mapID, worldFromMap: match.worldFromMap)
+            }
+            return
+        }
+
         workspaceRenderer.updateRealScaleTransform(match.worldFromMap)
         workspaceRenderer.setInspectionMode(miniature: false, realScale: true)
         phase = .inspectingRealScale
         statusMessage = "已通过空间锚点完成 1:1 实景对齐！可环视核对墙体、门洞和 POI 贴合精度。"
+    }
+
+    private func refreshNavMeshHealthReport() {
+        guard let manifest = activeManifest else {
+            navMeshHealthReport = nil
+            return
+        }
+        guard let polys = bakedNavMeshPolygons else {
+            navMeshHealthReport = connectivityAnalyzer.analyze(vertices: [], polygonIndices: [], pois: manifest.pois)
+            return
+        }
+        navMeshHealthReport = connectivityAnalyzer.analyze(
+            vertices: polys.vertices,
+            polygonIndices: polys.polygonIndices,
+            pois: manifest.pois
+        )
     }
 
     private func syncScanStats() {

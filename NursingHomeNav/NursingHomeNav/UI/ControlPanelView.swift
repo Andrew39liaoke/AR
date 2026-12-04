@@ -26,7 +26,7 @@ struct ControlPanelView: View {
                     scanningSection
                 case .processing:
                     processingSection
-                case .inspectingMiniature, .relocalizingForRealScale, .inspectingRealScale:
+                case .inspectingMiniature, .relocalizingForRealScale, .relocalizingForResumeScan, .inspectingRealScale:
                     inspectionSection
                 }
             }
@@ -275,9 +275,11 @@ struct ControlPanelView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.title)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("完成建图并保存查看 3D 效果")
+                        Text(coordinator.isResumingExistingMap ? "完成补扫并更新原地图" : "完成建图并保存查看 3D 效果")
                             .font(.title3.bold())
-                        Text("自动降噪、计算平滑语义图层、保存至地图库并弹出 3D 沙盘")
+                        Text(coordinator.isResumingExistingMap
+                             ? "合并新增房间/走廊网格、瘦身修边、覆盖保存并重新体检门洞连通"
+                             : "自动降噪、2.5cm 视觉瘦身修边、保存至地图库并弹出 3D 沙盘")
                             .font(.caption)
                             .opacity(0.9)
                     }
@@ -290,11 +292,19 @@ struct ControlPanelView: View {
             .tint(.green)
             .controlSize(.extraLarge)
 
-            Button("放弃本次扫描并返回地图库", role: .destructive) {
-                Task { await dismissImmersiveSpace() }
+            if coordinator.isResumingExistingMap {
+                Button("取消本次补扫（保留原地图）", role: .destructive) {
+                    Task { await coordinator.cancelResumeScanning() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            } else {
+                Button("放弃本次扫描并返回地图库", role: .destructive) {
+                    Task { await dismissImmersiveSpace() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
         }
     }
 
@@ -335,12 +345,12 @@ struct ControlPanelView: View {
                         .buttonStyle(.bordered)
                     }
 
-                    // Dual-view toggle buttons
-                    HStack(spacing: 12) {
+                    // Dual-view toggle buttons + Incremental Resume-Scan button
+                    HStack(spacing: 10) {
                         Button {
                             coordinator.switchToMiniatureInspection()
                         } label: {
-                            Label("3D 迷你沙盘（免重定位）", systemImage: "cube.transparent.fill")
+                            Label("3D 迷你沙盘", systemImage: "cube.transparent.fill")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
@@ -351,13 +361,24 @@ struct ControlPanelView: View {
                         Button {
                             Task { await coordinator.switchToRealScaleInspection() }
                         } label: {
-                            Label("1:1 实景语义叠加", systemImage: "arkit")
+                            Label("1:1 实景叠加", systemImage: "arkit")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(coordinator.phase == .inspectingRealScale ? .green : .blue)
+
+                        Button {
+                            Task { await coordinator.startResumeScanningCurrentMap() }
+                        } label: {
+                            Label("继续补扫 / 扩图", systemImage: "plus.viewfinder")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
                     }
 
                     // Miniature turntable helper buttons
@@ -393,6 +414,9 @@ struct ControlPanelView: View {
                 }
                 .padding(16)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+                // Navigation Foundation Health Check Card
+                healthDiagnosticsCard(manifest: manifest)
 
                 // 6 Semantic Layers + Overlay Toggles
                 VStack(alignment: .leading, spacing: 10) {
@@ -658,13 +682,74 @@ struct ControlPanelView: View {
         return Color(red: Double(c.x), green: Double(c.y), blue: Double(c.z))
     }
 
+    private func healthDiagnosticsCard(manifest: BuildingMapManifest) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("导航地基自动体检", systemImage: "checkmark.shield.fill")
+                    .font(.headline)
+                Spacer()
+                if let report = coordinator.navMeshHealthReport {
+                    Text(report.isHealthy ? "状态良好" : "建议补扫")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background((report.isHealthy ? Color.green : Color.orange).opacity(0.24), in: Capsule())
+                        .foregroundStyle(report.isHealthy ? .green : .orange)
+                }
+            }
+
+            if !coordinator.activeMapCompressionSummary.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "cube.fill")
+                        .foregroundStyle(.teal)
+                    Text("视觉瘦身：\(coordinator.activeMapCompressionSummary)")
+                        .font(.subheadline.monospacedDigit())
+                }
+            }
+
+            if let report = coordinator.navMeshHealthReport {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: report.isHealthy ? "point.topleft.down.to.point.bottomright.curvepath.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(report.isHealthy ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(report.summaryText)
+                            .font(.subheadline.bold())
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("NavMesh \(report.polygonCount) 区 · 连通片 \(report.islandCount) 块 · 烘焙 \(String(format: "%.0f", coordinator.navMeshBakeMs)) ms")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            // Live 1:1 anchor-chain alignment status
+            HStack(spacing: 8) {
+                Image(systemName: coordinator.isRealScaleAligned ? "scope" : "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(coordinator.isRealScaleAligned ? .green : .cyan)
+                let totalAnchors = manifest.anchorNodes.count
+                let matched = coordinator.matchedWorldAnchorCount
+                if let dist = coordinator.nearestRelocalizeAnchorDistance, coordinator.isRealScaleAligned {
+                    Text("1:1 锚点链：已对齐 · 识别 \(matched)/\(totalAnchors) 锚点 · 最近 \(String(format: "%.1f", dist)) m")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("空间锚点链：共保存 \(totalAnchors) 个锚点（当前视野识别 \(matched) 个）")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(16)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
     private var statusBadgeColor: Color {
         switch coordinator.phase {
         case .library: return .blue
         case .scanning: return .cyan
         case .processing: return .purple
         case .inspectingMiniature: return .teal
-        case .relocalizingForRealScale: return .orange
+        case .relocalizingForRealScale, .relocalizingForResumeScan: return .orange
         case .inspectingRealScale: return .green
         case .error: return .red
         }

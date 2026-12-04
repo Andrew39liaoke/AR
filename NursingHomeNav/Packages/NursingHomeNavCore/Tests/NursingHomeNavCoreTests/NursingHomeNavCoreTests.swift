@@ -70,23 +70,104 @@ struct MeshCleanerTests {
         #expect(cleaned.floors.count == 1)
         #expect(abs(cleaned.floors[0].baseElevationY - 0.0) < 0.05)
 
-        // Visual semantic layers preserved cleanly with smooth normals.
+        // Visual semantic layers preserved cleanly with indexed smooth normals and 2.35m top-cut.
         // Coarse PlaneDetection quads stay out of the visual floor layer when real floor mesh exists
         // (while still participating in NavMesh hole-filling).
         #expect((cleaned.layeredMeshes[.floor]?.triangleCount ?? 0) == 2)      // 2 real scanned floor
-        #expect((cleaned.layeredMeshes[.wall]?.triangleCount ?? 0) == 4)       // 2 main wall + 2 doorframe visually kept
+        #expect((cleaned.layeredMeshes[.floor]?.vertices.count ?? 0) == 4)     // 4 shared indexed vertices (not 6!)
+        // Main 2.5m wall clipped flat at 2.35m (3 tris) + 2 doorframe tris = 5 visual wall triangles.
+        #expect((cleaned.layeredMeshes[.wall]?.triangleCount ?? 0) == 5)
+        #expect((cleaned.layeredMeshes[.wall]?.vertices.allSatisfy { $0.y <= 2.351 }) == true)
         #expect((cleaned.layeredMeshes[.doorWindow]?.triangleCount ?? 0) == 2) // 2 door faces visually kept
         #expect((cleaned.layeredMeshes[.ceiling]?.triangleCount ?? 0) == 2)
 
-        // Every smooth vertex normal must be normalized.
+        // Every smooth vertex normal must be normalized and every index must be in bounds.
         if let floorMesh = cleaned.layeredMeshes[.floor] {
             #expect(floorMesh.normals.count == floorMesh.vertices.count)
             #expect(floorMesh.normals.allSatisfy { abs(simd_length($0) - 1.0) < 1e-3 })
+            #expect(floorMesh.triangleIndices.allSatisfy { Int($0) < floorMesh.vertices.count })
         }
 
         // NavMesh buffers: ceiling (2), door (2), and walked-doorframe bloat (2) are all carved/excluded,
         // while 2 main floor + 2 plane patch + 2 main wall + 4 walked floor ribbon = 10 triangles remain.
         #expect(cleaned.navMeshBuffers.triangleCount == 10)
+    }
+
+    @Test("Decimates dense 1cm mesh via 2.5cm clustering, shares smooth indices, preserves 90° creases, clips wall tops, and reclassifies tiny false stairs")
+    func decimatesIndexesClipsAndCleansStairs() {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        var classes: [UInt8] = []
+
+        // 1. Dense 1m x 1m floor subdivided into 100 x 100 = 20,000 tiny 1cm triangles at y = 0.
+        let steps = 100
+        let cell: Float = 0.01
+        for iz in 0...steps {
+            for ix in 0...steps {
+                vertices.append(SIMD3(Float(ix) * cell, 0, Float(iz) * cell))
+            }
+        }
+        let stride = steps + 1
+        for iz in 0..<steps {
+            for ix in 0..<steps {
+                let i0 = UInt32(iz * stride + ix)
+                let i1 = UInt32((iz + 1) * stride + ix)
+                let i2 = UInt32((iz + 1) * stride + (ix + 1))
+                let i3 = UInt32(iz * stride + (ix + 1))
+                indices.append(contentsOf: [i0, i1, i2, i0, i2, i3])
+                classes.append(SemanticSurfaceClass.floor.rawValue)
+                classes.append(SemanticSurfaceClass.floor.rawValue)
+            }
+        }
+
+        // 2. Jagged 3.2m tall wall (should be flat-clipped cleanly at 2.35m) with a 90° corner.
+        let wBase = UInt32(vertices.count)
+        vertices.append(contentsOf: [
+            SIMD3(0, 0, 0), SIMD3(0, 3.2, 0), SIMD3(0, 3.2, 1), SIMD3(0, 0, 1),
+            SIMD3(1, 0, 0), SIMD3(1, 3.2, 0)
+        ])
+        indices.append(contentsOf: [
+            wBase, wBase + 1, wBase + 2, wBase, wBase + 2, wBase + 3,       // wall along X=0 (normal +X)
+            wBase, wBase + 4, wBase + 5, wBase, wBase + 5, wBase + 1        // perpendicular wall along Z=0 (normal +Z)
+        ])
+        classes.append(contentsOf: Array(repeating: SemanticSurfaceClass.wall.rawValue, count: 4))
+
+        // 3. Grounded tiny false-positive stairs patch (0.25m x 0.25m cardboard box edge -> area 0.0625 m² < 0.35 m²).
+        let sBase = UInt32(vertices.count)
+        vertices.append(contentsOf: [
+            SIMD3(0.5, 0.05, 0.5), SIMD3(0.5, 0.30, 0.5), SIMD3(0.75, 0.30, 0.5), SIMD3(0.75, 0.05, 0.5)
+        ])
+        indices.append(contentsOf: [sBase, sBase + 1, sBase + 2, sBase, sBase + 2, sBase + 3])
+        classes.append(contentsOf: [SemanticSurfaceClass.stairs.rawValue, SemanticSurfaceClass.stairs.rawValue])
+
+        let chunk = CapturedMeshChunk(
+            id: UUID(),
+            vertices: vertices,
+            triangleIndices: indices,
+            faceClassifications: classes
+        )
+        let cleaned = MeshCleaner().clean(chunks: [chunk], planes: [])
+
+        // Dense 20,000 floor triangles decimate significantly & share vertices via indexing.
+        let floorMesh = cleaned.layeredMeshes[.floor]
+        #expect(floorMesh != nil)
+        #expect((floorMesh?.triangleCount ?? 20000) < 6000)
+        #expect((floorMesh?.vertices.count ?? 999999) < (floorMesh?.triangleIndices.count ?? 0) / 2)
+        #expect(cleaned.visualTriangleReductionPercent >= 65)
+
+        // Wall top clipped flat at 2.35m and corner vertices split across 90° crease.
+        let wallMesh = cleaned.layeredMeshes[.wall]
+        #expect(wallMesh != nil)
+        #expect(wallMesh?.vertices.allSatisfy { $0.y <= 2.351 } == true)
+        #expect(cleaned.boundsMax.y <= 2.351)
+
+        // Tiny false stairs patch was reclassified out of `.stairs` into `.furniture`.
+        #expect(cleaned.reclassifiedStairsTriangles == 2)
+        #expect(cleaned.layeredMeshes[.stairs] == nil)
+        #expect((cleaned.layeredMeshes[.furniture]?.triangleCount ?? 0) >= 2)
+
+        // Underlying NavMesh still preserves full un-decimated floor triangles (>= 20,000).
+        #expect(cleaned.navMeshBuffers.triangleCount >= 20000)
     }
 
     @Test("Rejects rogue vertical PlaneAnchor slabs so saved maps and USDZ exports stay clean")
@@ -166,6 +247,59 @@ struct MeshCleanerTests {
         #expect(samples.count == 2)
         #expect(samples.contains { $0.floorID == 1 && abs($0.position.x - 1.0) < 0.01 })
         #expect(samples.contains { $0.floorID == 2 && abs($0.position.x - 5.0) < 0.01 })
+    }
+}
+
+struct NavMeshConnectivityAnalyzerTests {
+    @Test("Confirms multi-room POIs connected through shared doorway polygons")
+    func verifiesConnectedMultiRoomPOIs() {
+        // Room A [0..4, 0..4], Doorway bridge [4..5, 1.5..2.5], Room B [5..9, 0..4]
+        let vertices: [SIMD3<Float>] = [
+            SIMD3(0, 0, 0), SIMD3(0, 0, 4), SIMD3(4, 0, 4), SIMD3(4, 0, 2.5), SIMD3(4, 0, 1.5), SIMD3(4, 0, 0),
+            SIMD3(5, 0, 1.5), SIMD3(5, 0, 2.5),
+            SIMD3(5, 0, 0), SIMD3(5, 0, 4), SIMD3(9, 0, 4), SIMD3(9, 0, 0)
+        ]
+        let polygons: [[Int]] = [
+            [0, 1, 2, 3, 4, 5],  // Room A
+            [4, 3, 7, 6],        // Doorway bridge sharing edge (4, 3) with Room A & (6, 7) with Room B
+            [8, 6, 7, 9, 10, 11] // Room B
+        ]
+        let pois = [
+            NamedPOI(name: "房间 1", category: .room, positionInMap: SIMD3(2, 0, 2)),
+            NamedPOI(name: "走廊门洞", category: .corridor, positionInMap: SIMD3(4.5, 0, 2)),
+            NamedPOI(name: "护理站 1", category: .nurseStation, positionInMap: SIMD3(7, 0, 2))
+        ]
+
+        let report = NavMeshConnectivityAnalyzer().analyze(vertices: vertices, polygonIndices: polygons, pois: pois)
+        #expect(report.isHealthy == true)
+        #expect(report.islandCount == 1)
+        #expect(report.connectedPOICount == 3)
+        #expect(report.unreachablePOINames.isEmpty)
+        #expect(report.offMeshPOINames.isEmpty)
+    }
+
+    @Test("Flags isolated room POIs and off-mesh POIs when a doorway is pinched shut")
+    func detectsDisconnectedDoorwayAndOffMeshPOI() {
+        let vertices: [SIMD3<Float>] = [
+            // Island 1: Room A [0..4, 0..4]
+            SIMD3(0, 0, 0), SIMD3(0, 0, 4), SIMD3(4, 0, 4), SIMD3(4, 0, 0),
+            // Island 2: Room B [6..10, 0..4] (no doorway bridge connecting to Room A!)
+            SIMD3(6, 0, 0), SIMD3(6, 0, 4), SIMD3(10, 0, 4), SIMD3(10, 0, 0)
+        ]
+        let polygons = [[0, 1, 2, 3], [4, 5, 6, 7]]
+        let pois = [
+            NamedPOI(name: "房间 1", category: .room, positionInMap: SIMD3(1.5, 0, 2)),
+            NamedPOI(name: "护理站", category: .nurseStation, positionInMap: SIMD3(2.5, 0, 2)),
+            NamedPOI(name: "孤立病房 208", category: .room, positionInMap: SIMD3(8, 0, 2)),
+            NamedPOI(name: "未扫阳台", category: .custom, positionInMap: SIMD3(20, 0, 20))
+        ]
+
+        let report = NavMeshConnectivityAnalyzer().analyze(vertices: vertices, polygonIndices: polygons, pois: pois)
+        #expect(report.isHealthy == false)
+        #expect(report.islandCount == 2)
+        #expect(report.connectedPOICount == 2)
+        #expect(report.unreachablePOINames == ["孤立病房 208"])
+        #expect(report.offMeshPOINames == ["未扫阳台"])
     }
 }
 

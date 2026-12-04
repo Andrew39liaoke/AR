@@ -24,6 +24,14 @@ public struct MeshCleaner: Sendable {
         public var trajectoryCarveRadius: Float
         /// Half-width of the floor ribbon patched beneath the walked trajectory to close LiDAR doorway holes.
         public var trajectoryFloorHalfWidth: Float
+        /// Voxel size (meters) for detailed visual layers (furniture, doors/windows, stairs); 0 disables clustering.
+        public var visualDecimationVoxelSize: Float
+        /// Voxel size (meters) for broad flat structural layers (floor, wall, ceiling); 0 falls back to `visualDecimationVoxelSize`.
+        public var visualStructuralVoxelSize: Float
+        /// Horizontal cutaway height above the top floor level for trimming jagged upper wall fringes (0 disables).
+        public var visualTopCutHeightAboveFloor: Float
+        /// Isolated stairs components smaller than this area (m²) are reclassified as furniture/floor.
+        public var minStairsComponentArea: Float
 
         public init(
             floorNormalMinY: Float = 0.85,
@@ -38,7 +46,11 @@ public struct MeshCleaner: Sendable {
             minFloatingComponentArea: Float = 0.04,
             smoothNormalCreaseAngleDegrees: Float = 50.0,
             trajectoryCarveRadius: Float = 0.32,
-            trajectoryFloorHalfWidth: Float = 0.25
+            trajectoryFloorHalfWidth: Float = 0.25,
+            visualDecimationVoxelSize: Float = 0.025,
+            visualStructuralVoxelSize: Float = 0.08,
+            visualTopCutHeightAboveFloor: Float = 2.35,
+            minStairsComponentArea: Float = 0.35
         ) {
             self.floorNormalMinY = floorNormalMinY
             self.elevationBucketSize = elevationBucketSize
@@ -53,6 +65,10 @@ public struct MeshCleaner: Sendable {
             self.smoothNormalCreaseAngleDegrees = smoothNormalCreaseAngleDegrees
             self.trajectoryCarveRadius = trajectoryCarveRadius
             self.trajectoryFloorHalfWidth = trajectoryFloorHalfWidth
+            self.visualDecimationVoxelSize = visualDecimationVoxelSize
+            self.visualStructuralVoxelSize = visualStructuralVoxelSize
+            self.visualTopCutHeightAboveFloor = visualTopCutHeightAboveFloor
+            self.minStairsComponentArea = minStairsComponentArea
         }
     }
 
@@ -190,7 +206,13 @@ public struct MeshCleaner: Sendable {
             primaryFloorY: primaryFloorY
         )
 
-        var workingTriangles = denoisedTriangles
+        // Reclassify small isolated false-positive stairs islands (< minStairsComponentArea) to furniture/floor.
+        let (reclassifiedTriangles, reclassifiedStairsTriangles) = reclassifySmallStairsIslands(
+            denoisedTriangles,
+            primaryFloorY: primaryFloorY
+        )
+
+        var workingTriangles = reclassifiedTriangles
 
         // Append subtle floor ribbon beneath walked trajectory so doorway thresholds never sever the floor.
         let trajectorySegments = buildTrajectorySegments(from: walkedTrajectory)
@@ -206,6 +228,7 @@ public struct MeshCleaner: Sendable {
         var occIndices: [UInt32] = []
         var floorTriangles: [FloorTriangle] = []
         var totalFloorArea: Float = 0
+        var rawVisualTriangleCount = 0
 
         var boundsMin = SIMD3<Float>(repeating: Float.greatestFiniteMagnitude)
         var boundsMax = SIMD3<Float>(repeating: -Float.greatestFiniteMagnitude)
@@ -213,6 +236,9 @@ public struct MeshCleaner: Sendable {
 
         let primaryMaxY = floors.map(\.baseElevationY).max() ?? primaryFloorY
         let navCeilingCutoffY = primaryMaxY + 2.35
+        let visualTopCutY: Float? = (configuration.visualTopCutHeightAboveFloor > 0 && !floors.isEmpty)
+            ? (primaryMaxY + configuration.visualTopCutHeightAboveFloor)
+            : nil
 
         // Only emit coarse PlaneDetection rectangles into the visual `.floor` layer when
         // real LiDAR floor meshes are absent/sparse (< 0.5 m²), so visual miniatures and
@@ -231,12 +257,27 @@ public struct MeshCleaner: Sendable {
             // Exclude synthetic trajectory ribbon (and coarse plane bounding boxes when real floor exists)
             // from visual layers so 3D miniatures and exported USDZ stay crisp and wall-bounded.
             if !tri.isTrajectoryRibbon && (!tri.isPlanePatch || includePlanePatchesInVisual) {
-                layerBuckets[layer, default: []].append(tri)
-                if layer != .ceiling {
-                    for p in [tri.a, tri.b, tri.c] {
-                        boundsMin = simd_min(boundsMin, p)
-                        boundsMax = simd_max(boundsMax, p)
-                        hasVisualBounds = true
+                rawVisualTriangleCount += 1
+                if let topCutY = visualTopCutY, layer != .ceiling && layer != .stairs {
+                    let clipped = clipTriangleBelowMaxY(tri, maxY: topCutY)
+                    if !clipped.isEmpty {
+                        layerBuckets[layer, default: []].append(contentsOf: clipped)
+                        for cTri in clipped {
+                            for p in [cTri.a, cTri.b, cTri.c] {
+                                boundsMin = simd_min(boundsMin, p)
+                                boundsMax = simd_max(boundsMax, p)
+                                hasVisualBounds = true
+                            }
+                        }
+                    }
+                } else {
+                    layerBuckets[layer, default: []].append(tri)
+                    if layer != .ceiling {
+                        for p in [tri.a, tri.b, tri.c] {
+                            boundsMin = simd_min(boundsMin, p)
+                            boundsMax = simd_max(boundsMax, p)
+                            hasVisualBounds = true
+                        }
                     }
                 }
             }
@@ -291,11 +332,24 @@ public struct MeshCleaner: Sendable {
             totalFloorArea = validPlanes.reduce(0) { $0 + $1.area }
         }
 
-        // Compute crease-preserving area-weighted smooth vertex normals per semantic visual layer.
+        // Decimate visual layers (structural 8cm for flat floor/wall/ceiling, fine 2.5cm for furniture/doors/stairs)
+        // + crease-preserving indexed vertex sharing.
         var layeredMeshes: [MapVisualLayer: SmoothMeshBuffers] = [:]
+        var optimizedVisualTriangleCount = 0
+        var optimizedVisualVertexCount = 0
         for layer in MapVisualLayer.allCases {
             if let bucket = layerBuckets[layer], !bucket.isEmpty {
-                layeredMeshes[layer] = buildSmoothMeshBuffers(from: bucket)
+                let pinY: Float? = (layer != .ceiling && layer != .stairs) ? visualTopCutY : nil
+                let isBroadStructural = (layer == .floor || layer == .wall || layer == .ceiling)
+                let voxelSize: Float = isBroadStructural && configuration.visualStructuralVoxelSize > 0
+                    ? configuration.visualStructuralVoxelSize
+                    : configuration.visualDecimationVoxelSize
+                let smooth = buildSmoothMeshBuffers(from: bucket, voxelSize: voxelSize, topCutY: pinY)
+                if !smooth.isEmpty {
+                    layeredMeshes[layer] = smooth
+                    optimizedVisualTriangleCount += smooth.triangleCount
+                    optimizedVisualVertexCount += smooth.vertices.count
+                }
             }
         }
 
@@ -323,7 +377,11 @@ public struct MeshCleaner: Sendable {
             boundsMin: boundsMin,
             boundsMax: boundsMax,
             maxSpanMeters: maxSpanMeters,
-            removedNoiseTriangles: removedNoiseTriangles
+            removedNoiseTriangles: removedNoiseTriangles,
+            rawVisualTriangleCount: rawVisualTriangleCount,
+            optimizedVisualTriangleCount: optimizedVisualTriangleCount,
+            optimizedVisualVertexCount: optimizedVisualVertexCount,
+            reclassifiedStairsTriangles: reclassifiedStairsTriangles
         )
     }
 
@@ -404,47 +462,337 @@ public struct MeshCleaner: Sendable {
         }
     }
 
-    private func buildSmoothMeshBuffers(from triangles: [ExtractedTriangle]) -> SmoothMeshBuffers {
-        // Bucket adjacent faces by 1cm spatial position so smooth normals bridge across chunk seams.
-        let quantScale: Float = 100.0
-        var vertexContributions: [QuantizedPointKey: [(normal: SIMD3<Float>, area: Float)]] = [:]
-        vertexContributions.reserveCapacity(triangles.count * 2)
+    private struct CellTriKey: Hashable {
+        let a: Int
+        let b: Int
+        let c: Int
 
-        for tri in triangles {
-            let entry = (tri.normal, tri.area)
-            vertexContributions[QuantizedPointKey(tri.a, scale: quantScale), default: []].append(entry)
-            vertexContributions[QuantizedPointKey(tri.b, scale: quantScale), default: []].append(entry)
-            vertexContributions[QuantizedPointKey(tri.c, scale: quantScale), default: []].append(entry)
+        init(_ i0: Int, _ i1: Int, _ i2: Int) {
+            if i0 <= i1 && i0 <= i2 {
+                self.a = i0; self.b = i1; self.c = i2
+            } else if i1 <= i0 && i1 <= i2 {
+                self.a = i1; self.b = i2; self.c = i0
+            } else {
+                self.a = i2; self.b = i0; self.c = i1
+            }
+        }
+    }
+
+    private struct ClusteredTriangle {
+        let c0: Int
+        let c1: Int
+        let c2: Int
+        let normal: SIMD3<Float>
+        let area: Float
+    }
+
+    /// Performs voxel vertex clustering (visual decimation) followed by crease-preserving
+    /// indexed smooth vertex deduplication so flat/smooth surfaces share one vertex index while
+    /// sharp corners (>50°) remain crisp.
+    private func buildSmoothMeshBuffers(
+        from triangles: [ExtractedTriangle],
+        voxelSize: Float,
+        topCutY: Float? = nil
+    ) -> SmoothMeshBuffers {
+        guard !triangles.isEmpty else { return SmoothMeshBuffers() }
+
+        let quantScale: Float = voxelSize > 0
+            ? (1.0 / voxelSize)
+            : 1000.0
+
+        // Stage 1: Voxel vertex clustering — accumulate centroid per spatial cell.
+        var cellKeyToID: [QuantizedPointKey: Int] = [:]
+        cellKeyToID.reserveCapacity(triangles.count)
+        var cellSumPos: [SIMD3<Float>] = []
+        var cellCounts: [Int] = []
+        var cellPinTopCut: [Bool] = []
+        cellSumPos.reserveCapacity(triangles.count)
+        cellCounts.reserveCapacity(triangles.count)
+        cellPinTopCut.reserveCapacity(triangles.count)
+
+        func registerVertex(_ p: SIMD3<Float>) -> Int {
+            let key = QuantizedPointKey(p, scale: quantScale)
+            let touchesTopCut = topCutY.map { abs(p.y - $0) < 1e-3 } ?? false
+            if let existing = cellKeyToID[key] {
+                cellSumPos[existing] += p
+                cellCounts[existing] += 1
+                if touchesTopCut { cellPinTopCut[existing] = true }
+                return existing
+            }
+            let newID = cellSumPos.count
+            cellKeyToID[key] = newID
+            cellSumPos.append(p)
+            cellCounts.append(1)
+            cellPinTopCut.append(touchesTopCut)
+            return newID
         }
 
-        let cosCrease = cos(configuration.smoothNormalCreaseAngleDegrees * .pi / 180.0)
-        var vertices: [SIMD3<Float>] = []
-        var normals: [SIMD3<Float>] = []
-        var indices: [UInt32] = []
-        vertices.reserveCapacity(triangles.count * 3)
-        normals.reserveCapacity(triangles.count * 3)
-        indices.reserveCapacity(triangles.count * 3)
-
+        // First pass: map all vertices to voxel cell IDs and accumulate centroids.
+        var mappedRawIndices: [(Int, Int, Int)] = []
+        mappedRawIndices.reserveCapacity(triangles.count)
         for tri in triangles {
-            let base = UInt32(vertices.count)
-            for p in [tri.a, tri.b, tri.c] {
-                vertices.append(p)
-                let key = QuantizedPointKey(p, scale: quantScale)
-                var accum = SIMD3<Float>.zero
-                if let neighbors = vertexContributions[key] {
-                    for n in neighbors where simd_dot(tri.normal, n.normal) >= cosCrease {
-                        accum += n.normal * n.area
+            let c0 = registerVertex(tri.a)
+            let c1 = registerVertex(tri.b)
+            let c2 = registerVertex(tri.c)
+            if c0 != c1 && c1 != c2 && c0 != c2 {
+                mappedRawIndices.append((c0, c1, c2))
+            }
+        }
+
+        let cellCount = cellSumPos.count
+        var cellPositions: [SIMD3<Float>] = []
+        cellPositions.reserveCapacity(cellCount)
+        for i in 0..<cellCount {
+            var pos = cellSumPos[i] / Float(max(1, cellCounts[i]))
+            if let cutY = topCutY, cellPinTopCut[i] {
+                pos.y = cutY
+            }
+            cellPositions.append(pos)
+        }
+
+        // Second pass: deduplicate collapsed/overlapping triangles & compute fresh normals.
+        var seenTris: Set<CellTriKey> = []
+        seenTris.reserveCapacity(mappedRawIndices.count)
+        var clusteredTris: [ClusteredTriangle] = []
+        clusteredTris.reserveCapacity(mappedRawIndices.count)
+
+        var incidentByCell: [[(triIdx: Int, cornerIdx: Int)]] = Array(repeating: [], count: cellCount)
+
+        for (c0, c1, c2) in mappedRawIndices {
+            let triKey = CellTriKey(c0, c1, c2)
+            guard seenTris.insert(triKey).inserted else { continue }
+
+            let pa = cellPositions[c0]
+            let pb = cellPositions[c1]
+            let pc = cellPositions[c2]
+            let cross = simd_cross(pb - pa, pc - pa)
+            let doubleArea = simd_length(cross)
+            guard doubleArea > 1e-5 else { continue }
+            let normal = cross / doubleArea
+            let area = doubleArea * 0.5
+
+            let triIdx = clusteredTris.count
+            clusteredTris.append(ClusteredTriangle(c0: c0, c1: c1, c2: c2, normal: normal, area: area))
+            incidentByCell[c0].append((triIdx, 0))
+            incidentByCell[c1].append((triIdx, 1))
+            incidentByCell[c2].append((triIdx, 2))
+        }
+
+        guard !clusteredTris.isEmpty else { return SmoothMeshBuffers() }
+
+        // Stage 2: Crease-preserving indexed smooth vertex deduplication.
+        let cosCrease = cos(configuration.smoothNormalCreaseAngleDegrees * .pi / 180.0)
+        var outVertices: [SIMD3<Float>] = []
+        var outNormals: [SIMD3<Float>] = []
+        outVertices.reserveCapacity(cellCount + cellCount / 4)
+        outNormals.reserveCapacity(cellCount + cellCount / 4)
+        var outIndices = Array(repeating: UInt32(0), count: clusteredTris.count * 3)
+
+        struct SmoothCluster {
+            var refNormal: SIMD3<Float>
+            var accumNormal: SIMD3<Float>
+            var members: [(triIdx: Int, cornerIdx: Int)]
+        }
+
+        for cellID in 0..<cellCount {
+            let incident = incidentByCell[cellID]
+            guard !incident.isEmpty else { continue }
+
+            var clusters: [SmoothCluster] = []
+            clusters.reserveCapacity(2)
+
+            for item in incident {
+                let tri = clusteredTris[item.triIdx]
+                var placed = false
+                for idx in 0..<clusters.count {
+                    if simd_dot(tri.normal, clusters[idx].refNormal) >= cosCrease {
+                        clusters[idx].accumNormal += tri.normal * tri.area
+                        let len = simd_length(clusters[idx].accumNormal)
+                        if len > 1e-5 {
+                            clusters[idx].refNormal = clusters[idx].accumNormal / len
+                        }
+                        clusters[idx].members.append(item)
+                        placed = true
+                        break
                     }
                 }
-                let len = simd_length(accum)
-                normals.append(len > 1e-5 ? (accum / len) : tri.normal)
+                if !placed {
+                    clusters.append(
+                        SmoothCluster(
+                            refNormal: tri.normal,
+                            accumNormal: tri.normal * tri.area,
+                            members: [item]
+                        )
+                    )
+                }
             }
-            indices.append(base)
-            indices.append(base + 1)
-            indices.append(base + 2)
+
+            let pos = cellPositions[cellID]
+            for cluster in clusters {
+                let len = simd_length(cluster.accumNormal)
+                let finalNormal = len > 1e-5 ? (cluster.accumNormal / len) : cluster.refNormal
+                let vertexIdx = UInt32(outVertices.count)
+                outVertices.append(pos)
+                outNormals.append(finalNormal)
+                for member in cluster.members {
+                    outIndices[member.triIdx * 3 + member.cornerIdx] = vertexIdx
+                }
+            }
         }
 
-        return SmoothMeshBuffers(vertices: vertices, normals: normals, triangleIndices: indices)
+        return SmoothMeshBuffers(vertices: outVertices, normals: outNormals, triangleIndices: outIndices)
+    }
+
+    /// Exact Sutherland–Hodgman horizontal plane clip (`y <= maxY`) to produce crisp architectural cutaway tops.
+    private func clipTriangleBelowMaxY(_ tri: ExtractedTriangle, maxY: Float) -> [ExtractedTriangle] {
+        let input = [tri.a, tri.b, tri.c]
+        let allBelow = input.allSatisfy { $0.y <= maxY }
+        if allBelow { return [tri] }
+        let allAbove = input.allSatisfy { $0.y > maxY }
+        if allAbove { return [] }
+
+        var output: [SIMD3<Float>] = []
+        output.reserveCapacity(4)
+
+        for i in 0..<3 {
+            let p0 = input[i]
+            let p1 = input[(i + 1) % 3]
+            let in0 = p0.y <= maxY
+            let in1 = p1.y <= maxY
+
+            if in0 && in1 {
+                output.append(p1)
+            } else if in0 && !in1 {
+                let dy = p1.y - p0.y
+                if abs(dy) > 1e-6 {
+                    let t = simd_clamp((maxY - p0.y) / dy, 0, 1)
+                    var hit = simd_mix(p0, p1, SIMD3<Float>(repeating: t))
+                    hit.y = maxY
+                    output.append(hit)
+                }
+            } else if !in0 && in1 {
+                let dy = p1.y - p0.y
+                if abs(dy) > 1e-6 {
+                    let t = simd_clamp((maxY - p0.y) / dy, 0, 1)
+                    var hit = simd_mix(p0, p1, SIMD3<Float>(repeating: t))
+                    hit.y = maxY
+                    output.append(hit)
+                }
+                output.append(p1)
+            }
+        }
+
+        guard output.count >= 3 else { return [] }
+        var clipped: [ExtractedTriangle] = []
+        clipped.reserveCapacity(output.count - 2)
+        for i in 1..<(output.count - 1) {
+            let a = output[0]
+            let b = output[i]
+            let c = output[i + 1]
+            let cross = simd_cross(b - a, c - a)
+            let doubleArea = simd_length(cross)
+            guard doubleArea > 1e-5 else { continue }
+            clipped.append(
+                ExtractedTriangle(
+                    a: a,
+                    b: b,
+                    c: c,
+                    normal: cross / doubleArea,
+                    area: doubleArea * 0.5,
+                    surfaceClass: tri.surfaceClass,
+                    isPlanePatch: tri.isPlanePatch,
+                    isTrajectoryRibbon: tri.isTrajectoryRibbon
+                )
+            )
+        }
+        return clipped
+    }
+
+    /// Reclassifies isolated small false-positive `.stairs` patches (e.g. cardboard boxes / baseboards)
+    /// into `.floor` or `.table` (furniture) so spurious orange speckles don't clutter single-floor maps.
+    private func reclassifySmallStairsIslands(
+        _ triangles: [ExtractedTriangle],
+        primaryFloorY: Float
+    ) -> (triangles: [ExtractedTriangle], reclassifiedCount: Int) {
+        guard configuration.minStairsComponentArea > 0 else {
+            return (triangles, 0)
+        }
+
+        var stairsIndices: [Int] = []
+        for idx in 0..<triangles.count {
+            if triangles[idx].surfaceClass == .stairs && !triangles[idx].isPlanePatch {
+                stairsIndices.append(idx)
+            }
+        }
+        guard !stairsIndices.isEmpty else {
+            return (triangles, 0)
+        }
+
+        let m = stairsIndices.count
+        var parent = Array(0..<m)
+        func find(_ x: Int) -> Int {
+            var r = x
+            while parent[r] != r {
+                parent[r] = parent[parent[r]]
+                r = parent[r]
+            }
+            return r
+        }
+        func union(_ a: Int, _ b: Int) {
+            let ra = find(a)
+            let rb = find(b)
+            if ra != rb { parent[rb] = ra }
+        }
+
+        let scale: Float = 25.0 // 4cm adjacency
+        var firstLocalForVertex: [QuantizedPointKey: Int] = [:]
+        firstLocalForVertex.reserveCapacity(m * 2)
+
+        for localIdx in 0..<m {
+            let tri = triangles[stairsIndices[localIdx]]
+            for p in [tri.a, tri.b, tri.c] {
+                let key = QuantizedPointKey(p, scale: scale)
+                if let existing = firstLocalForVertex[key] {
+                    union(localIdx, existing)
+                } else {
+                    firstLocalForVertex[key] = localIdx
+                }
+            }
+        }
+
+        var componentArea: [Int: Float] = [:]
+        for localIdx in 0..<m {
+            let root = find(localIdx)
+            componentArea[root, default: 0] += triangles[stairsIndices[localIdx]].area
+        }
+
+        var updated = triangles
+        var reclassified = 0
+        for localIdx in 0..<m {
+            let root = find(localIdx)
+            let area = componentArea[root] ?? 0
+            if area < configuration.minStairsComponentArea {
+                let globalIdx = stairsIndices[localIdx]
+                let tri = updated[globalIdx]
+                let newClass: SemanticSurfaceClass =
+                    (tri.normal.y >= configuration.floorNormalMinY && abs(tri.centroid.y - primaryFloorY) <= 0.35)
+                    ? .floor
+                    : .table
+                updated[globalIdx] = ExtractedTriangle(
+                    a: tri.a,
+                    b: tri.b,
+                    c: tri.c,
+                    normal: tri.normal,
+                    area: tri.area,
+                    surfaceClass: newClass,
+                    isPlanePatch: tri.isPlanePatch,
+                    isTrajectoryRibbon: tri.isTrajectoryRibbon
+                )
+                reclassified += 1
+            }
+        }
+
+        return (updated, reclassified)
     }
 
     // MARK: - Floating Debris Pruning (Connected Components via Union-Find)
