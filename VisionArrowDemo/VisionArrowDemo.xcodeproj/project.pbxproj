@@ -13,6 +13,23 @@
 		A00000000000000000000014 /* ControlWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000024 /* ControlWindow.swift */; };
 		A00000000000000000000015 /* NavigationImmersiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000025 /* NavigationImmersiveView.swift */; };
 		A00000000000000000000016 /* RouteRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000026 /* RouteRenderer.swift */; };
+		D00000000000000000000007 = {isa = PBXBuildFile; fileRef = C00000000000000000000007; };
+		D00000000000000000000008 = {isa = PBXBuildFile; fileRef = C00000000000000000000008; };
+		D00000000000000000000009 = {isa = PBXBuildFile; fileRef = C00000000000000000000009; };
+		B00000000000000000000011 = {isa = PBXBuildFile; fileRef = B00000000000000000000021; };
+		E00000000000000000000001 /* SimulationApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000021 /* SimulationApp.swift */; };
+		E00000000000000000000002 /* SimulationControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000022 /* SimulationControls.swift */; };
+		E00000000000000000000003 /* SimulatedIndoorScene.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000023 /* SimulatedIndoorScene.swift */; };
+		E00000000000000000000004 /* SimulatorTrackingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000024 /* SimulatorTrackingService.swift */; };
+		E00000000000000000000005 /* SimulatorStairGuidance.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00000000000000000000025 /* SimulatorStairGuidance.swift */; };
+		E00000000000000000000006 /* RouteModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000022 /* RouteModel.swift */; };
+		E00000000000000000000008 /* ControlWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000024 /* ControlWindow.swift */; };
+		E00000000000000000000009 /* RouteRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000026 /* RouteRenderer.swift */; };
+		E00000000000000000000010 /* NavigationTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000007 /* NavigationTypes.swift */; };
+		E00000000000000000000011 /* RouteStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000008 /* RouteStore.swift */; };
+		E00000000000000000000012 /* NavigationTestRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000009 /* NavigationTestRecorder.swift */; };
+		C00000000000000000000031 /* WalkableMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000030 /* WalkableMesh.swift */; };
+		C00000000000000000000032 /* WalkableMesh.swift in Sources */ = {isa = PBXBuildFile; fileRef = C00000000000000000000030 /* WalkableMesh.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -23,6 +40,20 @@
 		A00000000000000000000024 /* ControlWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlWindow.swift; sourceTree = "<group>"; };
 		A00000000000000000000025 /* NavigationImmersiveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationImmersiveView.swift; sourceTree = "<group>"; };
 		A00000000000000000000026 /* RouteRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteRenderer.swift; sourceTree = "<group>"; };
+		C00000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationTypes.swift; sourceTree = "<group>"; };
+		C00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteStore.swift; sourceTree = "<group>"; };
+		C00000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationTestRecorder.swift; sourceTree = "<group>"; };
+
+        B00000000000000000000021 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisionArrowDemoTests.swift; sourceTree = "<group>"; };
+        B00000000000000000000020 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = VisionArrowDemoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		E00000000000000000000020 /* VisionArrowDemoSimulation.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = VisionArrowDemoSimulation.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		E00000000000000000000021 /* SimulationApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulationApp.swift; sourceTree = "<group>"; };
+		E00000000000000000000022 /* SimulationControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulationControls.swift; sourceTree = "<group>"; };
+		E00000000000000000000023 /* SimulatedIndoorScene.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulatedIndoorScene.swift; sourceTree = "<group>"; };
+		E00000000000000000000024 /* SimulatorTrackingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulatorTrackingService.swift; sourceTree = "<group>"; };
+		E00000000000000000000025 /* SimulatorStairGuidance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulatorStairGuidance.swift; sourceTree = "<group>"; };
+		E00000000000000000000026 /* Simulation.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Simulation.xcconfig; sourceTree = "<group>"; };
+		C00000000000000000000030 /* WalkableMesh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WalkableMesh.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -33,6 +64,9 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+
+        B00000000000000000000031 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		E00000000000000000000031 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -40,7 +74,9 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000041 /* VisionArrowDemo */,
+				E00000000000000000000041 /* VisionArrowDemoSimulation */,
 				A00000000000000000000042 /* Products */,
+                B00000000000000000000041,
 			);
 			sourceTree = "<group>";
 		};
@@ -53,6 +89,10 @@
 				A00000000000000000000024 /* ControlWindow.swift */,
 				A00000000000000000000025 /* NavigationImmersiveView.swift */,
 				A00000000000000000000026 /* RouteRenderer.swift */,
+				C00000000000000000000009,
+				C00000000000000000000008,
+				C00000000000000000000007,
+				C00000000000000000000030 /* WalkableMesh.swift */,
 			);
 			path = VisionArrowDemo;
 			sourceTree = "<group>";
@@ -61,8 +101,25 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000020 /* VisionArrowDemo.app */,
+				E00000000000000000000020 /* VisionArrowDemoSimulation.app */,
+                B00000000000000000000020,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+
+        B00000000000000000000041 = {isa = PBXGroup; children = (B00000000000000000000021,); path = VisionArrowDemoTests; sourceTree = "<group>"; };
+		E00000000000000000000041 /* VisionArrowDemoSimulation */ = {
+			isa = PBXGroup;
+			children = (
+				E00000000000000000000021 /* SimulationApp.swift */,
+				E00000000000000000000022 /* SimulationControls.swift */,
+				E00000000000000000000023 /* SimulatedIndoorScene.swift */,
+				E00000000000000000000024 /* SimulatorTrackingService.swift */,
+				E00000000000000000000025 /* SimulatorStairGuidance.swift */,
+				E00000000000000000000026 /* Simulation.xcconfig */,
+			);
+			path = VisionArrowDemoSimulation;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -84,7 +141,36 @@
 			productReference = A00000000000000000000020 /* VisionArrowDemo.app */;
 			productType = "com.apple.product-type.application";
 		};
+
+        B00000000000000000000050 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = B00000000000000000000051;
+            buildPhases = (B00000000000000000000032, B00000000000000000000031,);
+            buildRules = ();
+            dependencies = (B00000000000000000000080,);
+            name = VisionArrowDemoTests;
+            productName = VisionArrowDemoTests;
+            productReference = B00000000000000000000020;
+            productType = "com.apple.product-type.bundle.unit-test";
+        };
+		E00000000000000000000050 /* VisionArrowDemoSimulation */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E00000000000000000000051 /* Build configuration list for PBXNativeTarget "VisionArrowDemoSimulation" */;
+			buildPhases = (
+				E00000000000000000000032 /* Sources */,
+				E00000000000000000000031 /* Frameworks */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = VisionArrowDemoSimulation;
+			productName = VisionArrowDemoSimulation;
+			productReference = E00000000000000000000020 /* VisionArrowDemoSimulation.app */;
+			productType = "com.apple.product-type.application";
+		};
 /* End PBXNativeTarget section */
+        B00000000000000000000080 = {isa = PBXTargetDependency; target = A00000000000000000000050; targetProxy = B00000000000000000000081; };
+        B00000000000000000000081 = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000060; proxyType = 1; remoteGlobalIDString = A00000000000000000000050; remoteInfo = VisionArrowDemo; };
+
 
 /* Begin PBXProject section */
 		A00000000000000000000060 /* Project object */ = {
@@ -113,6 +199,8 @@
 			projectRoot = "";
 			targets = (
 				A00000000000000000000050 /* VisionArrowDemo */,
+				E00000000000000000000050 /* VisionArrowDemoSimulation */,
+                B00000000000000000000050,
 			);
 		};
 /* End PBXProject section */
@@ -128,6 +216,31 @@
 				A00000000000000000000014 /* ControlWindow.swift in Sources */,
 				A00000000000000000000015 /* NavigationImmersiveView.swift in Sources */,
 				A00000000000000000000016 /* RouteRenderer.swift in Sources */,
+				D00000000000000000000009,
+				D00000000000000000000008,
+				D00000000000000000000007,
+				C00000000000000000000031 /* WalkableMesh.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+        B00000000000000000000032 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000011,); runOnlyForDeploymentPostprocessing = 0; };
+		E00000000000000000000032 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E00000000000000000000001 /* SimulationApp.swift in Sources */,
+				E00000000000000000000002 /* SimulationControls.swift in Sources */,
+				E00000000000000000000003 /* SimulatedIndoorScene.swift in Sources */,
+				E00000000000000000000004 /* SimulatorTrackingService.swift in Sources */,
+				E00000000000000000000005 /* SimulatorStairGuidance.swift in Sources */,
+				E00000000000000000000006 /* RouteModel.swift in Sources */,
+				E00000000000000000000008 /* ControlWindow.swift in Sources */,
+				E00000000000000000000009 /* RouteRenderer.swift in Sources */,
+				E00000000000000000000010 /* NavigationTypes.swift in Sources */,
+				E00000000000000000000011 /* RouteStore.swift in Sources */,
+				E00000000000000000000012 /* NavigationTestRecorder.swift in Sources */,
+				C00000000000000000000032 /* WalkableMesh.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -140,6 +253,7 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
 				DEBUG_INFORMATION_FORMAT = dwarf;
+                ENABLE_TESTABILITY = YES;
 				GCC_OPTIMIZATION_LEVEL = 0;
 				SDKROOT = xros;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -162,10 +276,10 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 9;
 				DEVELOPMENT_TEAM = 4NR3W5RJJ9;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSWorldSensingUsageDescription = "用于识别地面并将导航箭头放在真实地面附近。";
+				INFOPLIST_KEY_NSWorldSensingUsageDescription = "用于识别地面、楼梯和坡道，并在已扫描的表面放置导航箭头。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsMultipleScenes = YES;
 				MARKETING_VERSION = 1.0;
@@ -183,10 +297,10 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
+				CURRENT_PROJECT_VERSION = 9;
 				DEVELOPMENT_TEAM = 4NR3W5RJJ9;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSWorldSensingUsageDescription = "用于识别地面并将导航箭头放在真实地面附近。";
+				INFOPLIST_KEY_NSWorldSensingUsageDescription = "用于识别地面、楼梯和坡道，并在已扫描的表面放置导航箭头。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsMultipleScenes = YES;
 				MARKETING_VERSION = 1.0;
@@ -197,6 +311,48 @@
 				TARGETED_DEVICE_FAMILY = 7;
 				XROS_DEPLOYMENT_TARGET = 2.0;
 			};
+			name = Release;
+		};
+
+        B00000000000000000000073 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {
+            BUNDLE_LOADER = "$(TEST_HOST)";
+            TEST_HOST = "$(BUILT_PRODUCTS_DIR)/VisionArrowDemo.app/VisionArrowDemo";
+            GENERATE_INFOPLIST_FILE = YES;
+            PRODUCT_BUNDLE_IDENTIFIER = com.lixinyao.VisionArrowDemoTests;
+            PRODUCT_NAME = "$(TARGET_NAME)";
+            SDKROOT = xros;
+            SUPPORTED_PLATFORMS = "xros xrsimulator";
+            SWIFT_VERSION = 5.0;
+            XROS_DEPLOYMENT_TARGET = 2.0;
+            TARGETED_DEVICE_FAMILY = 7;
+            CODE_SIGN_STYLE = Automatic;
+            DEVELOPMENT_TEAM = 4NR3W5RJJ9;
+        }; };
+
+        B00000000000000000000074 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+            BUNDLE_LOADER = "$(TEST_HOST)";
+            TEST_HOST = "$(BUILT_PRODUCTS_DIR)/VisionArrowDemo.app/VisionArrowDemo";
+            GENERATE_INFOPLIST_FILE = YES;
+            PRODUCT_BUNDLE_IDENTIFIER = com.lixinyao.VisionArrowDemoTests;
+            PRODUCT_NAME = "$(TARGET_NAME)";
+            SDKROOT = xros;
+            SUPPORTED_PLATFORMS = "xros xrsimulator";
+            SWIFT_VERSION = 5.0;
+            XROS_DEPLOYMENT_TARGET = 2.0;
+            TARGETED_DEVICE_FAMILY = 7;
+            CODE_SIGN_STYLE = Automatic;
+            DEVELOPMENT_TEAM = 4NR3W5RJJ9;
+        }; };
+		E00000000000000000000073 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = E00000000000000000000026 /* Simulation.xcconfig */;
+			buildSettings = {};
+			name = Debug;
+		};
+		E00000000000000000000074 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = E00000000000000000000026 /* Simulation.xcconfig */;
+			buildSettings = {};
 			name = Release;
 		};
 /* End XCBuildConfiguration section */
@@ -216,6 +372,17 @@
 			buildConfigurations = (
 				A00000000000000000000071 /* Debug */,
 				A00000000000000000000072 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+
+        B00000000000000000000051 = {isa = XCConfigurationList; buildConfigurations = (B00000000000000000000073,B00000000000000000000074,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
+		E00000000000000000000051 /* Build configuration list for PBXNativeTarget "VisionArrowDemoSimulation" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E00000000000000000000073 /* Debug */,
+				E00000000000000000000074 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
