@@ -395,10 +395,17 @@ final class AppCoordinator {
         let rooms = sensing.snapshotRooms(mapFromWorld: recorder.mapFromWorld)
         syncScanStats()
 
-        let chunksCopy = Array(recorder.meshChunks.values)
+        let (inheritedChunks, freshChunks) = recorder.partitionedChunks()
         let planesCopy = Array(recorder.floorPlanes.values)
         let trajectoryCopy = recorder.walkedTrajectory
         let cleaner = meshCleaner
+
+        // Resume scans: faces re-observed this session replace the saved copy of the same surface,
+        // so the bundle does not keep two overlapping meshes (bigger files, doubled-up surfaces).
+        let dedup = await Task.detached(priority: .userInitiated) {
+            ResumeScanDeduplicator().deduplicate(inherited: inheritedChunks, fresh: freshChunks)
+        }.value
+        let chunksCopy = dedup.chunks
 
         let cleaned = await Task.detached(priority: .userInitiated) {
             cleaner.clean(
@@ -461,7 +468,10 @@ final class AppCoordinator {
             refreshSavedMaps()
             phase = .inspectingMiniature
             let verb = wasResuming ? "已补扫并更新" : "已保存"
-            statusMessage = "\(verb)“\(savedManifest.displayName)”（\(String(format: "%.1f", savedManifest.estimatedFloorArea)) m² · \(savedManifest.pois.count) 个 POI · 面数压缩 -\(cleaned.visualTriangleReductionPercent)%）。"
+            let replacedNote = dedup.removedInheritedFaces > 0
+                ? " · 重扫替换旧网格 \(dedup.removedInheritedFaces / 1000)k 面"
+                : ""
+            statusMessage = "\(verb)“\(savedManifest.displayName)”（\(String(format: "%.1f", savedManifest.estimatedFloorArea)) m² · \(savedManifest.pois.count) 个 POI · 面数压缩 -\(cleaned.visualTriangleReductionPercent)%\(replacedNote)）。"
             startInspectionHUDLoop()
         } catch {
             phase = .error("保存地图失败：\(error.localizedDescription)")

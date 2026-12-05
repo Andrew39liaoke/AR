@@ -3,9 +3,12 @@ import NursingHomeNavCore
 import simd
 
 // Usage:
-//   swift run --package-path Tools/MapBench map-bench <mapDir> [outDir]
+//   swift run --package-path Tools/MapBench map-bench <mapDir> [outDir] [--inherited-from <oldManifest.json>] [--write-deduped]
 // <mapDir> is a copied `SavedMaps/<UUID>` folder. Writes `<outDir>/<UUID>_bench.usdz` and
 // `<outDir>/<UUID>_metrics.json`, and prints a human-readable report.
+// `--inherited-from` replays the resume-scan de-duplication: chunks listed in that older manifest are
+// treated as inherited, all others as freshly scanned. `--write-deduped` additionally writes the
+// de-duplicated bundle to `<outDir>/SavedMaps/<UUID>/` (copy it back into the app's Documents/SavedMaps).
 
 struct GridKey: Hashable {
     let x: Int
@@ -20,23 +23,72 @@ struct GridKey: Hashable {
     }
 }
 
-let args = CommandLine.arguments
-guard args.count >= 2 else {
-    print("usage: map-bench <mapDir> [outDir]")
+var positional: [String] = []
+var inheritedManifestPath: String?
+var writeDeduped = false
+var argIndex = 1
+while argIndex < CommandLine.arguments.count {
+    let arg = CommandLine.arguments[argIndex]
+    switch arg {
+    case "--inherited-from":
+        argIndex += 1
+        inheritedManifestPath = argIndex < CommandLine.arguments.count ? CommandLine.arguments[argIndex] : nil
+    case "--write-deduped":
+        writeDeduped = true
+    default:
+        positional.append(arg)
+    }
+    argIndex += 1
+}
+guard !positional.isEmpty else {
+    print("usage: map-bench <mapDir> [outDir] [--inherited-from <oldManifest.json>] [--write-deduped]")
     exit(2)
 }
-let mapDir = URL(fileURLWithPath: args[1])
-let outDir = URL(fileURLWithPath: args.count >= 3 ? args[2] : mapDir.path)
+let mapDir = URL(fileURLWithPath: positional[0])
+let outDir = URL(fileURLWithPath: positional.count >= 2 ? positional[1] : mapDir.path)
 try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
 let loaded = try BuildingMapStore.load(directory: mapDir)
 let manifest = loaded.manifest
 let trajectory = manifest.walkedTrajectory
-let rawTriangles = loaded.chunks.reduce(0) { $0 + $1.faceCount }
+var chunks = loaded.chunks
+var dedupSummary: [String: Any] = [:]
+if let inheritedManifestPath {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    let oldData = try Data(contentsOf: URL(fileURLWithPath: inheritedManifestPath))
+    let oldIDs: Set<UUID>
+    if let old = try? decoder.decode(BuildingMapManifest.self, from: oldData) {
+        oldIDs = Set(old.chunkTable.map(\.chunkID))
+    } else {
+        // Fall back to a loose parse so date-format differences do not block the replay.
+        let json = try JSONSerialization.jsonObject(with: oldData) as? [String: Any]
+        let table = json?["chunkTable"] as? [[String: Any]] ?? []
+        oldIDs = Set(table.compactMap { ($0["chunkID"] as? String).flatMap(UUID.init(uuidString:)) })
+    }
+    let inherited = chunks.filter { oldIDs.contains($0.id) }
+    let fresh = chunks.filter { !oldIDs.contains($0.id) }
+    let td = CFAbsoluteTimeGetCurrent()
+    let result = ResumeScanDeduplicator().deduplicate(inherited: inherited, fresh: fresh)
+    let dedupMs = Int((CFAbsoluteTimeGetCurrent() - td) * 1000)
+    chunks = result.chunks
+    dedupSummary = [
+        "inheritedChunks": inherited.count, "freshChunks": fresh.count,
+        "removedInheritedFaces": result.removedInheritedFaces, "removedInheritedChunks": result.removedInheritedChunks,
+        "keptInheritedFaces": result.keptInheritedFaces, "freshFaces": result.freshFaces, "dedupMs": dedupMs
+    ]
+    print("dedup: inherited \(inherited.count) chunks / fresh \(fresh.count) chunks; removed \(result.removedInheritedFaces) inherited faces (\(result.removedInheritedChunks) whole chunks), kept \(result.keptInheritedFaces) + \(result.freshFaces) fresh; \(dedupMs) ms")
+    if writeDeduped {
+        let store = BuildingMapStore(baseDirectory: outDir)
+        try store.save(manifest: manifest, chunks: chunks, planes: loaded.planes)
+        print("deduped bundle -> \(store.mapDirectory(for: manifest.mapID).path)")
+    }
+}
+let rawTriangles = chunks.reduce(0) { $0 + $1.faceCount }
 
 let t0 = CFAbsoluteTimeGetCurrent()
 let cleaned = MeshCleaner().clean(
-    chunks: loaded.chunks,
+    chunks: chunks,
     planes: loaded.planes,
     walkedTrajectory: trajectory,
     rooms: manifest.rooms
@@ -46,7 +98,7 @@ let cleanMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000
 // Scanned-floor footprint from RAW mesh (upward floor/none faces near a floor), 0.25m cells dilated 0.5m.
 let cell: Float = 0.25
 var scanned = Set<GridKey>()
-for chunk in loaded.chunks {
+for chunk in chunks {
     for f in 0..<chunk.faceCount {
         let cls = f < chunk.faceClassifications.count ? chunk.faceClassifications[f] : 0
         guard cls == SemanticSurfaceClass.floor.rawValue || cls == SemanticSurfaceClass.none.rawValue else { continue }
@@ -149,7 +201,8 @@ for layer in MapVisualLayer.allCases {
 
 let metrics: [String: Any] = [
     "map": manifest.displayName,
-    "chunks": loaded.chunks.count,
+    "chunks": chunks.count,
+    "resumeDedup": dedupSummary,
     "rawTriangles": rawTriangles,
     "planes": loaded.planes.count,
     "trajectoryPoints": trajectory.count,
@@ -178,7 +231,7 @@ let json = try JSONSerialization.data(withJSONObject: metrics, options: [.pretty
 try json.write(to: outDir.appendingPathComponent("\(stem)_metrics.json"))
 
 print("== \(manifest.displayName) ==")
-print("raw: \(loaded.chunks.count) chunks, \(rawTriangles) tris, \(loaded.planes.count) planes, \(trajectory.count) trajectory pts; clean \(Int(cleanMs)) ms")
+print("raw: \(chunks.count) chunks, \(rawTriangles) tris, \(loaded.planes.count) planes, \(trajectory.count) trajectory pts; clean \(Int(cleanMs)) ms")
 print("floors: " + cleaned.floors.map { String(format: "%@ y=%.3f area=%.0fm²", $0.label, $0.baseElevationY, $0.estimatedArea) }.joined(separator: ", ")
       + "  (rejected spurious clusters: \(cleaned.rejectedFloorClusters))")
 print(String(format: "plane hole fill: %.1f m²   unused plane-rectangle area: %.0f m²", cleaned.planeHoleFillArea, cleaned.discardedPlaneOverreachArea))

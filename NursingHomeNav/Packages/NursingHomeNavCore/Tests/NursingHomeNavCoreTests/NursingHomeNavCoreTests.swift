@@ -918,3 +918,95 @@ struct PathPostProcessorTests {
         #expect(route.waypoints.contains { $0.segmentKind == .stairsUp })
     }
 }
+
+struct ResumeScanDeduplicatorTests {
+    private static func grid(
+        x0: Float, x1: Float, z0: Float, z1: Float, y: Float, step: Float = 0.2, cls: SemanticSurfaceClass = .floor
+    ) -> CapturedMeshChunk {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        var classes: [UInt8] = []
+        let nx = Int(((x1 - x0) / step).rounded()), nz = Int(((z1 - z0) / step).rounded())
+        for iz in 0..<nz {
+            for ix in 0..<nx {
+                let ax = x0 + Float(ix) * step, az = z0 + Float(iz) * step
+                let base = UInt32(vertices.count)
+                vertices += [SIMD3(ax, y, az), SIMD3(ax, y, az + step), SIMD3(ax + step, y, az + step), SIMD3(ax + step, y, az)]
+                indices += [base, base + 1, base + 2, base, base + 2, base + 3]
+                classes += [cls.rawValue, cls.rawValue]
+            }
+        }
+        return CapturedMeshChunk(id: UUID(), vertices: vertices, triangleIndices: indices, faceClassifications: classes, approximateFloorArea: (x1 - x0) * (z1 - z0))
+    }
+
+    /// Vertical wall in the plane x = `x`, facing +X.
+    private static func wall(x: Float, z0: Float, z1: Float, height: Float) -> CapturedMeshChunk {
+        let v: [SIMD3<Float>] = [SIMD3(x, 0, z0), SIMD3(x, height, z0), SIMD3(x, height, z1), SIMD3(x, 0, z1)]
+        // (v1 - v0) × (v2 - v0) = (0,h,0) × (0,h,dz) → +X normal
+        return CapturedMeshChunk(id: UUID(), vertices: v, triangleIndices: [0, 1, 2, 0, 2, 3], faceClassifications: [1, 1])
+    }
+
+    private static func centroidsX(_ c: CapturedMeshChunk) -> [Float] {
+        (0..<c.faceCount).map { f in
+            (c.vertices[Int(c.triangleIndices[f * 3])].x + c.vertices[Int(c.triangleIndices[f * 3 + 1])].x + c.vertices[Int(c.triangleIndices[f * 3 + 2])].x) / 3
+        }
+    }
+
+    @Test("Re-scanned floor replaces the saved copy, unseen parts and other surfaces are kept")
+    func freshScanSupersedesOnlyReobservedSurfaces() throws {
+        let oldWest = Self.grid(x0: 0, x1: 2, z0: 0, z1: 2, y: 0)
+        let oldEast = Self.grid(x0: 2, x1: 4, z0: 0, z1: 2, y: 0)
+        let oldTable = Self.grid(x0: 0.4, x1: 1.4, z0: 0.4, z1: 1.4, y: 0.75, cls: .table)
+        let oldWall = Self.wall(x: 0, z0: 0, z1: 2, height: 2.4)
+        // Fresh session re-scanned the west half, registered 12 cm higher (residual relocalisation offset).
+        let fresh = Self.grid(x0: 0, x1: 2, z0: 0, z1: 2, y: 0.12)
+
+        let result = ResumeScanDeduplicator().deduplicate(inherited: [oldWest, oldEast, oldTable, oldWall], fresh: [fresh])
+        let byID = Dictionary(uniqueKeysWithValues: result.chunks.map { ($0.id, $0) })
+
+        #expect(byID[oldWest.id] == nil)                       // fully re-observed → dropped
+        #expect(result.removedInheritedChunks == 1)
+        #expect(byID[oldTable.id]?.faceCount == oldTable.faceCount) // same normal but 0.7 m above
+        #expect(byID[oldWall.id]?.faceCount == oldWall.faceCount)   // different orientation
+        #expect(byID[fresh.id]?.faceCount == fresh.faceCount)
+
+        let east = try #require(byID[oldEast.id])
+        #expect(Self.centroidsX(east).allSatisfy { $0 > 2.0 })
+        // Tangential tolerance is one fine voxel: the rim of the re-scanned area must not cut a slit
+        // into the saved floor next to it.
+        #expect(east.faceCount == oldEast.faceCount)
+        #expect(east.approximateFloorArea == oldEast.approximateFloorArea)
+        // Compacted chunk only keeps referenced vertices and valid indices.
+        #expect(east.triangleIndices.allSatisfy { Int($0) < east.vertices.count })
+        #expect(east.faceClassifications.count == east.faceCount)
+        #expect(result.removedInheritedFaces + result.keptInheritedFaces
+                == oldWest.faceCount + oldEast.faceCount + oldTable.faceCount + oldWall.faceCount)
+    }
+
+    @Test("A saved chunk only partly re-scanned is compacted to its unseen part")
+    func partiallyCoveredChunkIsCompacted() throws {
+        let old = Self.grid(x0: 0, x1: 4, z0: 0, z1: 2, y: 0)
+        let fresh = Self.grid(x0: 0, x1: 2, z0: 0, z1: 2, y: -0.05)
+        let result = ResumeScanDeduplicator().deduplicate(inherited: [old], fresh: [fresh])
+        let kept = try #require(result.chunks.first { $0.id == old.id })
+        let xs = Self.centroidsX(kept)
+        #expect(xs.allSatisfy { $0 > 2.0 })
+        #expect(xs.count == Self.centroidsX(old).filter { $0 > 2.0 }.count)
+        #expect(kept.triangleIndices.allSatisfy { Int($0) < kept.vertices.count })
+        #expect(kept.vertices.count < old.vertices.count)
+        #expect(kept.faceClassifications.count == kept.faceCount)
+        #expect(abs(kept.approximateFloorArea - 4) < 0.01)
+    }
+
+    @Test("Fresh surfaces farther than the tolerance do not remove saved geometry")
+    func distantFreshSurfaceKeepsSavedGeometry() {
+        let old = Self.grid(x0: 0, x1: 2, z0: 0, z1: 2, y: 0)
+        let freshStepUp = Self.grid(x0: 0, x1: 2, z0: 0, z1: 2, y: 0.35)
+        let result = ResumeScanDeduplicator().deduplicate(inherited: [old], fresh: [freshStepUp])
+        #expect(result.removedInheritedFaces == 0)
+        #expect(result.chunks.count == 2)
+
+        let noFresh = ResumeScanDeduplicator().deduplicate(inherited: [old], fresh: [])
+        #expect(noFresh.chunks == [old])
+    }
+}

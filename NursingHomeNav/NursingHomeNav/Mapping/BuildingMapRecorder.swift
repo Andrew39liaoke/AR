@@ -25,6 +25,8 @@ final class BuildingMapRecorder {
     private(set) var editingMapID: UUID?
     private(set) var editingMapCreatedAt: Date?
     private(set) var editingMapDisplayName: String?
+    /// Chunk IDs that came from the saved map when resuming; everything else was captured this session.
+    private(set) var inheritedChunkIDs: Set<UUID> = []
 
     var isResumingExistingMap: Bool { editingMapID != nil }
 
@@ -59,6 +61,7 @@ final class BuildingMapRecorder {
         editingMapID = nil
         editingMapCreatedAt = nil
         editingMapDisplayName = nil
+        inheritedChunkIDs.removeAll()
         lastAnchorRoomID = nil
     }
 
@@ -77,6 +80,7 @@ final class BuildingMapRecorder {
         for chunk in loaded.chunks {
             meshChunks[chunk.id] = chunk
         }
+        inheritedChunkIDs = Set(loaded.chunks.map(\.id))
         for plane in loaded.planes {
             floorPlanes[plane.id] = plane
         }
@@ -152,6 +156,20 @@ final class BuildingMapRecorder {
                 }
             }
         }
+    }
+
+    /// Splits retained chunks into those inherited from the saved map and those captured this session.
+    func partitionedChunks() -> (inherited: [CapturedMeshChunk], fresh: [CapturedMeshChunk]) {
+        var inherited: [CapturedMeshChunk] = []
+        var fresh: [CapturedMeshChunk] = []
+        for chunk in meshChunks.values {
+            if inheritedChunkIDs.contains(chunk.id) {
+                inherited.append(chunk)
+            } else {
+                fresh.append(chunk)
+            }
+        }
+        return (inherited, fresh)
     }
 
     func mergeWorldSnapshot(_ worldChunks: [CapturedMeshChunk]) {
