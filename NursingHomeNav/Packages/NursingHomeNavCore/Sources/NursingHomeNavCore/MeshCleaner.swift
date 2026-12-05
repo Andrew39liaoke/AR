@@ -27,6 +27,11 @@ public struct MeshCleaner: Sendable {
         public var doorCarveTrajectoryMargin: Float
         /// Half-width of the floor ribbon patched beneath the walked trajectory to close LiDAR doorway holes.
         public var trajectoryFloorHalfWidth: Float
+        /// Where the walked path passes a door, obstacles (except glass) are cleared and floor is patched this far
+        /// either side. Must exceed the NavMesh agent radius (0.28 m, rounded up to 5 × 0.06 m cells = 0.30 m)
+        /// by a comfortable margin, otherwise erosion closes the doorway. 0.48 m (≈0.36 m left) was still closed
+        /// on device at a real lab door, so 0.60 m keeps a ≈0.6 m wide passage.
+        public var doorwayClearHalfWidth: Float
         /// Voxel size (meters) for detailed visual layers (furniture, doors, stairs); 0 disables clustering.
         public var visualDecimationVoxelSize: Float
         /// Voxel size (meters) for broad flat structural layers (floor, wall, window, ceiling); 0 falls back to `visualDecimationVoxelSize`.
@@ -75,6 +80,7 @@ public struct MeshCleaner: Sendable {
             trajectoryCarveRadius: Float = 0.32,
             doorCarveTrajectoryMargin: Float = 0.85,
             trajectoryFloorHalfWidth: Float = 0.25,
+            doorwayClearHalfWidth: Float = 0.60,
             visualDecimationVoxelSize: Float = 0.025,
             visualStructuralVoxelSize: Float = 0.08,
             visualTopCutHeightAboveFloor: Float = 2.35,
@@ -105,6 +111,7 @@ public struct MeshCleaner: Sendable {
             self.trajectoryCarveRadius = trajectoryCarveRadius
             self.doorCarveTrajectoryMargin = doorCarveTrajectoryMargin
             self.trajectoryFloorHalfWidth = trajectoryFloorHalfWidth
+            self.doorwayClearHalfWidth = doorwayClearHalfWidth
             self.visualDecimationVoxelSize = visualDecimationVoxelSize
             self.visualStructuralVoxelSize = visualStructuralVoxelSize
             self.visualTopCutHeightAboveFloor = visualTopCutHeightAboveFloor
@@ -335,9 +342,17 @@ public struct MeshCleaner: Sendable {
         }
 
         // Append subtle floor ribbon beneath walked trajectory so doorway thresholds never sever the floor.
-        let trajectorySegments = buildTrajectorySegments(from: groundedTrajectory)
+        let trajectorySegments = markDoorwaySegments(
+            buildTrajectorySegments(from: groundedTrajectory),
+            triangles: workingTriangles
+        )
         for seg in trajectorySegments {
-            appendTrajectoryFloorRibbon(from: seg.start, to: seg.end, into: &workingTriangles)
+            appendTrajectoryFloorRibbon(
+                from: seg.start,
+                to: seg.end,
+                halfWidth: seg.isDoorway ? configuration.doorwayClearHalfWidth : configuration.trajectoryFloorHalfWidth,
+                into: &workingTriangles
+            )
         }
 
         // Partition into 7 semantic visual layers + NavMesh buffers + Occlusion buffers + FloorTriangles.
@@ -423,8 +438,14 @@ public struct MeshCleaner: Sendable {
                 skipForNav = true
             } else if shouldExcludeDoor {
                 skipForNav = true
-            } else if layer != .floor && layer != .stairs && !tri.isTrajectoryRibbon &&
-                        isCarvedByWalkedTrajectory(tri, segments: trajectorySegments) {
+            } else if layer != .stairs && !tri.isTrajectoryRibbon && !tri.isPlanePatch &&
+                        isCarvedByWalkedTrajectory(
+                            tri,
+                            segments: trajectorySegments,
+                            // Floor-layer faces are only obstacles when clearly above the walked floor
+                            // (door-head / closer junk at 1.5–1.85 m, shelf tops); real steps stay.
+                            minHeightAboveWalkedFloor: layer == .floor ? 0.35 : 0.12
+                        ) {
                 skipForNav = true
             } else {
                 skipForNav = false
@@ -535,7 +556,8 @@ public struct MeshCleaner: Sendable {
             removedFarOutlierTriangles: removedFarOutlierTriangles,
             planeHoleFillArea: planeHoleFillArea,
             discardedPlaneOverreachArea: discardedPlaneOverreachArea,
-            rejectedFloorClusters: rejectedFloorClusters
+            rejectedFloorClusters: rejectedFloorClusters,
+            widenedDoorwaySegments: trajectorySegments.filter(\.isDoorway).count
         )
     }
 
@@ -1322,6 +1344,75 @@ public struct MeshCleaner: Sendable {
     private struct TrajectorySegment {
         let start: SIMD3<Float>
         let end: SIMD3<Float>
+        /// The walked path passes a door or squeezes through a gap here, so the cleared corridor is widened.
+        var isDoorway: Bool = false
+        /// Obstacles sit close on *both* sides of the walked path (a physical gap the user fit through).
+        /// Only here is glass-labelled geometry cleared too: open door leaves next to glass partitions are
+        /// often relabelled as window, while a glass wall along an open corridor never has both sides close.
+        var isPinch: Bool = false
+    }
+
+    /// Flags walked segments that squeeze through a narrow passage: a door face within
+    /// `doorCarveTrajectoryMargin`, or obstacle faces (door frames, bloated jambs, furniture) within
+    /// `doorwayClearHalfWidth` on *both* sides of the path. Door labels alone are unreliable — frames are
+    /// often classified as wall, and door faces next to glass get relabelled as window.
+    private func markDoorwaySegments(
+        _ segments: [TrajectorySegment],
+        triangles: [ExtractedTriangle]
+    ) -> [TrajectorySegment] {
+        guard !segments.isEmpty else { return segments }
+        let cell: Float = 0.5
+        var doorGrid: [GridCell: [SIMD3<Float>]] = [:]
+        var obstacleGrid: [GridCell: [SIMD3<Float>]] = [:]
+        for tri in triangles where !tri.isPlanePatch && !tri.isTrajectoryRibbon {
+            let c = tri.centroid
+            let key = GridCell(x: Int((c.x / cell).rounded(.down)), z: Int((c.z / cell).rounded(.down)))
+            if tri.surfaceClass == .door {
+                doorGrid[key, default: []].append(c)
+            }
+            if abs(tri.normal.y) < 0.5 && tri.surfaceClass != .ceiling && tri.surfaceClass != .floor {
+                obstacleGrid[key, default: []].append(c)
+            }
+        }
+        let doorMarginSq = configuration.doorCarveTrajectoryMargin * configuration.doorCarveTrajectoryMargin
+        let pinch = configuration.doorwayClearHalfWidth
+        let pinchSq = pinch * pinch
+        let reachCells = Int((max(configuration.doorCarveTrajectoryMargin, pinch) / cell).rounded(.up)) + 2
+
+        return segments.map { seg in
+            var out = seg
+            let lowY = min(seg.start.y, seg.end.y) + 0.12
+            let highY = max(seg.start.y, seg.end.y) + 1.85
+            let dir = SIMD2(seg.end.x - seg.start.x, seg.end.z - seg.start.z)
+            let mid = (seg.start + seg.end) / 2
+            let cx = Int((mid.x / cell).rounded(.down)), cz = Int((mid.z / cell).rounded(.down))
+            var left = 0, right = 0
+            var nearDoor = false
+            search: for dx in -reachCells...reachCells {
+                for dz in -reachCells...reachCells {
+                    let key = GridCell(x: cx + dx, z: cz + dz)
+                    if !nearDoor {
+                        for c in doorGrid[key] ?? [] where c.y >= lowY - 0.07 && c.y <= highY + 0.35 {
+                            if horizontalDistanceSquaredToSegment(point: c, a: seg.start, b: seg.end) <= doorMarginSq {
+                                nearDoor = true
+                                break
+                            }
+                        }
+                    }
+                    for c in obstacleGrid[key] ?? [] where c.y >= lowY && c.y <= highY {
+                        guard horizontalDistanceSquaredToSegment(point: c, a: seg.start, b: seg.end) <= pinchSq else { continue }
+                        let side = dir.x * (c.z - seg.start.z) - dir.y * (c.x - seg.start.x)
+                        if side > 0 { left += 1 } else if side < 0 { right += 1 }
+                        if left >= 3 && right >= 3 {
+                            out.isPinch = true
+                            if nearDoor { break search }
+                        }
+                    }
+                }
+            }
+            out.isDoorway = nearDoor || out.isPinch
+            return out
+        }
     }
 
     private func buildTrajectorySegments(from trajectory: [WalkedTrajectoryPoint]) -> [TrajectorySegment] {
@@ -1360,19 +1451,28 @@ public struct MeshCleaner: Sendable {
 
     private func isCarvedByWalkedTrajectory(
         _ tri: ExtractedTriangle,
-        segments: [TrajectorySegment]
+        segments: [TrajectorySegment],
+        minHeightAboveWalkedFloor: Float = 0.12
     ) -> Bool {
         guard !segments.isEmpty else { return false }
         let c = tri.centroid
-        let radiusSq = configuration.trajectoryCarveRadius * configuration.trajectoryCarveRadius
+        let baseRadiusSq = configuration.trajectoryCarveRadius * configuration.trajectoryCarveRadius
+        // Glass only gets the widened clearance where the path squeezes between obstacles on both sides
+        // (see `TrajectorySegment.isPinch`); walking along a glass wall must never open a route through it.
+        let isGlass = tri.surfaceClass == .window
+        let wideRadiusSq = configuration.doorwayClearHalfWidth * configuration.doorwayClearHalfWidth
 
         for seg in segments {
-            let minSegY = min(seg.start.y, seg.end.y) + 0.12
-            let maxSegY = max(seg.start.y, seg.end.y) + 1.85
+            let minSegY = min(seg.start.y, seg.end.y) + minHeightAboveWalkedFloor
+            // The user physically walked under anything here; clear up to 2.40 m (the visual top cut) so
+            // door headers near the NavMesh agent height cannot close a doorway. RealityKit's bake still
+            // closed a doorway under a header 2.0–2.3 m above the floor, so the margin is generous.
+            let maxSegY = max(seg.start.y, seg.end.y) + 2.40
             guard c.y >= minSegY && c.y <= maxSegY else { continue }
 
             let dSq = horizontalDistanceSquaredToSegment(point: c, a: seg.start, b: seg.end)
-            if dSq <= radiusSq {
+            let widened = isGlass ? seg.isPinch : seg.isDoorway
+            if dSq <= (widened ? wideRadiusSq : baseRadiusSq) {
                 return true
             }
         }
@@ -1401,13 +1501,14 @@ public struct MeshCleaner: Sendable {
     private func appendTrajectoryFloorRibbon(
         from a: SIMD3<Float>,
         to b: SIMD3<Float>,
+        halfWidth: Float,
         into list: inout [ExtractedTriangle]
     ) {
         let dx = b.x - a.x
         let dz = b.z - a.z
         let horizLen = hypot(dx, dz)
         guard horizLen > 0.05 else { return }
-        let right = SIMD3<Float>(-dz / horizLen, 0, dx / horizLen) * configuration.trajectoryFloorHalfWidth
+        let right = SIMD3<Float>(-dz / horizLen, 0, dx / horizLen) * halfWidth
         let c0 = a - right
         let c1 = b - right
         let c2 = b + right

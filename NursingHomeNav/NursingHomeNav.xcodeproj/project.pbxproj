@@ -12,6 +12,7 @@
 		F10000000000000000000103 /* ARKitSensingService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000103 /* ARKitSensingService.swift */; };
 		F10000000000000000000104 /* BuildingMapRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000104 /* BuildingMapRecorder.swift */; };
 		F10000000000000000000105 /* NativeNavMeshEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000105 /* NativeNavMeshEngine.swift */; };
+		F10000000000000000000199 /* NavMeshDebugExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000199 /* NavMeshDebugExporter.swift */; };
 		F10000000000000000000106 /* VisualAssetProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000106 /* VisualAssetProtocol.swift */; };
 		F10000000000000000000107 /* DefaultPlaceholderVisualAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */; };
 		F10000000000000000000108 /* OcclusionMeshBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000108 /* OcclusionMeshBuilder.swift */; };
@@ -33,6 +34,7 @@
 		F20000000000000000000103 /* ARKitSensingService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARKitSensingService.swift; sourceTree = "<group>"; };
 		F20000000000000000000104 /* BuildingMapRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildingMapRecorder.swift; sourceTree = "<group>"; };
 		F20000000000000000000105 /* NativeNavMeshEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeNavMeshEngine.swift; sourceTree = "<group>"; };
+		F20000000000000000000199 /* NavMeshDebugExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavMeshDebugExporter.swift; sourceTree = "<group>"; };
 		F20000000000000000000106 /* VisualAssetProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualAssetProtocol.swift; sourceTree = "<group>"; };
 		F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DefaultPlaceholderVisualAssets.swift; sourceTree = "<group>"; };
 		F20000000000000000000108 /* OcclusionMeshBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OcclusionMeshBuilder.swift; sourceTree = "<group>"; };
@@ -110,6 +112,7 @@
 			isa = PBXGroup;
 			children = (
 				F20000000000000000000105 /* NativeNavMeshEngine.swift */,
+				F20000000000000000000199 /* NavMeshDebugExporter.swift */,
 			);
 			path = Navigation;
 			sourceTree = "<group>";
@@ -251,6 +254,7 @@
 				F10000000000000000000103 /* ARKitSensingService.swift in Sources */,
 				F10000000000000000000104 /* BuildingMapRecorder.swift in Sources */,
 				F10000000000000000000105 /* NativeNavMeshEngine.swift in Sources */,
+				F10000000000000000000199 /* NavMeshDebugExporter.swift in Sources */,
 				F10000000000000000000106 /* VisualAssetProtocol.swift in Sources */,
 				F10000000000000000000107 /* DefaultPlaceholderVisualAssets.swift in Sources */,
 				F10000000000000000000108 /* OcclusionMeshBuilder.swift in Sources */,

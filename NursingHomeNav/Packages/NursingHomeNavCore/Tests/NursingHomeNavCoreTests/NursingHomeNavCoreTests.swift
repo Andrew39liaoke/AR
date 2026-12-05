@@ -1010,3 +1010,199 @@ struct ResumeScanDeduplicatorTests {
         #expect(noFresh.chunks == [old])
     }
 }
+
+struct NavMeshWalkableRegionTests {
+    /// Grid of 0.5 m NavMesh quads (shared edges → one island) skipping cells whose centre is in `hole`.
+    private static func gridPolys(
+        x0: Float, x1: Float, z0: Float, z1: Float, y: Float,
+        hole: (Float, Float, Float, Float)? = nil,
+        vertices: inout [SIMD3<Float>], polys: inout [[Int]]
+    ) {
+        let step: Float = 0.5
+        var index: [SIMD2<Int32>: Int] = [:]
+        func vid(_ x: Float, _ z: Float) -> Int {
+            let key = SIMD2(Int32((x * 100).rounded()), Int32((z * 100).rounded()))
+            if let i = index[key] { return i }
+            vertices.append(SIMD3(x, y, z))
+            index[key] = vertices.count - 1
+            return vertices.count - 1
+        }
+        var z = z0
+        while z < z1 - 1e-4 {
+            var x = x0
+            while x < x1 - 1e-4 {
+                let cx = x + step / 2, cz = z + step / 2
+                if let h = hole, cx > h.0, cx < h.1, cz > h.2, cz < h.3 { x += step; continue }
+                polys.append([vid(x, z), vid(x, z + step), vid(x + step, z + step), vid(x + step, z)])
+                x += step
+            }
+            z += step
+        }
+    }
+
+    /// 6×6 m lobby with a bench (hole in the floor NavMesh, walkable-looking top at 0.75 m) and a
+    /// 2×2 m room at x 8–10 cut off by an unscanned doorway.
+    private static func makeScene(withTrajectory: Bool = true) -> NavMeshWalkableRegion {
+        var vertices: [SIMD3<Float>] = []
+        var polys: [[Int]] = []
+        gridPolys(x0: 0, x1: 6, z0: 0, z1: 6, y: 0, hole: (2.5, 4.0, 2.5, 3.5), vertices: &vertices, polys: &polys)
+        gridPolys(x0: 2.5, x1: 4.0, z0: 2.5, z1: 3.5, y: 0.75, vertices: &vertices, polys: &polys)
+        gridPolys(x0: 8, x1: 10, z0: 0, z1: 2, y: 0.02, vertices: &vertices, polys: &polys)
+        let trajectory: [SIMD3<Float>] = withTrajectory
+            ? stride(from: Float(0.3), through: 5.7, by: 0.35).map { SIMD3($0, 0, 1.0) }
+            : []
+        return NavMeshWalkableRegion(vertices: vertices, polygonIndices: polys, floorElevations: [0], trajectory: trajectory)
+    }
+
+    @Test("Classifies main floor, cut-off room and bench-top islands; preview and coverage ignore the bench")
+    func classifiesIslands() {
+        let region = Self.makeScene()
+        let kinds = region.islands.map(\.kind)
+        #expect(kinds.filter { $0 == .main }.count == 1)
+        #expect(kinds.filter { $0 == .elevated }.count == 1)
+        #expect(kinds.filter { $0 == .disconnectedFloor }.count == 1)
+        #expect(region.isMainSupportedByTrajectory)
+        #expect(abs(region.mainArea - (36 - 1.5)) < 0.01)
+        #expect(abs(region.floorArea - (36 - 1.5 + 4)) < 0.01)     // bench top excluded
+        #expect(region.polygonIndices(of: [.main]).count == 144 - 6)
+        #expect(region.polygonIndices(of: [.disconnectedFloor]).count == 16)
+    }
+
+    @Test("Points beside or under a bench snap to the floor, never onto the bench top")
+    func snapsToFloorNotBenchTop() throws {
+        let region = Self.makeScene()
+        // Standing right next to the bench centre, at floor height.
+        let snap = try #require(region.nearestPoint(to: SIMD3(3.2, 0, 3.0), kinds: [.main, .disconnectedFloor]))
+        #expect(snap.kind == .main)
+        #expect(abs(snap.point.y) < 0.01)
+        #expect(snap.horizontalDistance > 0.4 && snap.horizontalDistance < 0.55)
+
+        let target = try #require(region.snapForNavigation(SIMD3(3.2, 0, 3.0)))
+        #expect(abs(target.y) < 0.01)
+        // Inside the floor polygon footprint the XZ is kept.
+        let inside = try #require(region.snapForNavigation(SIMD3(1.2, 0.05, 4.4)))
+        #expect(simd_distance(inside, SIMD3(1.2, 0, 4.4)) < 1e-3)
+        // The cut-off room is not a valid navigation endpoint.
+        #expect(region.snapForNavigation(SIMD3(9, 0, 1)) == nil)
+    }
+
+    @Test("Health report: bench-side POI counts as connected, cut-off room POI is flagged, single POI never crashes")
+    func healthReportUsesMainIsland() {
+        let region = Self.makeScene()
+        let analyzer = NavMeshConnectivityAnalyzer()
+        let report = analyzer.analyze(region: region, pois: [
+            NamedPOI(name: "实验台旁", category: .room, positionInMap: SIMD3(3.2, 0, 3.0)),
+            NamedPOI(name: "大厅", category: .corridor, positionInMap: SIMD3(1, 0, 1)),
+            NamedPOI(name: "小房间", category: .room, positionInMap: SIMD3(9, 0, 1))
+        ])
+        #expect(report.connectedPOICount == 2)
+        #expect(report.unreachablePOINames == ["小房间"])
+        #expect(report.offMeshPOINames.isEmpty)
+        #expect(report.islandCount == 2)                              // bench top not counted
+        #expect(abs(report.largestIslandCoverageRatio - 34.5 / 38.5) < 0.01)
+
+        let single = analyzer.analyze(region: region, pois: [
+            NamedPOI(name: "小房间", category: .room, positionInMap: SIMD3(9, 0, 1))
+        ])
+        #expect(single.unreachablePOINames == ["小房间"])
+        #expect(single.summaryText.contains("小房间"))
+    }
+
+    @Test("A raised platform people walked on is floor, not furniture")
+    func walkedPlatformIsNotElevated() {
+        var vertices: [SIMD3<Float>] = []
+        var polys: [[Int]] = []
+        Self.gridPolys(x0: 0, x1: 4, z0: 0, z1: 4, y: 0, vertices: &vertices, polys: &polys)
+        Self.gridPolys(x0: 6, x1: 8, z0: 0, z1: 2, y: 0.5, vertices: &vertices, polys: &polys)
+        let region = NavMeshWalkableRegion(
+            vertices: vertices, polygonIndices: polys, floorElevations: [0],
+            trajectory: [SIMD3(1, 0, 1), SIMD3(2, 0, 1), SIMD3(7, 0.5, 1)]
+        )
+        #expect(!region.islands.contains { $0.kind == .elevated })
+    }
+}
+
+extension MeshCleanerTests {
+    /// Vertical strip of 0.1 m wide quads in the plane z = `z` (x0…x1), from y0 to y1, all labelled `cls`.
+    private static func appendWallStrip(
+        x0: Float, x1: Float, z: Float, y0: Float = 0, y1: Float, cls: SemanticSurfaceClass,
+        vertices: inout [SIMD3<Float>], indices: inout [UInt32], classes: inout [UInt8]
+    ) {
+        var x = x0
+        while x < x1 - 1e-4 {
+            var y = y0
+            while y < y1 - 1e-4 {
+                let base = UInt32(vertices.count)
+                vertices += [SIMD3(x, y, z), SIMD3(x + 0.1, y, z), SIMD3(x + 0.1, y + 0.1, z), SIMD3(x, y + 0.1, z)]
+                indices += [base, base + 1, base + 2, base, base + 2, base + 3]
+                classes += [cls.rawValue, cls.rawValue]
+                y += 0.1
+            }
+            x += 0.1
+        }
+    }
+
+    /// Same as `appendWallStrip` but in the plane x = `x` (z0…z1).
+    private static func appendWallStripX(
+        x: Float, z0: Float, z1: Float, y1: Float, cls: SemanticSurfaceClass,
+        vertices: inout [SIMD3<Float>], indices: inout [UInt32], classes: inout [UInt8]
+    ) {
+        var z = z0
+        while z < z1 - 1e-4 {
+            var y: Float = 0
+            while y < y1 - 1e-4 {
+                let base = UInt32(vertices.count)
+                vertices += [SIMD3(x, y, z), SIMD3(x, y, z + 0.1), SIMD3(x, y + 0.1, z + 0.1), SIMD3(x, y + 0.1, z)]
+                indices += [base, base + 1, base + 2, base, base + 2, base + 3]
+                classes += [cls.rawValue, cls.rawValue]
+                y += 0.1
+            }
+            z += 0.1
+        }
+    }
+
+    private static func navObstacleCentroids(_ cleaned: CleanedBuildingGeometry) -> [SIMD3<Float>] {
+        let nav = cleaned.navMeshBuffers
+        return (0..<nav.triangleCount).compactMap { t in
+            let a = nav.vertices[Int(nav.triangleIndices[t * 3])]
+            let b = nav.vertices[Int(nav.triangleIndices[t * 3 + 1])]
+            let c = nav.vertices[Int(nav.triangleIndices[t * 3 + 2])]
+            let centroid = (a + b + c) / 3
+            return centroid.y > 0.15 ? centroid : nil
+        }
+    }
+
+    @Test("A 0.7 m doorway the user walked through is cleared ≥0.9 m wide (even a door leaf labelled glass), a glass wall beside an open corridor is kept")
+    func walkedNarrowDoorwayIsWidenedButGlassWallKept() {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        var classes: [UInt8] = []
+        Self.appendFloorGrid(x0: 0, x1: 6, z0: 0, z1: 6, y: 0, vertices: &vertices, indices: &indices, classes: &classes)
+        // Wall across z = 3.5 with a 0.7 m gap (x 2.65…3.35); the jamb right of the gap is an open door
+        // leaf that got labelled as glass.
+        Self.appendWallStrip(x0: 0, x1: 2.65, z: 3.5, y1: 2.4, cls: .wall, vertices: &vertices, indices: &indices, classes: &classes)
+        Self.appendWallStrip(x0: 3.35, x1: 3.75, z: 3.5, y1: 2.0, cls: .window, vertices: &vertices, indices: &indices, classes: &classes)
+        Self.appendWallStrip(x0: 3.75, x1: 6, z: 3.5, y1: 2.4, cls: .wall, vertices: &vertices, indices: &indices, classes: &classes)
+        // Glass wall running beside the open corridor, 0.4 m from the path (nothing on the other side).
+        Self.appendWallStripX(x: 3.4, z0: 0.3, z1: 2.3, y1: 2.4, cls: .window, vertices: &vertices, indices: &indices, classes: &classes)
+
+        let chunk = CapturedMeshChunk(id: UUID(), vertices: vertices, triangleIndices: indices, faceClassifications: classes)
+        let trajectory = stride(from: Float(0.5), through: 5.5, by: 0.3).map {
+            WalkedTrajectoryPoint(positionInMap: SIMD3(3.0, 0, $0))
+        }
+        let cleaned = MeshCleaner().clean(chunks: [chunk], planes: [], walkedTrajectory: trajectory)
+        let obstacles = Self.navObstacleCentroids(cleaned)
+
+        #expect(cleaned.widenedDoorwaySegments > 0)
+        // Door line: nothing below head height left within 0.45 m of the walked line.
+        let inDoorway = obstacles.filter { abs($0.z - 3.5) < 0.05 && abs($0.x - 3.0) < 0.45 && $0.y < 2.0 }
+        #expect(inDoorway.isEmpty)
+        // Walls beyond the widened corridor stay.
+        #expect(obstacles.contains { abs($0.z - 3.5) < 0.05 && $0.x < 2.4 })
+        #expect(obstacles.contains { abs($0.z - 3.5) < 0.05 && $0.x > 3.8 })
+        // The corridor-side glass wall (one-sided, 0.4 m away) is untouched: every one of its 20 columns ×
+        // 22 rows (above the 0.15 m filter, below the ceiling cut) is still an obstacle.
+        let glassWall = obstacles.filter { abs($0.x - 3.4) < 0.01 }
+        #expect(glassWall.count == 2 * 20 * 22)
+    }
+}

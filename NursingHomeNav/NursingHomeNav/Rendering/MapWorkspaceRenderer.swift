@@ -28,7 +28,7 @@ final class MapWorkspaceRenderer {
     private var realScaleTrajectoryEntity: Entity?
     private var realScaleAnchorsEntity: Entity?
     private var realScalePOIsContainer = Entity()
-    private var realScaleNavMeshEntity: ModelEntity?
+    private var realScaleNavMeshEntity: Entity?
 
     // 3D Miniature turntable containers (under miniatureRoot)
     let turntablePivot = Entity()
@@ -36,7 +36,7 @@ final class MapWorkspaceRenderer {
     private var miniatureLayerEntities: [MapVisualLayer: ModelEntity] = [:]
     private var miniatureTrajectoryEntity: Entity?
     private var miniatureAnchorsEntity: Entity?
-    private var miniatureNavMeshEntity: ModelEntity?
+    private var miniatureNavMeshEntity: Entity?
     private let miniaturePOIsContainer = Entity()
     private var pedestalEntity: ModelEntity?
 
@@ -187,7 +187,7 @@ final class MapWorkspaceRenderer {
     func installInspectedMap(
         cleaned: CleanedBuildingGeometry,
         manifest: BuildingMapManifest,
-        bakedNavMeshPolygons: (vertices: [SIMD3<Float>], polygonIndices: [[Int]])?,
+        navMeshRegion: NavMeshWalkableRegion?,
         headPoseInWorld: simd_float4x4?
     ) {
         clearLiveScanVisuals()
@@ -218,11 +218,7 @@ final class MapWorkspaceRenderer {
         realScaleAnchorsEntity = realAnchors
         realScaleSemanticContainer.addChild(realAnchors)
 
-        if let bakedNavMeshPolygons,
-           let navEntity = try? OcclusionMeshBuilder.makeNavMeshDebugEntity(
-               vertices: bakedNavMeshPolygons.vertices,
-               polygonIndices: bakedNavMeshPolygons.polygonIndices
-           ) {
+        if let navMeshRegion, let navEntity = OcclusionMeshBuilder.makeNavMeshPreviewEntity(region: navMeshRegion) {
             realScaleNavMeshEntity = navEntity
             realScaleSemanticContainer.addChild(navEntity)
         }
@@ -241,11 +237,7 @@ final class MapWorkspaceRenderer {
         miniatureAnchorsEntity = miniAnchors
         miniatureModelScaleContainer.addChild(miniAnchors)
 
-        if let bakedNavMeshPolygons,
-           let navMini = try? OcclusionMeshBuilder.makeNavMeshDebugEntity(
-               vertices: bakedNavMeshPolygons.vertices,
-               polygonIndices: bakedNavMeshPolygons.polygonIndices
-           ) {
+        if let navMeshRegion, let navMini = OcclusionMeshBuilder.makeNavMeshPreviewEntity(region: navMeshRegion) {
             miniatureNavMeshEntity = navMini
             miniatureModelScaleContainer.addChild(navMini)
         }

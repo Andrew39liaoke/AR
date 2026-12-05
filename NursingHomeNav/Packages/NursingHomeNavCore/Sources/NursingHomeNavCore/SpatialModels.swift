@@ -674,6 +674,8 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
     public let discardedPlaneOverreachArea: Float
     /// Spurious elevation clusters (tiny / no walked support, e.g. ceiling-mounted fixtures) rejected as floors.
     public let rejectedFloorClusters: Int
+    /// Walked path segments squeezing through a door / narrow gap whose cleared corridor was widened.
+    public let widenedDoorwaySegments: Int
 
     public init(
         floors: [FloorCluster],
@@ -695,7 +697,8 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
         removedFarOutlierTriangles: Int = 0,
         planeHoleFillArea: Float = 0,
         discardedPlaneOverreachArea: Float = 0,
-        rejectedFloorClusters: Int = 0
+        rejectedFloorClusters: Int = 0,
+        widenedDoorwaySegments: Int = 0
     ) {
         self.floors = floors
         self.layeredMeshes = layeredMeshes
@@ -717,6 +720,7 @@ public struct CleanedBuildingGeometry: Sendable, Equatable {
         self.planeHoleFillArea = planeHoleFillArea
         self.discardedPlaneOverreachArea = discardedPlaneOverreachArea
         self.rejectedFloorClusters = rejectedFloorClusters
+        self.widenedDoorwaySegments = widenedDoorwaySegments
     }
 
     public var boundsCenter: SIMD3<Float> {

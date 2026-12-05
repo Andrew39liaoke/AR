@@ -126,7 +126,8 @@ final class AppCoordinator {
 
     private var pendingAction: PendingSpaceAction?
     private var currentWorldFromMap: simd_float4x4 = matrix_identity_float4x4
-    private var bakedNavMeshPolygons: (vertices: [SIMD3<Float>], polygonIndices: [[Int]])?
+    /// Baked NavMesh split into main floor / cut-off floor / furniture-top islands.
+    private var navMeshRegion: NavMeshWalkableRegion?
     private var backgroundLoopTask: Task<Void, Never>?
     private var isDroppingAnchor = false
     private var isStartingResumeScan = false
@@ -204,7 +205,7 @@ final class AppCoordinator {
         recorder.reset()
         activeManifest = nil
         activeCleanedGeometry = nil
-        bakedNavMeshPolygons = nil
+        navMeshRegion = nil
         navMeshHealthReport = nil
         exportedUSDZURL = nil
         exportedOBJURL = nil
@@ -229,7 +230,7 @@ final class AppCoordinator {
         recorder.reset()
         activeManifest = nil
         activeCleanedGeometry = nil
-        bakedNavMeshPolygons = nil
+        navMeshRegion = nil
         navMeshHealthReport = nil
         exportedUSDZURL = nil
         exportedOBJURL = nil
@@ -434,20 +435,12 @@ final class AppCoordinator {
             }.value
 
             // Silently bake NavMesh connectivity preview (0.06m cells / 0.28m radius / 0.22m climb).
-            var bakedPolys: (vertices: [SIMD3<Float>], polygonIndices: [[Int]])?
-            if let resource = try? await navEngine.bake(from: cleaned, attachTo: nil) {
-                bakedPolys = (resource.vertices, resource.polygonIndices)
-                navMeshPolygonCount = resource.polygonIndices.count
-                navMeshBakeMs = navEngine.lastBakeDurationMs
-            } else {
-                navMeshPolygonCount = 0
-                navMeshBakeMs = 0
-            }
+            let bakedRegion = await bakeNavMeshRegion(from: cleaned, trajectory: trajectoryCopy, mapID: savedManifest.mapID)
 
             let wasResuming = recorder.isResumingExistingMap
             activeManifest = savedManifest
             activeCleanedGeometry = cleaned
-            bakedNavMeshPolygons = bakedPolys
+            navMeshRegion = bakedRegion
             removedNoiseTriangles = cleaned.removedNoiseTriangles
             currentWorldFromMap = recorder.mapOriginTransform
             isRealScaleAligned = true
@@ -459,7 +452,7 @@ final class AppCoordinator {
             workspaceRenderer.installInspectedMap(
                 cleaned: cleaned,
                 manifest: savedManifest,
-                bakedNavMeshPolygons: bakedPolys,
+                navMeshRegion: bakedRegion,
                 headPoseInWorld: sensing.sampleDevicePose().pose
             )
             applyAllLayerVisibilityToRenderer()
@@ -493,7 +486,7 @@ final class AppCoordinator {
         matchedRelocalizeAnchorID = nil
         matchedWorldAnchorCount = 0
         nearestRelocalizeAnchorDistance = nil
-        bakedNavMeshPolygons = nil
+        navMeshRegion = nil
         navMeshHealthReport = nil
         statusMessage = "正在加载已保存的 3D 语义地图..."
 
@@ -516,26 +509,18 @@ final class AppCoordinator {
                 try? await sensing.start(includeSceneReconstruction: false)
             }
 
-            var bakedPolys: (vertices: [SIMD3<Float>], polygonIndices: [[Int]])?
-            if let resource = try? await navEngine.bake(from: cleaned, attachTo: nil) {
-                bakedPolys = (resource.vertices, resource.polygonIndices)
-                navMeshPolygonCount = resource.polygonIndices.count
-                navMeshBakeMs = navEngine.lastBakeDurationMs
-            } else {
-                navMeshPolygonCount = 0
-                navMeshBakeMs = 0
-            }
+            let bakedRegion = await bakeNavMeshRegion(from: cleaned, trajectory: loaded.manifest.walkedTrajectory, mapID: loaded.manifest.mapID)
 
             activeManifest = loaded.manifest
             activeCleanedGeometry = cleaned
-            bakedNavMeshPolygons = bakedPolys
+            navMeshRegion = bakedRegion
             removedNoiseTriangles = cleaned.removedNoiseTriangles
             refreshNavMeshHealthReport()
 
             workspaceRenderer.installInspectedMap(
                 cleaned: cleaned,
                 manifest: loaded.manifest,
-                bakedNavMeshPolygons: bakedPolys,
+                navMeshRegion: bakedRegion,
                 headPoseInWorld: sensing.sampleDevicePose().pose
             )
             applyAllLayerVisibilityToRenderer()
@@ -886,15 +871,49 @@ final class AppCoordinator {
             navMeshHealthReport = nil
             return
         }
-        guard let polys = bakedNavMeshPolygons else {
+        guard let navMeshRegion else {
             navMeshHealthReport = connectivityAnalyzer.analyze(vertices: [], polygonIndices: [], pois: manifest.pois)
             return
         }
-        navMeshHealthReport = connectivityAnalyzer.analyze(
-            vertices: polys.vertices,
-            polygonIndices: polys.polygonIndices,
-            pois: manifest.pois
+        navMeshHealthReport = connectivityAnalyzer.analyze(region: navMeshRegion, pois: manifest.pois)
+    }
+
+    /// Bakes the NavMesh for `cleaned` and classifies its islands (main floor / cut-off floor /
+    /// furniture tops). The engine keeps the region so every path snaps onto the main floor.
+    private func bakeNavMeshRegion(
+        from cleaned: CleanedBuildingGeometry,
+        trajectory: [WalkedTrajectoryPoint],
+        mapID: UUID
+    ) async -> NavMeshWalkableRegion? {
+        guard let resource = try? await navEngine.bake(from: cleaned, attachTo: nil) else {
+            navMeshPolygonCount = 0
+            navMeshBakeMs = 0
+            navEngine.setWalkableRegion(nil)
+            return nil
+        }
+        navMeshPolygonCount = resource.polygonIndices.count
+        navMeshBakeMs = navEngine.lastBakeDurationMs
+
+        let vertices = resource.vertices
+        let polygonIndices = resource.polygonIndices
+        let floorElevations = cleaned.floors.map(\.baseElevationY)
+        let walked = trajectory.map(\.positionInMap)
+        let region = await Task.detached(priority: .userInitiated) {
+            NavMeshWalkableRegion(
+                vertices: vertices,
+                polygonIndices: polygonIndices,
+                floorElevations: floorElevations,
+                trajectory: walked
+            )
+        }.value
+        navEngine.setWalkableRegion(region)
+        NavMeshDebugExporter.export(
+            region: region,
+            mapID: mapID,
+            floorElevations: floorElevations,
+            bakeMilliseconds: navMeshBakeMs
         )
+        return region
     }
 
     private func syncScanStats() {

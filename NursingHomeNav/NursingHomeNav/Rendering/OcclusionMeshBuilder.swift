@@ -17,9 +17,34 @@ enum OcclusionMeshBuilder {
         return entity
     }
 
+    /// NavMesh preview: main floor island in green, floor islands cut off from it (pinched or unscanned
+    /// doorways) in orange. Furniture-top islands are not drawn — they are never used for navigation.
+    static func makeNavMeshPreviewEntity(region: NavMeshWalkableRegion) -> Entity? {
+        let root = Entity()
+        root.name = "NavMeshPreview"
+        if let main = try? makeNavMeshDebugEntity(
+            vertices: region.vertices,
+            polygonIndices: region.polygonIndices(of: [.main])
+        ) {
+            root.addChild(main)
+        }
+        if let cutOff = try? makeNavMeshDebugEntity(
+            vertices: region.vertices,
+            polygonIndices: region.polygonIndices(of: [.disconnectedFloor]),
+            color: UIColor(red: 1.0, green: 0.55, blue: 0.10, alpha: 0.45),
+            opacity: 0.38
+        ) {
+            cutOff.name = "NavMeshDisconnectedFloor"
+            root.addChild(cutOff)
+        }
+        return root.children.isEmpty ? nil : root
+    }
+
     static func makeNavMeshDebugEntity(
         vertices: [SIMD3<Float>],
-        polygonIndices: [[Int]]
+        polygonIndices: [[Int]],
+        color: UIColor = UIColor(red: 0.15, green: 0.90, blue: 0.45, alpha: 0.35),
+        opacity: Float = 0.28
     ) throws -> ModelEntity? {
         guard !vertices.isEmpty, !polygonIndices.isEmpty else { return nil }
 
@@ -52,8 +77,8 @@ enum OcclusionMeshBuilder {
         descriptor.primitives = .triangles(indices)
 
         let mesh = try MeshResource.generate(from: [descriptor])
-        var material = UnlitMaterial(color: UIColor(red: 0.15, green: 0.90, blue: 0.45, alpha: 0.35))
-        material.blending = .transparent(opacity: .init(floatLiteral: 0.28))
+        var material = UnlitMaterial(color: color)
+        material.blending = .transparent(opacity: .init(floatLiteral: opacity))
         material.faceCulling = .none
 
         let entity = ModelEntity(mesh: mesh, materials: [material])

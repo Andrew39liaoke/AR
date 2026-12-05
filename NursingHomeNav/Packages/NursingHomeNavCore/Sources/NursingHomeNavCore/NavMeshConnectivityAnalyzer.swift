@@ -54,74 +54,21 @@ public struct NavMeshConnectivityAnalyzer: Sendable {
         self.maxPOISnapVerticalMeters = maxPOISnapVerticalMeters
     }
 
-    private struct QuantPoint: Hashable, Comparable {
-        let x: Int
-        let y: Int
-        let z: Int
-
-        init(_ p: SIMD3<Float>, scale: Float) {
-            self.x = Int(Foundation.round(p.x * scale))
-            self.y = Int(Foundation.round(p.y * scale))
-            self.z = Int(Foundation.round(p.z * scale))
-        }
-
-        static func < (lhs: QuantPoint, rhs: QuantPoint) -> Bool {
-            if lhs.x != rhs.x { return lhs.x < rhs.x }
-            if lhs.y != rhs.y { return lhs.y < rhs.y }
-            return lhs.z < rhs.z
-        }
-    }
-
-    private struct UndirectedEdgeKey: Hashable {
-        let a: QuantPoint
-        let b: QuantPoint
-
-        init(_ p0: QuantPoint, _ p1: QuantPoint) {
-            if p0 <= p1 {
-                self.a = p0
-                self.b = p1
-            } else {
-                self.a = p1
-                self.b = p0
-            }
-        }
-    }
-
-    private struct PolygonInfo {
-        let vertices: [SIMD3<Float>]
-        let centroid: SIMD3<Float>
-        let area: Float
-    }
-
     public func analyze(
         vertices: [SIMD3<Float>],
         polygonIndices: [[Int]],
         pois: [NamedPOI]
     ) -> NavMeshHealthReport {
-        var polys: [PolygonInfo] = []
-        polys.reserveCapacity(polygonIndices.count)
+        analyze(
+            region: NavMeshWalkableRegion(vertices: vertices, polygonIndices: polygonIndices, edgeQuantizeScale: edgeQuantizeScale),
+            pois: pois
+        )
+    }
 
-        for poly in polygonIndices {
-            guard poly.count >= 3 else { continue }
-            var pts: [SIMD3<Float>] = []
-            pts.reserveCapacity(poly.count)
-            for idx in poly where vertices.indices.contains(idx) {
-                let v = vertices[idx]
-                if v.isAllFinite {
-                    pts.append(v)
-                }
-            }
-            guard pts.count >= 3 else { continue }
-
-            let centroid = pts.reduce(SIMD3<Float>.zero, +) / Float(pts.count)
-            var area: Float = 0
-            for i in 1..<(pts.count - 1) {
-                area += simd_length(simd_cross(pts[i] - pts[0], pts[i + 1] - pts[0])) * 0.5
-            }
-            polys.append(PolygonInfo(vertices: pts, centroid: centroid, area: max(1e-4, area)))
-        }
-
-        guard !polys.isEmpty else {
+    /// Health report on a classified region: furniture-top islands are ignored, POIs only snap to
+    /// floor-level islands, and the walked-trajectory island is the reference when available.
+    public func analyze(region: NavMeshWalkableRegion, pois: [NamedPOI]) -> NavMeshHealthReport {
+        guard !region.polygons.isEmpty else {
             return NavMeshHealthReport(
                 polygonCount: 0,
                 islandCount: 0,
@@ -135,73 +82,23 @@ public struct NavMeshConnectivityAnalyzer: Sendable {
             )
         }
 
-        let n = polys.count
-        var parent = Array(0..<n)
-        func find(_ x: Int) -> Int {
-            var r = x
-            while parent[r] != r {
-                parent[r] = parent[parent[r]]
-                r = parent[r]
-            }
-            return r
-        }
-        func union(_ a: Int, _ b: Int) {
-            let ra = find(a)
-            let rb = find(b)
-            if ra != rb { parent[rb] = ra }
-        }
-
-        // Connect adjacent NavMesh polygons by shared boundary edges (4cm quantized).
-        var edgeOwner: [UndirectedEdgeKey: Int] = [:]
-        edgeOwner.reserveCapacity(n * 3)
-        for polyIdx in 0..<n {
-            let pts = polys[polyIdx].vertices
-            let count = pts.count
-            for i in 0..<count {
-                let qa = QuantPoint(pts[i], scale: edgeQuantizeScale)
-                let qb = QuantPoint(pts[(i + 1) % count], scale: edgeQuantizeScale)
-                guard qa != qb else { continue }
-                let edge = UndirectedEdgeKey(qa, qb)
-                if let other = edgeOwner[edge] {
-                    union(polyIdx, other)
-                } else {
-                    edgeOwner[edge] = polyIdx
-                }
-            }
-        }
-
-        var islandArea: [Int: Float] = [:]
-        var totalArea: Float = 0
-        for i in 0..<n {
-            let root = find(i)
-            islandArea[root, default: 0] += polys[i].area
-            totalArea += polys[i].area
-        }
-
-        let islandCount = islandArea.count
-        let largestEntry = islandArea.max { $0.value < $1.value }
-        let largestRoot = largestEntry?.key ?? find(0)
-        let coverageRatio: Float = totalArea > 1e-4 ? ((largestEntry?.value ?? 0) / totalArea) : 0
+        let n = region.polygons.count
+        let floorIslands = region.islands.filter { $0.kind != .elevated }
+        let islandCount = floorIslands.count
+        let coverageRatio = region.mainCoverageRatio
         let coveragePct = Int(Foundation.round(coverageRatio * 100.0))
 
-        // Map each POI to its nearest NavMesh polygon within snap tolerance.
+        // Map each POI to the nearest floor-level island within snap tolerance.
         var poiIslandByIndex: [Int: Int] = [:]
         var offMeshPOINames: [String] = []
-
         for (poiIdx, poi) in pois.enumerated() {
-            var bestPoly: Int?
-            var bestHorizDist = Float.greatestFiniteMagnitude
-            for (polyIdx, poly) in polys.enumerated() {
-                let dy = abs(poly.centroid.y - poi.positionInMap.y)
-                guard dy <= maxPOISnapVerticalMeters else { continue }
-                let dist = minHorizontalDistance(from: poi.positionInMap, to: poly)
-                if dist < bestHorizDist {
-                    bestHorizDist = dist
-                    bestPoly = polyIdx
-                }
-            }
-            if let bestPoly, bestHorizDist <= maxPOISnapHorizontalMeters {
-                poiIslandByIndex[poiIdx] = find(bestPoly)
+            if let snap = region.nearestPoint(
+                to: poi.positionInMap,
+                kinds: [.main, .disconnectedFloor],
+                maxHorizontalDistance: maxPOISnapHorizontalMeters,
+                maxVerticalDistance: maxPOISnapVerticalMeters
+            ) {
+                poiIslandByIndex[poiIdx] = snap.island
             } else {
                 offMeshPOINames.append(poi.name)
             }
@@ -225,15 +122,21 @@ public struct NavMeshConnectivityAnalyzer: Sendable {
             )
         }
 
-        // Choose the primary island (most POIs; tie-broken by largest NavMesh area).
-        var poisPerIsland: [Int: Int] = [:]
-        for root in poiIslandByIndex.values {
-            poisPerIsland[root, default: 0] += 1
+        // Primary island: the one the walked trajectory lies on; without a trajectory, the island with
+        // the most POIs (tie-broken by area).
+        let primaryPOIIsland: Int?
+        if region.isMainSupportedByTrajectory {
+            primaryPOIIsland = region.mainIslandID
+        } else {
+            var poisPerIsland: [Int: Int] = [:]
+            for island in poiIslandByIndex.values {
+                poisPerIsland[island, default: 0] += 1
+            }
+            primaryPOIIsland = poisPerIsland.max { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value < rhs.value }
+                return region.islands[lhs.key].area < region.islands[rhs.key].area
+            }?.key ?? region.mainIslandID
         }
-        let primaryPOIIsland = poisPerIsland.max { lhs, rhs in
-            if lhs.value != rhs.value { return lhs.value < rhs.value }
-            return (islandArea[lhs.key] ?? 0) < (islandArea[rhs.key] ?? 0)
-        }?.key ?? largestRoot
 
         var connectedPOICount = 0
         var unreachablePOINames: [String] = []
@@ -251,8 +154,11 @@ public struct NavMeshConnectivityAnalyzer: Sendable {
         if pois.count == 1 {
             if allConnected {
                 summaryText = "1 个 POI 已落在可通行区（主连通域 \(coveragePct)%）；再跨房标 1 个 POI 可检验门洞连通"
+            } else if let name = offMeshPOINames.first {
+                summaryText = "POI「\(name)」偏离可通行地面，建议去附近地面补扫"
             } else {
-                summaryText = "POI「\(offMeshPOINames[0])」偏离可通行地面，建议去附近地面补扫"
+                // With a walked trajectory a single POI can sit on a floor island cut off from the main area.
+                summaryText = "POI「\(unreachablePOINames.first ?? "")」所在区域与主通道不连通，建议去门洞补扫"
             }
         } else if allConnected {
             summaryText = "全部 \(pois.count) 个 POI 门洞连通 ✓（主连通域 \(coveragePct)%）"
@@ -272,47 +178,5 @@ public struct NavMeshConnectivityAnalyzer: Sendable {
             isHealthy: allConnected && coverageRatio >= 0.50,
             summaryText: summaryText
         )
-    }
-
-    private func minHorizontalDistance(from point: SIMD3<Float>, to poly: PolygonInfo) -> Float {
-        // First check if point is inside the polygon's XZ projection (distance = 0).
-        if pointInPolygonXZ(point: point, vertices: poly.vertices) {
-            return 0
-        }
-        var best = point.horizontalDistance(to: poly.centroid)
-        let count = poly.vertices.count
-        for i in 0..<count {
-            let a = poly.vertices[i]
-            let b = poly.vertices[(i + 1) % count]
-            best = min(best, horizontalDistanceToSegment(point: point, a: a, b: b))
-        }
-        return best
-    }
-
-    private func pointInPolygonXZ(point p: SIMD3<Float>, vertices: [SIMD3<Float>]) -> Bool {
-        let count = vertices.count
-        guard count >= 3 else { return false }
-        var inside = false
-        var j = count - 1
-        for i in 0..<count {
-            let xi = vertices[i].x, zi = vertices[i].z
-            let xj = vertices[j].x, zj = vertices[j].z
-            let intersects = ((zi > p.z) != (zj > p.z)) &&
-                (p.x < (xj - xi) * (p.z - zi) / ((zj - zi) + (zj == zi ? 1e-6 : 0)) + xi)
-            if intersects { inside.toggle() }
-            j = i
-        }
-        return inside
-    }
-
-    private func horizontalDistanceToSegment(point p: SIMD3<Float>, a: SIMD3<Float>, b: SIMD3<Float>) -> Float {
-        let px = p.x - a.x
-        let pz = p.z - a.z
-        let vx = b.x - a.x
-        let vz = b.z - a.z
-        let lenSq = vx * vx + vz * vz
-        if lenSq < 1e-6 { return hypot(px, pz) }
-        let t = simd_clamp((px * vx + pz * vz) / lenSq, 0, 1)
-        return hypot(px - vx * t, pz - vz * t)
     }
 }

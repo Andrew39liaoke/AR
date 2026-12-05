@@ -3,7 +3,7 @@ import NursingHomeNavCore
 import simd
 
 // Usage:
-//   swift run --package-path Tools/MapBench map-bench <mapDir> [outDir] [--inherited-from <oldManifest.json>] [--write-deduped]
+//   swift run --package-path Tools/MapBench map-bench <mapDir> [outDir] [--inherited-from <oldManifest.json>] [--write-deduped] [--dump-nav <file>]
 // <mapDir> is a copied `SavedMaps/<UUID>` folder. Writes `<outDir>/<UUID>_bench.usdz` and
 // `<outDir>/<UUID>_metrics.json`, and prints a human-readable report.
 // `--inherited-from` replays the resume-scan de-duplication: chunks listed in that older manifest are
@@ -26,6 +26,7 @@ struct GridKey: Hashable {
 var positional: [String] = []
 var inheritedManifestPath: String?
 var writeDeduped = false
+var dumpNavPath: String?
 var argIndex = 1
 while argIndex < CommandLine.arguments.count {
     let arg = CommandLine.arguments[argIndex]
@@ -35,6 +36,9 @@ while argIndex < CommandLine.arguments.count {
         inheritedManifestPath = argIndex < CommandLine.arguments.count ? CommandLine.arguments[argIndex] : nil
     case "--write-deduped":
         writeDeduped = true
+    case "--dump-nav":
+        argIndex += 1
+        dumpNavPath = argIndex < CommandLine.arguments.count ? CommandLine.arguments[argIndex] : nil
     default:
         positional.append(arg)
     }
@@ -124,6 +128,16 @@ for k in scanned {
 
 // Upward NavMesh input area outside the scanned footprint (phantom walkable floor).
 let nav = cleaned.navMeshBuffers
+if let dumpNavPath {
+    // Raw NavMesh input: UInt32 vertexCount, UInt32 indexCount, Float32 xyz..., UInt32 indices...
+    var data = Data()
+    func put<T>(_ v: T) { withUnsafeBytes(of: v) { data.append(contentsOf: $0) } }
+    put(UInt32(nav.vertices.count)); put(UInt32(nav.triangleIndices.count))
+    for v in nav.vertices { put(v.x); put(v.y); put(v.z) }
+    for i in nav.triangleIndices { put(i) }
+    try data.write(to: URL(fileURLWithPath: dumpNavPath))
+    print("nav input dumped -> \(dumpNavPath)")
+}
 var navUpwardArea: Float = 0
 var navOutsideArea: Float = 0
 for t in 0..<nav.triangleCount {
@@ -210,6 +224,7 @@ let metrics: [String: Any] = [
     "floors": cleaned.floors.map { ["label": $0.label, "baseY": $0.baseElevationY, "area": $0.estimatedArea] },
     "rejectedFloorClusters": cleaned.rejectedFloorClusters,
     "planeHoleFillArea": cleaned.planeHoleFillArea,
+    "widenedDoorwaySegments": cleaned.widenedDoorwaySegments,
     "unusedPlaneRectangleArea": cleaned.discardedPlaneOverreachArea,
     "navTriangles": nav.triangleCount,
     "navUpwardArea": navUpwardArea,
@@ -234,6 +249,7 @@ print("== \(manifest.displayName) ==")
 print("raw: \(chunks.count) chunks, \(rawTriangles) tris, \(loaded.planes.count) planes, \(trajectory.count) trajectory pts; clean \(Int(cleanMs)) ms")
 print("floors: " + cleaned.floors.map { String(format: "%@ y=%.3f area=%.0fm²", $0.label, $0.baseElevationY, $0.estimatedArea) }.joined(separator: ", ")
       + "  (rejected spurious clusters: \(cleaned.rejectedFloorClusters))")
+print("widened doorway segments: \(cleaned.widenedDoorwaySegments)")
 print(String(format: "plane hole fill: %.1f m²   unused plane-rectangle area: %.0f m²", cleaned.planeHoleFillArea, cleaned.discardedPlaneOverreachArea))
 print(String(format: "nav: %d tris, upward %.0f m², upward OUTSIDE scanned footprint %.1f m²", nav.triangleCount, navUpwardArea, navOutsideArea))
 print("visual: \(cleaned.optimizedVisualTriangleCount) tris \(layerStats); steep floor tris: \(steepFloorTris)/\(visualFloorTris)")

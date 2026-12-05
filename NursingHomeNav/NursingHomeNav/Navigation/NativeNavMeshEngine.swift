@@ -53,6 +53,9 @@ final class NativeNavMeshEngine: PathfindingEngineProtocol {
     private(set) var lastBakeDurationMs: Double = 0
     private(set) var lastPathfindDurationMs: Double = 0
     private(set) var bakedPolygonCount: Int = 0
+    /// Island classification of the current bake. When set, every path is computed between points
+    /// snapped onto the main floor island, so RealityKit never anchors a route on a table top.
+    private(set) var walkableRegion: NavMeshWalkableRegion?
 
     private let agentEntity = Entity()
     private var controllerBox: ControllerBox?
@@ -83,6 +86,7 @@ final class NativeNavMeshEngine: PathfindingEngineProtocol {
         )
         lastBakeDurationMs = Date().timeIntervalSince(startTime) * 1000.0
         self.navMeshResource = resource
+        self.walkableRegion = nil // stale until the caller classifies the new bake
         self.bakedPolygonCount = resource.polygonIndices.count
 
         if let buildingRoot {
@@ -101,6 +105,7 @@ final class NativeNavMeshEngine: PathfindingEngineProtocol {
         controllerBox = nil
         isPathfindInFlight = false
         navMeshResource = nil
+        walkableRegion = nil
         bakedPolygonCount = 0
         buildingRoot.components.remove(NavigationMeshComponent.self)
         agentEntity.removeFromParent()
@@ -111,8 +116,22 @@ final class NativeNavMeshEngine: PathfindingEngineProtocol {
         return (navMeshResource.vertices, navMeshResource.polygonIndices)
     }
 
+    func setWalkableRegion(_ region: NavMeshWalkableRegion?) {
+        walkableRegion = region
+    }
+
     func computePath(from start: SIMD3<Float>, to goal: SIMD3<Float>) async -> [SIMD3<Float>]? {
         guard let box = controllerBox, !isPathfindInFlight else { return nil }
+        var start = start
+        var goal = goal
+        if let walkableRegion {
+            // Off the main floor (e.g. only a bench top is nearby) there is no valid route: fail
+            // instead of letting RealityKit snap onto a disconnected island.
+            guard let s = walkableRegion.snapForNavigation(start, maxHorizontalDistance: 2.0, maxVerticalDistance: 1.0),
+                  let g = walkableRegion.snapForNavigation(goal) else { return nil }
+            start = s
+            goal = g
+        }
         isPathfindInFlight = true
         defer { isPathfindInFlight = false }
 
