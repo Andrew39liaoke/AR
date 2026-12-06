@@ -59,7 +59,18 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
                 let tag = m.turnKind.map { "T(\($0.rawValue))" } ?? (m.role == .afterTurn ? "after" : (m.role == .beforeTurn ? "before" : (m.role == .straight ? "S" : "step")))
                 return String(format: "%@@%.1f", tag, m.distanceFromStart)
             }.joined(separator: " "))
-            markerRows = markers.map { ["x": $0.position.x, "z": $0.position.z, "turn": $0.turnKind != nil, "after": $0.role == .afterTurn] }
+            markerRows = markers.map { m -> [String: Any] in
+                let role: String
+                switch m.role {
+                case .turn(let kind): role = "turn:\(kind.rawValue)"
+                case .beforeTurn: role = "beforeTurn"
+                case .afterTurn: role = "afterTurn"
+                case .beforeStep: role = "beforeStep"
+                case .straight: role = "straight"
+                }
+                return ["x": m.position.x, "z": m.position.z, "turn": m.turnKind != nil, "after": m.role == .afterTurn,
+                        "role": role, "distance": m.distanceFromStart]
+            }
         }
         routes.append([
             "start": [start.x, start.z], "goal": [goal.x, goal.z],

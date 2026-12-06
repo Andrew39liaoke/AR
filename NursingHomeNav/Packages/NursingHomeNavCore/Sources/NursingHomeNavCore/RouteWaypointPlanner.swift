@@ -83,8 +83,12 @@ public struct RouteWaypointPlanner: Sendable {
         guard total > 0.1 else { return [] }
         let lastAllowed = total - endClearance
         let sorted = maneuvers.sorted { $0.distanceFromStart < $1.distanceFromStart }
-        // A kink right at the start comes from snapping the user onto the walkable area, not a real turn.
-        let turns = sorted.filter { $0.kind.isTurn && $0.distanceFromStart >= ignoreTurnsWithin }
+        // A kink right at the start comes from snapping the user onto the walkable area, not a real turn; one in
+        // the last half meter is the approach to the destination badge. Neither gets a sign, so neither may leave
+        // behind a "turn ahead" beacon pointing at nothing.
+        let turns = sorted.filter {
+            $0.kind.isTurn && $0.distanceFromStart >= ignoreTurnsWithin && $0.distanceFromStart < total - 0.5
+        }
 
         struct Candidate { var role: RouteMarker.Role; var distance: Float; var visibleUntil: Float }
         var candidates: [Candidate] = []

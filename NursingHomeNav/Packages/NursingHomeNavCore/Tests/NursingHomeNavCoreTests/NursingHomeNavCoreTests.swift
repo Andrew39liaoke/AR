@@ -1456,6 +1456,15 @@ struct RouteWaypointPlannerTests {
         #expect(markers.filter { $0.turnKind != nil }[1].distanceFromStart > 5)
     }
 
+    @Test("A kink right before the destination gets no sign and leaves no 'turn ahead' beacon")
+    func noOrphanBeforeTurnAtDestination() {
+        // 12 m straight, then a 0.3 m dog-leg into the destination (device route 12-06: slightLeft@42.4 of 42.5 m).
+        let (route, markers) = Self.plan([SIMD3(0, 0, 0), SIMD3(0, 0, -12), SIMD3(-0.3, 0, -12.3)])
+        #expect(markers.allSatisfy { $0.turnKind == nil })
+        #expect(!markers.contains { $0.role == .beforeTurn })
+        Self.expectGaps(markers, total: route.totalLength - 1.5)
+    }
+
     private static func expectGaps(_ markers: [RouteMarker], total: Float) {
         let stops = [Float(0)] + markers.map(\.distanceFromStart) + [total]
         for (a, b) in zip(stops, stops.dropFirst()) {

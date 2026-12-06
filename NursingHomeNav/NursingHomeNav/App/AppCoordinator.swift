@@ -1245,16 +1245,21 @@ final class AppCoordinator {
                             savedNodes: savedNodes,
                             currentAnchorID: self.matchedRelocalizeAnchorID
                         ) {
-                            self.matchedRelocalizeAnchorID = match.anchorID
-                            self.nearestRelocalizeAnchorDistance = match.distanceToHead
-                            let blended = self.relocalizer.blendTransform(
-                                current: self.currentWorldFromMap,
-                                target: match.worldFromMap,
-                                alpha: 0.12
-                            )
-                            self.currentWorldFromMap = blended.transform
-                            self.recorder.updateAlignmentDuringResume(worldFromMap: blended.transform)
-                            self.workspaceRenderer.updateRealScaleTransform(blended.transform)
+                            // Same multi-anchor fit + floor check as 1:1 inspection, so newly scanned geometry
+                            // far from the nearest anchor is not registered with that one anchor's rotation error.
+                            let target = self.fittedWorldFromMap(match: match, headInWorld: pose.translation, nodes: savedNodes)
+                            if self.verticalCheck(target, headInWorld: pose.translation).isPlausible {
+                                self.matchedRelocalizeAnchorID = match.anchorID
+                                self.nearestRelocalizeAnchorDistance = match.distanceToHead
+                                let blended = self.relocalizer.blendTransform(
+                                    current: self.currentWorldFromMap,
+                                    target: target,
+                                    alpha: 0.12
+                                )
+                                self.currentWorldFromMap = blended.transform
+                                self.recorder.updateAlignmentDuringResume(worldFromMap: blended.transform)
+                                self.workspaceRenderer.updateRealScaleTransform(blended.transform)
+                            }
                         }
                     }
 
@@ -1525,7 +1530,7 @@ final class AppCoordinator {
 
         if phase == .relocalizingForResumeScan {
             Task { @MainActor [weak self] in
-                await self?.enterResumeScanning(mapID: manifest.mapID, worldFromMap: match.worldFromMap)
+                await self?.enterResumeScanning(mapID: manifest.mapID, worldFromMap: fitted)
             }
             return
         }
