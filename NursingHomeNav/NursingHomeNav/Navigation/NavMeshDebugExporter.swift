@@ -30,6 +30,42 @@ enum NavMeshDebugExporter {
         let islands: [Island]
     }
 
+    private struct RouteSnapshot: Encodable {
+        let mapID: String
+        let exportedAt: Date
+        let target: String
+        let start: [Float]
+        let goal: [Float]
+        let path: [[Float]]
+        /// Column-major 4x4 map → world transform at the time the route was computed.
+        let worldFromMap: [Float]
+    }
+
+    /// Writes the last computed route to `Documents/NavMeshDebug/<mapID>_route.json` (map coordinates),
+    /// so a route that looks wrong on the device can be checked against the NavMesh offline.
+    static func exportRoute(mapID: UUID, target: String, start: SIMD3<Float>, goal: SIMD3<Float>, path: [SIMD3<Float>], worldFromMap: simd_float4x4) {
+        let snapshot = RouteSnapshot(
+            mapID: mapID.uuidString,
+            exportedAt: Date(),
+            target: target,
+            start: [start.x, start.y, start.z],
+            goal: [goal.x, goal.y, goal.z],
+            path: path.map { [$0.x, $0.y, $0.z] },
+            worldFromMap: worldFromMap.flatColumnMajorArray
+        )
+        Task.detached(priority: .utility) {
+            do {
+                let dir = directory()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                try encoder.encode(snapshot).write(to: dir.appendingPathComponent("\(mapID.uuidString)_route.json"), options: .atomic)
+            } catch {
+                // Diagnostics only.
+            }
+        }
+    }
+
     static func directory() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("NavMeshDebug", isDirectory: true)

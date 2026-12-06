@@ -23,6 +23,55 @@ struct GridKey: Hashable {
     }
 }
 
+// Offline route check on a NavMesh exported from the device (Documents/NavMeshDebug/<mapID>.json):
+//   map-bench --route <navdbg.json> <out.json> <x,z> <x,z> [<x,z> ...]
+// Routes from the first point to each of the others with NavMeshPathfinder and writes them as JSON.
+if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
+    let args = Array(CommandLine.arguments.dropFirst(2))
+    let json = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[0]))) as! [String: Any]
+    let flat = (json["vertices"] as! [NSNumber]).map(\.floatValue)
+    let vertices = stride(from: 0, to: flat.count, by: 3).map { SIMD3(flat[$0], flat[$0 + 1], flat[$0 + 2]) }
+    let polygons = (json["polygons"] as! [[NSNumber]]).map { $0.map(\.intValue) }
+    let floors = (json["floorElevations"] as? [NSNumber])?.map(\.floatValue) ?? []
+    let region = NavMeshWalkableRegion(vertices: vertices, polygonIndices: polygons, floorElevations: floors)
+    let floorY = floors.first ?? 0
+    let points = args.dropFirst(2).map { s -> SIMD3<Float> in
+        let c = s.split(separator: ",").compactMap { Float($0) }
+        return SIMD3(c[0], floorY, c[1])
+    }
+    let finder = NavMeshPathfinder(region: region)
+    var routes: [[String: Any]] = []
+    for goal in points.dropFirst() {
+        let start = points[0]
+        let t0 = Date()
+        let path = finder.findPath(from: start, to: goal)
+        let ms = Date().timeIntervalSince(t0) * 1000
+        let length = path.map { p in zip(p, p.dropFirst()).reduce(Float(0)) { $0 + simd_distance($1.0, $1.1) } } ?? 0
+        print(String(format: "(%.1f, %.1f) -> (%.1f, %.1f): %@  %.1f m, %d pts, %.1f ms", start.x, start.z, goal.x, goal.z,
+                     path == nil ? "NO PATH" : "ok", length, path?.count ?? 0, ms))
+        var markerRows: [[String: Any]] = []
+        if let path {
+            let route = PathPostProcessor().process(rawPoints: path)
+            let maneuvers = RouteManeuverBuilder().maneuvers(for: route)
+            let markers = RouteWaypointPlanner().markers(for: route, maneuvers: maneuvers)
+            print("   turns: " + maneuvers.map { String(format: "%@@%.1f", $0.kind.rawValue, $0.distanceFromStart) }.joined(separator: " "))
+            print("   markers: " + markers.map { m -> String in
+                let tag = m.turnKind.map { "T(\($0.rawValue))" } ?? (m.role == .afterTurn ? "after" : (m.role == .beforeTurn ? "before" : (m.role == .straight ? "S" : "step")))
+                return String(format: "%@@%.1f", tag, m.distanceFromStart)
+            }.joined(separator: " "))
+            markerRows = markers.map { ["x": $0.position.x, "z": $0.position.z, "turn": $0.turnKind != nil, "after": $0.role == .afterTurn] }
+        }
+        routes.append([
+            "start": [start.x, start.z], "goal": [goal.x, goal.z],
+            "path": (path ?? []).map { [$0.x, $0.y, $0.z] },
+            "markers": markerRows
+        ])
+    }
+    let out = try JSONSerialization.data(withJSONObject: ["routes": routes], options: [.prettyPrinted])
+    try out.write(to: URL(fileURLWithPath: args[1]))
+    exit(0)
+}
+
 var positional: [String] = []
 var inheritedManifestPath: String?
 var writeDeduped = false

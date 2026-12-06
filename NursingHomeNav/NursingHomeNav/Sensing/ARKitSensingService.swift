@@ -50,7 +50,8 @@ final class ARKitSensingService {
     private var planeDetection: PlaneDetectionProvider?
     private var roomTracking: RoomTrackingProvider?
     private var tasks: [Task<Void, Never>] = []
-    private var generation = 0
+    /// Bumped on every start / stop: world coordinates are only comparable within one generation.
+    private(set) var generation = 0
 
     // Mesh update throttling with a trailing flush: an update that arrives < 0.25s after the previous
     // processed one is parked here and decoded shortly after, so the FINAL geometry of every MeshAnchor

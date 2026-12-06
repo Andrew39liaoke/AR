@@ -13,6 +13,8 @@
 		F10000000000000000000104 /* BuildingMapRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000104 /* BuildingMapRecorder.swift */; };
 		F10000000000000000000105 /* NativeNavMeshEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000105 /* NativeNavMeshEngine.swift */; };
 		F10000000000000000000199 /* NavMeshDebugExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000199 /* NavMeshDebugExporter.swift */; };
+		F1000000000000000000019A /* NavigationVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000019A /* NavigationVoice.swift */; };
+		F1000000000000000000019B /* NavigationGuideRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000019B /* NavigationGuideRenderer.swift */; };
 		F10000000000000000000106 /* VisualAssetProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000106 /* VisualAssetProtocol.swift */; };
 		F10000000000000000000107 /* DefaultPlaceholderVisualAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */; };
 		F10000000000000000000108 /* OcclusionMeshBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000108 /* OcclusionMeshBuilder.swift */; };
@@ -24,6 +26,12 @@
 		F10000000000000000000115 /* FloatingScanHUDView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000115 /* FloatingScanHUDView.swift */; };
 		F10000000000000000000201 /* NursingHomeNavCore in Frameworks */ = {isa = PBXBuildFile; productRef = F70000000000000000000001 /* NursingHomeNavCore */; };
 		F10000000000000000000202 /* RealityKitContent in Frameworks */ = {isa = PBXBuildFile; productRef = F70000000000000000000002 /* RealityKitContent */; };
+		F100000000000000000001A0 /* ArrowStraight.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A0 /* ArrowStraight.usdz */; };
+		F100000000000000000001A1 /* ArrowTurnLeft.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A1 /* ArrowTurnLeft.usdz */; };
+		F100000000000000000001A2 /* ArrowTurnRight.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A2 /* ArrowTurnRight.usdz */; };
+		F100000000000000000001A3 /* ArrowStairChevron.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A3 /* ArrowStairChevron.usdz */; };
+		F100000000000000000001A4 /* MarkerWaypoint.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A4 /* MarkerWaypoint.usdz */; };
+		F100000000000000000001A5 /* MarkerDestination.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A5 /* MarkerDestination.usdz */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -35,6 +43,8 @@
 		F20000000000000000000104 /* BuildingMapRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildingMapRecorder.swift; sourceTree = "<group>"; };
 		F20000000000000000000105 /* NativeNavMeshEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeNavMeshEngine.swift; sourceTree = "<group>"; };
 		F20000000000000000000199 /* NavMeshDebugExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavMeshDebugExporter.swift; sourceTree = "<group>"; };
+		F2000000000000000000019A /* NavigationVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationVoice.swift; sourceTree = "<group>"; };
+		F2000000000000000000019B /* NavigationGuideRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationGuideRenderer.swift; sourceTree = "<group>"; };
 		F20000000000000000000106 /* VisualAssetProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualAssetProtocol.swift; sourceTree = "<group>"; };
 		F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DefaultPlaceholderVisualAssets.swift; sourceTree = "<group>"; };
 		F20000000000000000000108 /* OcclusionMeshBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OcclusionMeshBuilder.swift; sourceTree = "<group>"; };
@@ -45,6 +55,12 @@
 		F20000000000000000000113 /* SemanticMapEntityBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SemanticMapEntityBuilder.swift; sourceTree = "<group>"; };
 		F20000000000000000000114 /* MapWorkspaceRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MapWorkspaceRenderer.swift; sourceTree = "<group>"; };
 		F20000000000000000000115 /* FloatingScanHUDView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FloatingScanHUDView.swift; sourceTree = "<group>"; };
+		F200000000000000000001A0 /* ArrowStraight.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = ArrowStraight.usdz; sourceTree = "<group>"; };
+		F200000000000000000001A1 /* ArrowTurnLeft.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = ArrowTurnLeft.usdz; sourceTree = "<group>"; };
+		F200000000000000000001A2 /* ArrowTurnRight.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = ArrowTurnRight.usdz; sourceTree = "<group>"; };
+		F200000000000000000001A3 /* ArrowStairChevron.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = ArrowStairChevron.usdz; sourceTree = "<group>"; };
+		F200000000000000000001A4 /* MarkerWaypoint.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = MarkerWaypoint.usdz; sourceTree = "<group>"; };
+		F200000000000000000001A5 /* MarkerDestination.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = MarkerDestination.usdz; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -113,6 +129,7 @@
 			children = (
 				F20000000000000000000105 /* NativeNavMeshEngine.swift */,
 				F20000000000000000000199 /* NavMeshDebugExporter.swift */,
+				F2000000000000000000019A /* NavigationVoice.swift */,
 			);
 			path = Navigation;
 			sourceTree = "<group>";
@@ -123,6 +140,7 @@
 				F20000000000000000000106 /* VisualAssetProtocol.swift */,
 				F20000000000000000000108 /* OcclusionMeshBuilder.swift */,
 				F20000000000000000000109 /* NavigationPathRenderer.swift */,
+				F2000000000000000000019B /* NavigationGuideRenderer.swift */,
 				F20000000000000000000113 /* SemanticMapEntityBuilder.swift */,
 				F20000000000000000000114 /* MapWorkspaceRenderer.swift */,
 				F40000000000000000000015 /* CustomVisuals */,
@@ -142,6 +160,7 @@
 			isa = PBXGroup;
 			children = (
 				F40000000000000000000017 /* VisualAssets */,
+				F400000000000000000000A0 /* Wayfinding */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -170,6 +189,19 @@
 				F20000000000000000000001 /* NursingHomeNav.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		F400000000000000000000A0 /* Wayfinding */ = {
+			isa = PBXGroup;
+			children = (
+				F200000000000000000001A0 /* ArrowStraight.usdz */,
+				F200000000000000000001A1 /* ArrowTurnLeft.usdz */,
+				F200000000000000000001A2 /* ArrowTurnRight.usdz */,
+				F200000000000000000001A3 /* ArrowStairChevron.usdz */,
+				F200000000000000000001A4 /* MarkerWaypoint.usdz */,
+				F200000000000000000001A5 /* MarkerDestination.usdz */,
+			);
+			path = Wayfinding;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -239,6 +271,12 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F100000000000000000001A0 /* ArrowStraight.usdz in Resources */,
+				F100000000000000000001A1 /* ArrowTurnLeft.usdz in Resources */,
+				F100000000000000000001A2 /* ArrowTurnRight.usdz in Resources */,
+				F100000000000000000001A3 /* ArrowStairChevron.usdz in Resources */,
+				F100000000000000000001A4 /* MarkerWaypoint.usdz in Resources */,
+				F100000000000000000001A5 /* MarkerDestination.usdz in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -255,6 +293,8 @@
 				F10000000000000000000104 /* BuildingMapRecorder.swift in Sources */,
 				F10000000000000000000105 /* NativeNavMeshEngine.swift in Sources */,
 				F10000000000000000000199 /* NavMeshDebugExporter.swift in Sources */,
+				F1000000000000000000019A /* NavigationVoice.swift in Sources */,
+				F1000000000000000000019B /* NavigationGuideRenderer.swift in Sources */,
 				F10000000000000000000106 /* VisualAssetProtocol.swift in Sources */,
 				F10000000000000000000107 /* DefaultPlaceholderVisualAssets.swift in Sources */,
 				F10000000000000000000108 /* OcclusionMeshBuilder.swift in Sources */,

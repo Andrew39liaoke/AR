@@ -198,6 +198,42 @@ public struct BuildingMapStore: Sendable {
         return LoadedBuildingMap(manifest: manifest, chunks: chunks, planes: planes)
     }
 
+    /// Manifest only (POIs, anchors, trajectory) — no geometry decode. Used by navigation together with
+    /// the NavMesh cache, so starting navigation does not re-clean and re-bake the whole map.
+    public func loadManifest(mapID: UUID) throws -> BuildingMapManifest {
+        let manifestURL = mapDirectory(for: mapID).appendingPathComponent("manifest.json")
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
+            throw StoreError.mapNotFound(mapID)
+        }
+        return try Self.makeDecoder().decode(BuildingMapManifest.self, from: Data(contentsOf: manifestURL))
+    }
+
+    /// Identifies the geometry a NavMesh was baked from: changes when the map is (re)scanned or the
+    /// cleaning / baking pipeline version changes, but not when only POIs or the name are edited.
+    public func navMeshSourceKey(mapID: UUID, manifest: BuildingMapManifest) -> String {
+        let geometryURL = mapDirectory(for: mapID).appendingPathComponent("geometry.bin")
+        let attributes = try? FileManager.default.attributesOfItem(atPath: geometryURL.path)
+        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? -1
+        let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "v\(NavMeshCache.pipelineVersion)-\(size)-\(Int(modified))-\(manifest.chunkTable.count)-\(manifest.walkedTrajectory.count)"
+    }
+
+    public func saveNavMeshCache(_ cache: NavMeshCache, mapID: UUID) {
+        let url = mapDirectory(for: mapID).appendingPathComponent("navmesh-cache.json")
+        if let data = try? JSONEncoder().encode(cache) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    /// Cached NavMesh when it was baked from the current geometry, else `nil`.
+    public func loadNavMeshCache(mapID: UUID, sourceKey: String) -> NavMeshCache? {
+        let url = mapDirectory(for: mapID).appendingPathComponent("navmesh-cache.json")
+        guard let data = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(NavMeshCache.self, from: data),
+              cache.sourceKey == sourceKey else { return nil }
+        return cache
+    }
+
     /// Updates only `manifest.json` (POIs / display name) without rewriting `geometry.bin`.
     @discardableResult
     public func updateManifest(mapID: UUID, mutate: (inout BuildingMapManifest) -> Void) throws -> BuildingMapManifest {
@@ -240,5 +276,28 @@ public struct BuildingMapStore: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
+    }
+}
+
+
+/// Baked NavMesh polygons saved next to a map, so navigation can start without cleaning and baking.
+public struct NavMeshCache: Codable, Sendable {
+    /// Bump when MeshCleaner / bake settings change in a way that alters the NavMesh.
+    public static let pipelineVersion = 1
+
+    public let sourceKey: String
+    public let vertices: [Float]
+    public let polygons: [[Int]]
+    public let floorElevations: [Float]
+
+    public init(sourceKey: String, vertices: [SIMD3<Float>], polygons: [[Int]], floorElevations: [Float]) {
+        self.sourceKey = sourceKey
+        self.vertices = vertices.flatMap { [$0.x, $0.y, $0.z] }
+        self.polygons = polygons
+        self.floorElevations = floorElevations
+    }
+
+    public var vertexPositions: [SIMD3<Float>] {
+        stride(from: 0, to: vertices.count - 2, by: 3).map { SIMD3(vertices[$0], vertices[$0 + 1], vertices[$0 + 2]) }
     }
 }

@@ -22,6 +22,8 @@ struct ControlPanelView: View {
                 switch coordinator.phase {
                 case .library, .error:
                     librarySection
+                case _ where coordinator.mode == .navigation:
+                    navigationSection
                 case .scanning:
                     scanningSection
                 case .processing:
@@ -46,10 +48,10 @@ struct ControlPanelView: View {
     private var headerBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("NursingHomeNav · 空间建图工作台")
+                Text(coordinator.mode == .navigation ? "NursingHomeNav · 导航" : "NursingHomeNav · 建图与导航")
                     .font(.title2.bold())
                 Spacer()
-                Text(coordinator.phase.title)
+                Text(coordinator.displayPhaseTitle)
                     .font(.headline)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
@@ -150,7 +152,23 @@ struct ControlPanelView: View {
             }
             Spacer()
 
-            Button("3D 查看") {
+            Button {
+                coordinator.prepareNavigateSavedMapAction(mapID: item.mapID)
+                Task {
+                    if !coordinator.isImmersiveSpaceOpen {
+                        _ = await openImmersiveSpace(id: "NavigationSpace")
+                    } else {
+                        await coordinator.enterNavigation(mapID: item.mapID)
+                    }
+                }
+            } label: {
+                Label("开始导航", systemImage: "figure.walk")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.cyan)
+            .controlSize(.large)
+
+            Button {
                 coordinator.prepareOpenSavedMapAction(mapID: item.mapID)
                 Task {
                     if !coordinator.isImmersiveSpaceOpen {
@@ -159,8 +177,10 @@ struct ControlPanelView: View {
                         await coordinator.loadAndInspectSavedMap(mapID: item.mapID)
                     }
                 }
+            } label: {
+                Label("建图编辑", systemImage: "cube.transparent")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .tint(.teal)
             .controlSize(.large)
 
@@ -174,6 +194,113 @@ struct ControlPanelView: View {
         }
         .padding(16)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - Navigation Function
+
+    /// Navigation-only panel: no layers, no editing — just where you are and where to go.
+    private var navigationSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if let manifest = coordinator.activeManifest {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(manifest.displayName)
+                        .font(.title2.bold())
+                    Text(navigationLocationText)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+
+                if coordinator.navigationTargetID != nil {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if coordinator.navigationHasArrived {
+                            Label("已到达 \(coordinator.navigationTargetName ?? "")", systemImage: "checkmark.circle.fill")
+                                .font(.title.bold())
+                                .foregroundStyle(.green)
+                            Button("选择下一个目的地") { coordinator.stopNavigation() }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                                .controlSize(.large)
+                        } else {
+                            Text("前往 \(coordinator.navigationTargetName ?? "")")
+                                .font(.title3.bold())
+                            Text(coordinator.navigationInstruction)
+                                .font(.largeTitle.bold())
+                                .foregroundStyle(.cyan)
+                            if coordinator.navigationRemainingMeters > 0 {
+                                Text("剩余 \(max(1, Int(coordinator.navigationRemainingMeters.rounded()))) 米")
+                                    .font(.title3.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("结束导航", role: .destructive) { coordinator.stopNavigation() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.large)
+                        }
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("选择目的地")
+                            .font(.title3.bold())
+                        if manifest.pois.isEmpty {
+                            Text("这张地图还没有目的地。请回到地图库，点“建图编辑” → 切 1:1 实景 → 到各房间标注 POI。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(manifest.pois) { poi in
+                            let reachable = coordinator.isPOIReachable(poi)
+                            Button {
+                                Task { await coordinator.startNavigation(to: poi.id) }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: poi.category.systemImage)
+                                        .font(.title2)
+                                        .foregroundStyle(color(for: poi.category))
+                                        .frame(width: 32)
+                                    Text(poi.name)
+                                        .font(.title3.bold())
+                                    Spacer()
+                                    Text(reachable ? "出发" : "未连通")
+                                        .font(.headline)
+                                        .foregroundStyle(reachable ? .cyan : .orange)
+                                }
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.large)
+                            .disabled(!reachable || !coordinator.canStartNavigation)
+                        }
+                    }
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                }
+            } else {
+                ProgressView("正在加载地图...")
+                    .frame(maxWidth: .infinity)
+                    .padding(28)
+            }
+
+            Button("退出导航，返回地图库") {
+                coordinator.returnToLibrary()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+        }
+    }
+
+    private var navigationLocationText: String {
+        switch coordinator.phase {
+        case .processing: return "正在加载地图并生成可通行区域..."
+        case .relocalizingForRealScale: return "正在定位：请站在扫描过的区域，原地缓慢环视四周 2～5 秒。"
+        case .inspectingRealScale: return "已定位（识别 \(coordinator.matchedWorldAnchorCount) 个空间锚点）"
+        default: return coordinator.statusMessage
+        }
     }
 
     // MARK: - 2. Scanning Controls

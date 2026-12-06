@@ -1206,3 +1206,260 @@ extension MeshCleanerTests {
         #expect(glassWall.count == 2 * 20 * 22)
     }
 }
+
+extension NavMeshWalkableRegionTests {
+    @Test("User floor position snaps to the main floor even with the head right above a bench top")
+    func userFloorPositionIgnoresBenchTop() throws {
+        let region = Self.makeScene()
+        let open = try #require(region.userFloorPosition(headInMap: SIMD3(1.2, 1.55, 1.1)))
+        #expect(abs(open.y) < 1e-3 && simd_distance(open, SIMD3(1.2, 0, 1.1)) < 1e-3)
+        // Over the bench (top at 0.75 m): the feet go to the floor next to it, never onto the bench.
+        let bench = try #require(region.userFloorPosition(headInMap: SIMD3(3.2, 1.55, 3.0)))
+        #expect(abs(bench.y) < 1e-3)
+        // A wheelchair user's lower eye height still lands on the floor.
+        let seated = try #require(region.userFloorPosition(headInMap: SIMD3(1, 1.2, 1)))
+        #expect(abs(seated.y) < 1e-3)
+        #expect(region.userFloorPosition(headInMap: SIMD3(9, 1.55, 1)) == nil) // cut-off room
+    }
+}
+
+struct NavigationSessionTests {
+    private static let processor = PathPostProcessor()
+
+    /// 5 m north (−Z), then 4 m west (−X): one left turn at (0, 0, −5).
+    private static func lRoute() -> ProcessedRoute {
+        processor.process(rawPoints: [SIMD3(0, 0, 0), SIMD3(0, 0, -5), SIMD3(-4, 0, -5)])
+    }
+
+    private static func straightRoute(length: Float = 10) -> ProcessedRoute {
+        processor.process(rawPoints: [SIMD3(0, 0, 0), SIMD3(0, 0, -length)])
+    }
+
+    @Test("Finds a left turn, merges a corner split over several nodes, and finds a step mid-segment")
+    func buildsManeuvers() throws {
+        let builder = RouteManeuverBuilder()
+        let turns = builder.maneuvers(for: Self.lRoute())
+        #expect(turns.count == 1)
+        let turn = try #require(turns.first)
+        #expect(turn.kind == .turnLeft)
+        #expect(abs(turn.distanceFromStart - 5) < 1e-3)
+        #expect(simd_distance(turn.outgoingDirection, SIMD3(-1, 0, 0)) < 1e-3)
+
+        // The same 90° right turn cut into three small corners within 1 m → one maneuver.
+        let split = Self.processor.process(rawPoints: [
+            SIMD3(0, 0, 0), SIMD3(0, 0, -4.6), SIMD3(0.15, 0, -4.9), SIMD3(0.4, 0, -5), SIMD3(4, 0, -5)
+        ])
+        let splitTurns = builder.maneuvers(for: split)
+        #expect(splitTurns.map(\.kind) == [.turnRight])
+
+        // Gentle 20° bend is not announced.
+        let bend = Self.processor.process(rawPoints: [SIMD3(0, 0, 0), SIMD3(0, 0, -5), SIMD3(-1.8, 0, -10)])
+        #expect(builder.maneuvers(for: bend).isEmpty)
+
+        // An 18 cm step at z = −3 inside one straight segment, visible only through the floor sampler.
+        let steps = builder.maneuvers(for: Self.straightRoute(), floorHeight: { p -> Float? in p.z < -3 ? Float(0.18) : Float(0) })
+        #expect(steps.count == 1)
+        let step = try #require(steps.first)
+        #expect(step.kind == .stepUp)
+        #expect(abs(step.distanceFromStart - 3) < 0.2)
+    }
+
+    @Test("Progress along the route lowers the remaining distance and the instruction counts down to the turn")
+    func progressAndInstructions() {
+        let route = Self.lRoute()
+        var session = NavigationSession(targetID: UUID(), targetName: "活动室", route: route, maneuvers: RouteManeuverBuilder().maneuvers(for: route), now: 0)
+        let start = session.update(userFloorPosition: SIMD3(0, 0, -0.5), userForward: SIMD3(0, 0, -1), now: 0.1)
+        #expect(abs(start.remainingDistance - 8.5) < 0.05)
+        #expect(start.instruction == "5 米后左转" || start.instruction == "4 米后左转")
+        #expect(start.announcements.isEmpty)
+
+        let near = session.update(userFloorPosition: SIMD3(0, 0, -3), userForward: SIMD3(0, 0, -1), now: 1)
+        #expect(near.remainingDistance < start.remainingDistance)
+        #expect(near.instruction == "2 米后左转")
+        #expect(near.announcements == [.maneuver(.turnLeft)])
+        #expect(session.spokenText(for: .maneuver(.turnLeft)) == "前方左转")
+
+        // The prompt is spoken once only.
+        let again = session.update(userFloorPosition: SIMD3(0, 0, -3.2), userForward: SIMD3(0, 0, -1), now: 1.1)
+        #expect(again.announcements.isEmpty)
+
+        // After the turn, within 3 m of the goal.
+        let approach = session.update(userFloorPosition: SIMD3(-1.5, 0, -5), userForward: SIMD3(-1, 0, 0), now: 3)
+        #expect(approach.isApproaching)
+        #expect(approach.instruction == "目的地就在前方")
+        #expect(approach.announcements == [.approaching])
+    }
+
+    @Test("Reroutes only after 2 s off route and at most every 3 s; a failed attempt is rate-limited too")
+    func debouncedReroute() {
+        var session = NavigationSession(targetID: UUID(), targetName: "A", route: Self.straightRoute(), maneuvers: [], now: 0)
+        let off = SIMD3<Float>(1.6, 0, -4)
+        #expect(!session.update(userFloorPosition: off, now: 5.0).needsReroute)
+        #expect(!session.update(userFloorPosition: off, now: 6.5).needsReroute)
+        // Stepping back onto the route resets the timer.
+        #expect(!session.update(userFloorPosition: SIMD3(0.2, 0, -4), now: 6.8).needsReroute)
+        #expect(!session.update(userFloorPosition: off, now: 7.0).needsReroute)
+        #expect(!session.update(userFloorPosition: off, now: 8.5).needsReroute)
+        #expect(session.update(userFloorPosition: off, now: 9.1).needsReroute)
+
+        session.markRerouteAttempted(now: 9.1)
+        #expect(!session.update(userFloorPosition: off, now: 9.2).needsReroute)
+        #expect(!session.update(userFloorPosition: off, now: 11.5).needsReroute) // 2.3 s off route but < 3 s since attempt
+        #expect(session.update(userFloorPosition: off, now: 12.2).needsReroute)
+
+        let newRoute = Self.processor.process(rawPoints: [off, SIMD3(0, 0, -10)])
+        session.replaceRoute(newRoute, maneuvers: [], now: 12.3)
+        #expect(session.rerouteCount == 1)
+        #expect(!session.update(userFloorPosition: off, now: 12.4).needsReroute)
+    }
+
+    @Test("Arrival needs a 0.6 s dwell within 1 m; walking past the goal does not count")
+    func debouncedArrival() {
+        var session = NavigationSession(targetID: UUID(), targetName: "护士站", route: Self.straightRoute(length: 6), maneuvers: [], now: 0)
+        let goal = SIMD3<Float>(0, 0, -6)
+        #expect(!session.update(userFloorPosition: goal + SIMD3(0.5, 0, 0), now: 1.0).hasArrived)
+        // Leaves the arrival zone before the dwell completes.
+        #expect(!session.update(userFloorPosition: goal + SIMD3(0, 0, -1.6), now: 1.3).hasArrived)
+        #expect(!session.update(userFloorPosition: goal + SIMD3(0.5, 0, 0), now: 1.4).hasArrived)
+        let arrived = session.update(userFloorPosition: goal + SIMD3(0.5, 0, 0), now: 2.1)
+        #expect(arrived.hasArrived)
+        #expect(arrived.announcements == [.arrived])
+        #expect(arrived.instruction == "已到达 护士站")
+        #expect(session.spokenText(for: .arrived) == "已到达护士站")
+        // Arrival is final and announced once.
+        let after = session.update(userFloorPosition: SIMD3(0, 0, 0), now: 3)
+        #expect(after.hasArrived && after.announcements.isEmpty)
+    }
+
+    @Test("Facing away from the route asks the user to turn around, with hysteresis")
+    func turnAroundHint() {
+        var session = NavigationSession(targetID: UUID(), targetName: "A", route: Self.straightRoute(), maneuvers: [], now: 0)
+        let p = SIMD3<Float>(0, 0, -0.2)
+        let back = session.update(userFloorPosition: p, userForward: SIMD3(0.2, 0, 1), now: 0.1)
+        #expect(back.turnAroundHint != 0)
+        #expect(back.instruction.hasPrefix("请向"))
+        // 60° off: still inside the hysteresis band, keep the hint.
+        let partial = session.update(userFloorPosition: p, userForward: SIMD3(sin(Float.pi / 3), 0, -cos(Float.pi / 3)), now: 0.2)
+        #expect(partial.turnAroundHint != 0)
+        let aligned = session.update(userFloorPosition: p, userForward: SIMD3(0, 0, -1), now: 0.3)
+        #expect(aligned.turnAroundHint == 0)
+        #expect(aligned.instruction == "直行 10 米")
+    }
+}
+
+extension NavMeshWalkableRegionTests {
+    /// Samples every 5 cm along a polyline (XZ).
+    private static func samples(_ path: [SIMD3<Float>]) -> [SIMD3<Float>] {
+        var out: [SIMD3<Float>] = []
+        for i in 0..<(path.count - 1) {
+            let a = path[i], b = path[i + 1]
+            let n = max(1, Int(simd_distance(a, b) / 0.05))
+            for k in 0...n { out.append(a + (b - a) * (Float(k) / Float(n))) }
+        }
+        return out
+    }
+
+    @Test("Pathfinder goes around a bench with corner clearance, straight in the open, nil to a cut-off room")
+    func pathfinderAvoidsObstacles() throws {
+        let region = Self.makeScene()
+        let finder = NavMeshPathfinder(region: region)
+
+        let around = try #require(finder.findPath(from: SIMD3(1.2, 0, 3.1), to: SIMD3(5.4, 0, 3.0)))
+        #expect(around.count >= 3) // must bend around the bench
+        for p in Self.samples(around) {
+            let insideBench = p.x > 2.5 && p.x < 4.0 && p.z > 2.5 && p.z < 3.5
+            #expect(!insideBench, "path crosses the bench at \(p)")
+            #expect(abs(p.y) < 0.05, "path left the floor at \(p)")
+        }
+        // Corners keep extra distance from the bench corners (portal inset 0.175 m on 0.5 m portals).
+        let benchCorners: [SIMD2<Float>] = [SIMD2(2.5, 2.5), SIMD2(4, 2.5), SIMD2(2.5, 3.5), SIMD2(4, 3.5)]
+        for p in around.dropFirst().dropLast() {
+            let d = benchCorners.map { simd_distance($0, SIMD2(p.x, p.z)) }.min() ?? 0
+            #expect(d > 0.15, "corner \(p) hugs the bench")
+        }
+
+        let open = try #require(finder.findPath(from: SIMD3(0.8, 0, 1.1), to: SIMD3(5.2, 0, 1.3)))
+        #expect(open.count == 2)
+
+        #expect(finder.findPath(from: SIMD3(1, 0, 1), to: SIMD3(9, 0, 1)) == nil)
+    }
+
+    @Test("Pathfinder stays inside an L-shaped corridor and turns once")
+    func pathfinderFollowsLCorridor() throws {
+        var vertices: [SIMD3<Float>] = []
+        var polys: [[Int]] = []
+        Self.gridPolys(x0: 0, x1: 4, z0: 0, z1: 1, y: 0, vertices: &vertices, polys: &polys)
+        Self.gridPolys(x0: 3, x1: 4, z0: 1, z1: 6, y: 0, vertices: &vertices, polys: &polys)
+        let region = NavMeshWalkableRegion(vertices: vertices, polygonIndices: polys, floorElevations: [0])
+        let path = try #require(NavMeshPathfinder(region: region).findPath(from: SIMD3(0.4, 0, 0.6), to: SIMD3(3.6, 0, 5.6)))
+        for p in Self.samples(path) {
+            let inside = (p.x >= -1e-3 && p.x <= 4.001 && p.z >= -1e-3 && p.z <= 1.001) || (p.x >= 2.999 && p.x <= 4.001 && p.z >= -1e-3 && p.z <= 6.001)
+            #expect(inside, "path leaves the corridor at \(p)")
+        }
+        #expect((3...6).contains(path.count), "\(path)") // the inner corner may be rounded by a few waypoints
+        // Centred in the 1 m wide corridor: along the long legs the route keeps ≥ 0.35 m from both walls.
+        for p in Self.samples(path) where p.x < 2.5 {
+            #expect(p.z > 0.35 && p.z < 0.65, "not centred at \(p)")
+        }
+        for p in Self.samples(path) where p.z > 1.5 && p.z < 5.5 {
+            #expect(p.x > 3.35 && p.x < 3.65, "not centred at \(p)")
+        }
+        let maneuvers = RouteManeuverBuilder().maneuvers(for: PathPostProcessor().process(rawPoints: path))
+        #expect(maneuvers.count == 1 && maneuvers.first?.kind.isTurn == true)
+    }
+}
+
+@Suite("Route waypoint planner")
+struct RouteWaypointPlannerTests {
+    private static let processor = PathPostProcessor()
+    private static let builder = RouteManeuverBuilder()
+    private static let planner = RouteWaypointPlanner()
+
+    private static func plan(_ points: [SIMD3<Float>]) -> (ProcessedRoute, [RouteMarker]) {
+        let route = processor.process(rawPoints: points)
+        return (route, planner.markers(for: route, maneuvers: builder.maneuvers(for: route)))
+    }
+
+    @Test("A turn gets plain beacons before and after it and the turn sign exactly on the corner")
+    func turnBeforeAndAfter() {
+        let (_, markers) = Self.plan([SIMD3(0, 0, 0), SIMD3(0, 0, -5), SIMD3(-4, 0, -5)])
+        #expect(markers.map(\.role) == [.beforeTurn, .turn(.turnLeft), .afterTurn])
+        #expect(abs(markers[0].distanceFromStart - 2.5) < 1e-3)
+        #expect(abs(markers[1].distanceFromStart - 5) < 1e-3)
+        #expect(simd_distance(markers[1].position, SIMD3(0, 0, -5)) < 1e-3)
+        #expect(abs(markers[2].distanceFromStart - 6.5) < 1e-3)
+        #expect(markers[1].visibleUntil > 5) // turn sign stays until the user is past the corner
+    }
+
+    @Test("Long straight stretches always have a beacon within 6 m")
+    func fillsLongStraights() {
+        let (straight, plain) = Self.plan([SIMD3(0, 0, 0), SIMD3(0, 0, -20)])
+        #expect(plain.count == 3)
+        #expect(plain.allSatisfy { $0.role == .straight })
+        Self.expectGaps(plain, total: straight.totalLength)
+
+        let (longL, markers) = Self.plan([SIMD3(0, 0, 0), SIMD3(0, 0, -15), SIMD3(-12, 0, -15)])
+        #expect(markers.filter { $0.turnKind != nil }.count == 1)
+        #expect(markers.contains { $0.role == .afterTurn })
+        Self.expectGaps(markers, total: longL.totalLength)
+        #expect(markers.allSatisfy { $0.distanceFromStart <= longL.totalLength - 1.5 })
+    }
+
+    @Test("Consecutive turns keep both turn signs and do not stack beacons")
+    func sBend() {
+        let (_, markers) = Self.plan([SIMD3(0, 0, 0), SIMD3(0, 0, -5), SIMD3(-1.5, 0, -5), SIMD3(-1.5, 0, -10)])
+        #expect(markers.compactMap(\.turnKind) == [.turnLeft, .turnRight])
+        for (a, b) in zip(markers, markers.dropFirst()) {
+            #expect(b.distanceFromStart - a.distanceFromStart >= 0.5)
+        }
+        // The second turn sign sits after the first corner, not before it.
+        #expect(markers.filter { $0.turnKind != nil }[1].distanceFromStart > 5)
+    }
+
+    private static func expectGaps(_ markers: [RouteMarker], total: Float) {
+        let stops = [Float(0)] + markers.map(\.distanceFromStart) + [total]
+        for (a, b) in zip(stops, stops.dropFirst()) {
+            #expect(b - a <= 6.01, "gap \(a)…\(b)")
+        }
+    }
+}

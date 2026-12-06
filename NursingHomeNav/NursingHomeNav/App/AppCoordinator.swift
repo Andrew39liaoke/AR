@@ -35,24 +35,50 @@ final class AppCoordinator {
         }
     }
 
+    /// The app has two separate functions: building/editing maps, and walking navigation on a saved map.
+    /// Navigation never installs the 3D semantic model; only the floor guidance and destination beacon.
+    enum Mode: Equatable {
+        case mapping
+        case navigation
+    }
+
     private enum PendingSpaceAction {
         case startNewScan
         case openSavedMap(UUID)
+        case navigateSavedMap(UUID)
     }
 
     let sensing = ARKitSensingService()
     let recorder = BuildingMapRecorder()
     let navEngine = NativeNavMeshEngine()
     let workspaceRenderer = MapWorkspaceRenderer()
+    let guideRenderer = NavigationGuideRenderer()
 
     private let mapStore = BuildingMapStore()
     private let meshCleaner = MeshCleaner()
     private let relocalizer = AnchorChainRelocalizer()
     private let modelExporter = MapModelExporter()
     private let connectivityAnalyzer = NavMeshConnectivityAnalyzer()
+    private let pathProcessor = PathPostProcessor()
+    private let maneuverBuilder = RouteManeuverBuilder()
+    private let voice = NavigationVoice()
 
     // Observable UI state
     private(set) var phase: Phase = .library
+    private(set) var mode: Mode = .mapping
+
+    /// Phase title as shown to the user, worded for the current function.
+    var displayPhaseTitle: String {
+        guard mode == .navigation else { return phase.title }
+        switch phase {
+        case .processing: return "正在加载地图"
+        case .relocalizingForRealScale: return "正在定位"
+        case .inspectingRealScale:
+            if navigationHasArrived { return "已到达" }
+            return navigationTargetID == nil ? "选择目的地" : "导航中"
+        default: return phase.title
+        }
+    }
     private(set) var isImmersiveSpaceOpen = false
     private(set) var statusMessage: String = "点击“新建扫描地图”沿本层房间与走廊走一遍，或打开已保存的地图进行 3D 检视。"
     private(set) var savedMaps: [SavedMapListItem] = []
@@ -84,6 +110,16 @@ final class AppCoordinator {
     private(set) var matchedWorldAnchorCount: Int = 0
     private(set) var nearestRelocalizeAnchorDistance: Float?
     private(set) var isRealScaleAligned: Bool = false
+
+    // 1:1 walking navigation
+    private(set) var navigationTargetID: UUID?
+    private(set) var navigationTargetName: String?
+    private(set) var navigationInstruction: String = ""
+    private(set) var navigationRemainingMeters: Float = 0
+    private(set) var navigationHasArrived = false
+    private(set) var isComputingRoute = false
+    var isNavigating: Bool { navigationTargetID != nil && !navigationHasArrived }
+    var canStartNavigation: Bool { mode == .navigation && phase == .inspectingRealScale && isRealScaleAligned && navMeshRegion != nil }
 
     var isResumingExistingMap: Bool {
         recorder.isResumingExistingMap
@@ -126,13 +162,21 @@ final class AppCoordinator {
 
     private var pendingAction: PendingSpaceAction?
     private var currentWorldFromMap: simd_float4x4 = matrix_identity_float4x4
+    /// Last 1:1 alignment per map within the current ARKit session (same world origin). Re-entering
+    /// navigation / 1:1 view for that map reuses it instead of waiting for WorldAnchors again.
+    private var sessionAlignments: [UUID: (generation: Int, worldFromMap: simd_float4x4, anchorID: UUID?)] = [:]
+    private var relocalizeStartedAt: Date?
+    private var relocalizeHintShown = false
     /// Baked NavMesh split into main floor / cut-off floor / furniture-top islands.
     private var navMeshRegion: NavMeshWalkableRegion?
     private var backgroundLoopTask: Task<Void, Never>?
     private var isDroppingAnchor = false
     private var isStartingResumeScan = false
+    private var navigationSession: NavigationSession?
+    private var lastUserFloorPosition: SIMD3<Float>?
 
     init() {
+        workspaceRenderer.realScaleRoot.addChild(guideRenderer.root)
         wireSensingCallbacks()
         refreshSavedMaps()
     }
@@ -149,6 +193,10 @@ final class AppCoordinator {
 
     func prepareOpenSavedMapAction(mapID: UUID) {
         pendingAction = .openSavedMap(mapID)
+    }
+
+    func prepareNavigateSavedMapAction(mapID: UUID) {
+        pendingAction = .navigateSavedMap(mapID)
     }
 
     func deleteSavedMap(mapID: UUID) {
@@ -186,11 +234,15 @@ final class AppCoordinator {
             await beginScanning()
         case .openSavedMap(let mapID):
             await loadAndInspectSavedMap(mapID: mapID)
+        case .navigateSavedMap(let mapID):
+            await enterNavigation(mapID: mapID)
         }
     }
 
     func onImmersiveSpaceClosed() {
         isImmersiveSpaceOpen = false
+        mode = .mapping
+        stopNavigation(silently: true)
         stopBackgroundLoop()
         sensing.stop()
         workspaceRenderer.clearAllMapVisuals()
@@ -200,6 +252,7 @@ final class AppCoordinator {
     }
 
     func returnToLibrary() {
+        stopNavigation(silently: true)
         stopBackgroundLoop()
         workspaceRenderer.clearAllMapVisuals()
         recorder.reset()
@@ -217,16 +270,19 @@ final class AppCoordinator {
         nearestRelocalizeAnchorDistance = nil
         isStartingResumeScan = false
         phase = .library
+        mode = .mapping
         refreshSavedMaps()
-        statusMessage = "已返回地图库，可选择已存地图检视或新建扫描。"
+        statusMessage = "已返回地图库，可选择地图开始导航，或新建/编辑地图。"
     }
 
     // MARK: - Scanning Workflow
 
     func beginScanning() async {
+        mode = .mapping
+        stopNavigation(silently: true)
         stopBackgroundLoop()
         workspaceRenderer.clearAllMapVisuals()
-        navEngine.reset(from: workspaceRenderer.realScaleRoot)
+        navEngine.reset(from: workspaceRenderer.navigationRoot)
         recorder.reset()
         activeManifest = nil
         activeCleanedGeometry = nil
@@ -258,6 +314,7 @@ final class AppCoordinator {
     /// Aligns to the saved WorldAnchor chain first if not already aligned at 1:1.
     func startResumeScanningCurrentMap() async {
         guard let manifest = activeManifest else { return }
+        stopNavigation(silently: true)
 
         if isRealScaleAligned {
             await enterResumeScanning(mapID: manifest.mapID, worldFromMap: currentWorldFromMap)
@@ -435,7 +492,7 @@ final class AppCoordinator {
             }.value
 
             // Silently bake NavMesh connectivity preview (0.06m cells / 0.28m radius / 0.22m climb).
-            let bakedRegion = await bakeNavMeshRegion(from: cleaned, trajectory: trajectoryCopy, mapID: savedManifest.mapID)
+            let bakedRegion = await bakeNavMeshRegion(from: cleaned, trajectory: trajectoryCopy, manifest: savedManifest)
 
             let wasResuming = recorder.isResumingExistingMap
             activeManifest = savedManifest
@@ -445,6 +502,7 @@ final class AppCoordinator {
             currentWorldFromMap = recorder.mapOriginTransform
             isRealScaleAligned = true
             matchedRelocalizeAnchorID = savedManifest.anchorNodes.first?.worldAnchorID
+            rememberAlignment()
             recorder.reset()
             refreshNavMeshHealthReport()
 
@@ -475,6 +533,8 @@ final class AppCoordinator {
     // MARK: - Load & Dual-View Inspection
 
     func loadAndInspectSavedMap(mapID: UUID) async {
+        mode = .mapping
+        stopNavigation(silently: true)
         stopBackgroundLoop()
         workspaceRenderer.clearAllMapVisuals()
         phase = .processing
@@ -491,31 +551,7 @@ final class AppCoordinator {
         statusMessage = "正在加载已保存的 3D 语义地图..."
 
         do {
-            let store = mapStore
-            let cleaner = meshCleaner
-            let (loaded, cleaned) = try await Task.detached(priority: .userInitiated) {
-                let loaded = try store.load(mapID: mapID)
-                let cleaned = cleaner.clean(
-                    chunks: loaded.chunks,
-                    planes: loaded.planes,
-                    walkedTrajectory: loaded.manifest.walkedTrajectory,
-                    rooms: loaded.manifest.rooms
-                )
-                return (loaded, cleaned)
-            }.value
-
-            // Start lightweight WorldTracking (no live mesh overhead) for HUD positioning & ready for 1:1 relocalization.
-            if !sensing.isRunning {
-                try? await sensing.start(includeSceneReconstruction: false)
-            }
-
-            let bakedRegion = await bakeNavMeshRegion(from: cleaned, trajectory: loaded.manifest.walkedTrajectory, mapID: loaded.manifest.mapID)
-
-            activeManifest = loaded.manifest
-            activeCleanedGeometry = cleaned
-            navMeshRegion = bakedRegion
-            removedNoiseTriangles = cleaned.removedNoiseTriangles
-            refreshNavMeshHealthReport()
+            let (loaded, cleaned, bakedRegion) = try await loadCleanAndBake(mapID: mapID)
 
             workspaceRenderer.installInspectedMap(
                 cleaned: cleaned,
@@ -535,8 +571,134 @@ final class AppCoordinator {
         }
     }
 
+    /// Loads a saved map, cleans it and bakes + classifies the NavMesh; sets the active-map state.
+    private func loadCleanAndBake(mapID: UUID) async throws -> (LoadedBuildingMap, CleanedBuildingGeometry, NavMeshWalkableRegion?) {
+        let store = mapStore
+        let cleaner = meshCleaner
+        let (loaded, cleaned) = try await Task.detached(priority: .userInitiated) {
+            let loaded = try store.load(mapID: mapID)
+            let cleaned = cleaner.clean(
+                chunks: loaded.chunks,
+                planes: loaded.planes,
+                walkedTrajectory: loaded.manifest.walkedTrajectory,
+                rooms: loaded.manifest.rooms
+            )
+            return (loaded, cleaned)
+        }.value
+
+        // Start lightweight WorldTracking (no live mesh overhead) for HUD positioning & ready for 1:1 relocalization.
+        if !sensing.isRunning {
+            try? await sensing.start(includeSceneReconstruction: false)
+        }
+
+        let bakedRegion = await bakeNavMeshRegion(from: cleaned, trajectory: loaded.manifest.walkedTrajectory, manifest: loaded.manifest)
+
+        activeManifest = loaded.manifest
+        activeCleanedGeometry = cleaned
+        navMeshRegion = bakedRegion
+        removedNoiseTriangles = cleaned.removedNoiseTriangles
+        refreshNavMeshHealthReport()
+        return (loaded, cleaned, bakedRegion)
+    }
+
+    // MARK: - Navigation Function (separate from mapping)
+
+    /// Fast path for navigation: manifest + cached NavMesh polygons only (no geometry decode, no cleaning,
+    /// no RealityKit bake). `nil` when the map changed since the cache was written or no cache exists.
+    private func loadCachedNavigation(mapID: UUID) async -> (BuildingMapManifest, NavMeshWalkableRegion, NavMeshPathfinder)? {
+        let store = mapStore
+        return await Task.detached(priority: .userInitiated) { () -> (BuildingMapManifest, NavMeshWalkableRegion, NavMeshPathfinder)? in
+            guard let manifest = try? store.loadManifest(mapID: mapID),
+                  let cache = store.loadNavMeshCache(mapID: mapID, sourceKey: store.navMeshSourceKey(mapID: mapID, manifest: manifest)),
+                  !cache.polygons.isEmpty else { return nil }
+            let region = NavMeshWalkableRegion(
+                vertices: cache.vertexPositions,
+                polygonIndices: cache.polygons,
+                floorElevations: cache.floorElevations,
+                trajectory: manifest.walkedTrajectory.map(\.positionInMap)
+            )
+            return (manifest, region, NavMeshPathfinder(region: region))
+        }.value
+    }
+
+    /// Opens a saved map for walking navigation only: no 3D model, no miniature. Loads + bakes, then
+    /// relocalizes against the saved anchors; once aligned the user picks a destination.
+    func enterNavigation(mapID: UUID) async {
+        stopNavigation(silently: true)
+        stopBackgroundLoop()
+        workspaceRenderer.clearAllMapVisuals()
+        mode = .navigation
+        phase = .processing
+        highlightedPOIID = nil
+        isRealScaleAligned = false
+        matchedRelocalizeAnchorID = nil
+        matchedWorldAnchorCount = 0
+        nearestRelocalizeAnchorDistance = nil
+        navMeshRegion = nil
+        navMeshHealthReport = nil
+        statusMessage = "正在加载地图并生成可通行区域..."
+
+        do {
+            let loadStart = Date()
+            let manifest: BuildingMapManifest
+            let region: NavMeshWalkableRegion?
+            if let (cachedManifest, cachedRegion, pathfinder) = await loadCachedNavigation(mapID: mapID) {
+                navEngine.setWalkableRegion(cachedRegion, pathfinder: pathfinder)
+                activeManifest = cachedManifest
+                activeCleanedGeometry = nil
+                navMeshRegion = cachedRegion
+                navMeshPolygonCount = cachedRegion.polygons.count
+                refreshNavMeshHealthReport()
+                if !sensing.isRunning {
+                    try? await sensing.start(includeSceneReconstruction: false)
+                }
+                manifest = cachedManifest
+                region = cachedRegion
+            } else {
+                statusMessage = "首次导航此地图：正在生成可通行区域（之后会直接使用缓存）..."
+                let (loaded, _, bakedRegion) = try await loadCleanAndBake(mapID: mapID)
+                manifest = loaded.manifest
+                region = bakedRegion
+            }
+            print(String(format: "[Nav] map ready in %.0f ms", Date().timeIntervalSince(loadStart) * 1000))
+            guard region != nil else {
+                phase = .error("该地图没有生成可通行区域，无法导航。请先在建图中补扫地面。")
+                statusMessage = "该地图没有可通行区域，无法导航。"
+                return
+            }
+            guard !manifest.anchorNodes.isEmpty else {
+                phase = .error("该地图没有保存空间锚点，无法在现场定位。")
+                statusMessage = "该地图没有空间锚点，无法导航。"
+                return
+            }
+            if manifest.pois.isEmpty {
+                statusMessage = "这张地图还没有目的地（POI），请先到“建图”里标注房间。"
+            }
+
+            // Same map already aligned in this ARKit session: the world origin has not changed, reuse it.
+            if restoreSessionAlignment(mapID: manifest.mapID) {
+                statusMessage = manifest.pois.isEmpty ? statusMessage : "已沿用本次定位结果，请选择目的地。"
+                startInspectionHUDLoop()
+                return
+            }
+
+            phase = .relocalizingForRealScale
+            beginRelocalizeTiming()
+            if !manifest.pois.isEmpty {
+                statusMessage = "正在定位：请站在已扫描过的区域，原地缓慢环视四周 2～5 秒。"
+            }
+            await sensing.syncAllWorldAnchors()
+            tryRelocalizeRealScale(using: sensing.liveTrackedWorldAnchors)
+            startInspectionHUDLoop()
+        } catch {
+            phase = .error("加载地图失败：\(error.localizedDescription)")
+            statusMessage = "加载失败：\(error.localizedDescription)"
+        }
+    }
+
     func switchToMiniatureInspection() {
         guard activeManifest != nil else { return }
+        stopNavigation(silently: true)
         workspaceRenderer.positionMiniatureInFrontOfUser(headPose: sensing.sampleDevicePose().pose, force: false)
         workspaceRenderer.setInspectionMode(miniature: true, realScale: false)
         phase = .inspectingMiniature
@@ -564,8 +726,15 @@ final class AppCoordinator {
             return
         }
 
+        if restoreSessionAlignment(mapID: manifest.mapID) {
+            statusMessage = "已沿用本次定位结果切换为 1:1 实景语义叠加。"
+            startInspectionHUDLoop()
+            return
+        }
+
         workspaceRenderer.setInspectionMode(miniature: false, realScale: false)
         phase = .relocalizingForRealScale
+        beginRelocalizeTiming()
         statusMessage = "请原地缓慢环视四周 2～5 秒，匹配已保存的 \(manifest.anchorNodes.count) 个空间锚点..."
         await sensing.syncAllWorldAnchors()
         tryRelocalizeRealScale(using: sensing.liveTrackedWorldAnchors)
@@ -635,11 +804,167 @@ final class AppCoordinator {
         }) {
             activeManifest = updated
             if highlightedPOIID == id { highlightedPOIID = nil }
+            if navigationTargetID == id { stopNavigation(silently: true) }
             workspaceRenderer.updatePOIs(updated.pois, highlightedID: highlightedPOIID)
             refreshNavMeshHealthReport()
             refreshSavedMaps()
             statusMessage = "已删除该 POI 标注。"
         }
+    }
+
+    // MARK: - 1:1 Walking Navigation
+
+    /// POIs that the health report did not flag as cut off from the main walkway.
+    func isPOIReachable(_ poi: NamedPOI) -> Bool {
+        guard let report = navMeshHealthReport else { return true }
+        return !report.unreachablePOINames.contains(poi.name) && !report.offMeshPOINames.contains(poi.name)
+    }
+
+    func startNavigation(to poiID: UUID) async {
+        guard canStartNavigation else {
+            statusMessage = "请先切换到 1:1 实景并完成锚点对齐，再开始导航。"
+            return
+        }
+        guard let poi = currentPOIs.first(where: { $0.id == poiID }) else { return }
+        guard !isComputingRoute else { return }
+        guard let feet = currentUserFloorPosition() else {
+            statusMessage = "暂时无法确定你脚下的可通行地面，请走到走廊或房间空地再试。"
+            return
+        }
+
+        if feet.horizontalDistance(to: poi.positionInMap) <= 1.0 {
+            statusMessage = "你已经在“\(poi.name)”附近了。"
+            voice.speak("您已经在\(poi.name)附近")
+            return
+        }
+
+        guideRenderer.clear()
+        navigationSession = nil
+        navigationTargetID = poi.id
+        navigationTargetName = poi.name
+        navigationHasArrived = false
+        navigationInstruction = "正在规划路线…"
+        navigationRemainingMeters = 0
+        highlightedPOIID = poi.id
+
+        isComputingRoute = true
+        let raw = await navEngine.computePath(from: feet, to: poi.positionInMap)
+        isComputingRoute = false
+        guard navigationTargetID == poi.id else { return } // cancelled meanwhile
+
+        guard let raw, let built = buildRoute(raw) else {
+            let reason = navEngine.lastFailureReason ?? "未找到可通行路线"
+            stopNavigation(silently: true)
+            statusMessage = "无法导航到“\(poi.name)”：\(reason)。"
+            voice.speak("暂时无法到达\(poi.name)")
+            return
+        }
+        let (route, maneuvers) = built
+
+        navigationSession = NavigationSession(
+            targetID: poi.id,
+            targetName: poi.name,
+            route: route,
+            maneuvers: maneuvers,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+        guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler())
+        if let mapID = activeManifest?.mapID {
+            NavMeshDebugExporter.exportRoute(mapID: mapID, target: poi.name, start: feet, goal: poi.positionInMap, path: route.rawPoints, worldFromMap: currentWorldFromMap)
+        }
+        navigationRemainingMeters = route.totalLength
+        navigationInstruction = "直行"
+        statusMessage = "开始导航：前往“\(poi.name)”，约 \(Int(route.totalLength.rounded())) 米。"
+        voice.speak("开始导航，前往\(poi.name)，约\(max(1, Int(route.totalLength.rounded())))米")
+    }
+
+    /// Ends navigation (user tapped "结束导航" / "完成", or the map/mode changed).
+    func stopNavigation(silently: Bool = false) {
+        let wasActive = navigationTargetID != nil
+        navigationSession = nil
+        navigationTargetID = nil
+        navigationTargetName = nil
+        navigationInstruction = ""
+        navigationRemainingMeters = 0
+        navigationHasArrived = false
+        lastUserFloorPosition = nil
+        guideRenderer.clear()
+        if !silently {
+            voice.stop()
+            if wasActive { statusMessage = "已结束导航。" }
+        }
+    }
+
+    /// Called from the 1:1 inspection loop (~10 Hz).
+    private func updateNavigation(headPoseInWorld pose: simd_float4x4) {
+        guard var session = navigationSession, !navigationHasArrived else { return }
+        let mapFromWorld = simd_inverse(currentWorldFromMap)
+        let head4 = mapFromWorld * SIMD4(pose.translation, 1)
+        let headInMap = SIMD3(head4.x, head4.y, head4.z)
+        let forwardWorld = -SIMD3(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
+        let forward4 = mapFromWorld * SIMD4(forwardWorld, 0)
+        guard let feet = navMeshRegion?.userFloorPosition(headInMap: headInMap) ?? lastUserFloorPosition else { return }
+        lastUserFloorPosition = feet
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let update = session.update(userFloorPosition: feet, userForward: SIMD3(forward4.x, forward4.y, forward4.z), now: now)
+        navigationSession = session
+        navigationInstruction = update.instruction
+        navigationRemainingMeters = update.remainingDistance
+        guideRenderer.updateProgress(distanceAlongRoute: update.distanceAlongRoute, userPosition: headInMap, isApproaching: update.isApproaching)
+
+        for announcement in update.announcements {
+            voice.speak(session.spokenText(for: announcement))
+        }
+        if update.hasArrived {
+            navigationHasArrived = true
+            guideRenderer.playArrival()
+            statusMessage = "已到达“\(session.targetName)”。"
+            return
+        }
+        if update.needsReroute, !isComputingRoute {
+            Task { @MainActor [weak self] in
+                await self?.reroute(from: feet)
+            }
+        }
+    }
+
+    private func reroute(from feet: SIMD3<Float>) async {
+        guard let targetID = navigationTargetID,
+              let poi = currentPOIs.first(where: { $0.id == targetID }) else { return }
+        isComputingRoute = true
+        let raw = await navEngine.computePath(from: feet, to: poi.positionInMap)
+        isComputingRoute = false
+        let now = ProcessInfo.processInfo.systemUptime
+        guard navigationTargetID == targetID, !navigationHasArrived else { return }
+        guard let raw, let built = buildRoute(raw) else {
+            navigationSession?.markRerouteAttempted(now: now)
+            return
+        }
+        let (route, maneuvers) = built
+        navigationSession?.replaceRoute(route, maneuvers: maneuvers, now: now)
+        guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler())
+        voice.speak("已为您重新规划路线")
+    }
+
+    private func buildRoute(_ raw: [SIMD3<Float>]) -> (ProcessedRoute, [RouteManeuver])? {
+        let route = pathProcessor.process(rawPoints: raw)
+        guard route.rawPoints.count >= 2, route.totalLength > 0.1 else { return nil }
+        return (route, maneuverBuilder.maneuvers(for: route, floorHeight: floorHeightSampler()))
+    }
+
+    private func floorHeightSampler() -> ((SIMD3<Float>) -> Float?)? {
+        guard let region = navMeshRegion else { return nil }
+        return { region.mainFloorHeight(at: $0) }
+    }
+
+    private func currentUserFloorPosition() -> SIMD3<Float>? {
+        let sample = sensing.sampleDevicePose()
+        guard sample.isTracked, let pose = sample.pose, let region = navMeshRegion else { return lastUserFloorPosition }
+        let head4 = simd_inverse(currentWorldFromMap) * SIMD4(pose.translation, 1)
+        let feet = region.userFloorPosition(headInMap: SIMD3(head4.x, head4.y, head4.z))
+        if let feet { lastUserFloorPosition = feet }
+        return feet ?? lastUserFloorPosition
     }
 
     // MARK: - Model Export (.usdz / .obj)
@@ -800,8 +1125,11 @@ final class AppCoordinator {
                             self.currentWorldFromMap = blended.transform
                             self.workspaceRenderer.updateRealScaleTransform(blended.transform)
                         }
+                        self.rememberAlignment()
+                        self.updateNavigation(headPoseInWorld: pose)
                     } else if self.phase == .relocalizingForRealScale || self.phase == .relocalizingForResumeScan {
                         self.tryRelocalizeRealScale(using: self.sensing.liveTrackedWorldAnchors)
+                        self.updateRelocalizeHint()
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(100))
@@ -832,6 +1160,37 @@ final class AppCoordinator {
         }
     }
 
+    private func rememberAlignment() {
+        guard isRealScaleAligned, sensing.isRunning, let mapID = activeManifest?.mapID else { return }
+        sessionAlignments[mapID] = (sensing.generation, currentWorldFromMap, matchedRelocalizeAnchorID)
+    }
+
+    /// Reuses this session's alignment for `mapID` (valid while ARKit has not been restarted).
+    private func restoreSessionAlignment(mapID: UUID) -> Bool {
+        guard sensing.isRunning, let saved = sessionAlignments[mapID], saved.generation == sensing.generation else { return false }
+        currentWorldFromMap = saved.worldFromMap
+        matchedRelocalizeAnchorID = saved.anchorID
+        isRealScaleAligned = true
+        workspaceRenderer.updateRealScaleTransform(saved.worldFromMap)
+        workspaceRenderer.setInspectionMode(miniature: false, realScale: true)
+        phase = .inspectingRealScale
+        return true
+    }
+
+    private func beginRelocalizeTiming() {
+        relocalizeStartedAt = Date()
+        relocalizeHintShown = false
+    }
+
+    /// While relocalizing for navigation: after 8 s without a tracked anchor, explain what helps.
+    private func updateRelocalizeHint() {
+        guard mode == .navigation, phase == .relocalizingForRealScale, !relocalizeHintShown,
+              let started = relocalizeStartedAt, Date().timeIntervalSince(started) > 8,
+              let manifest = activeManifest else { return }
+        relocalizeHintShown = true
+        statusMessage = "仍在定位（已识别 \(matchedWorldAnchorCount)/\(manifest.anchorNodes.count) 个锚点）：请走到建图时走过的位置，如走廊或房间门口，面向墙面和家具慢慢环视。"
+    }
+
     private func tryRelocalizeRealScale(using liveAnchors: [UUID: simd_float4x4]) {
         guard (phase == .relocalizingForRealScale || phase == .relocalizingForResumeScan),
               let manifest = activeManifest else {
@@ -852,6 +1211,10 @@ final class AppCoordinator {
         nearestRelocalizeAnchorDistance = match.distanceToHead
         currentWorldFromMap = match.worldFromMap
         isRealScaleAligned = true
+        rememberAlignment()
+        let relocalizeSeconds = relocalizeStartedAt.map { Date().timeIntervalSince($0) }
+        relocalizeStartedAt = nil
+        if let relocalizeSeconds { print(String(format: "[Nav] relocalized in %.1f s", relocalizeSeconds)) }
 
         if phase == .relocalizingForResumeScan {
             Task { @MainActor [weak self] in
@@ -863,7 +1226,13 @@ final class AppCoordinator {
         workspaceRenderer.updateRealScaleTransform(match.worldFromMap)
         workspaceRenderer.setInspectionMode(miniature: false, realScale: true)
         phase = .inspectingRealScale
-        statusMessage = "已通过空间锚点完成 1:1 实景对齐！可环视核对墙体、门洞和 POI 贴合精度。"
+        if mode == .navigation {
+            let took = relocalizeSeconds.map { String(format: "（用时 %.0f 秒）", $0) } ?? ""
+            statusMessage = "定位完成\(took)，请选择目的地。"
+            voice.speak("定位完成，请选择目的地")
+        } else {
+            statusMessage = "已通过空间锚点完成 1:1 实景对齐！可环视核对墙体、门洞和 POI 贴合精度。"
+        }
     }
 
     private func refreshNavMeshHealthReport() {
@@ -883,9 +1252,11 @@ final class AppCoordinator {
     private func bakeNavMeshRegion(
         from cleaned: CleanedBuildingGeometry,
         trajectory: [WalkedTrajectoryPoint],
-        mapID: UUID
+        manifest: BuildingMapManifest
     ) async -> NavMeshWalkableRegion? {
-        guard let resource = try? await navEngine.bake(from: cleaned, attachTo: nil) else {
+        let mapID = manifest.mapID
+        // Attached to the identity-transform navigation root so pathfinding runs in map coordinates.
+        guard let resource = try? await navEngine.bake(from: cleaned, attachTo: workspaceRenderer.navigationRoot) else {
             navMeshPolygonCount = 0
             navMeshBakeMs = 0
             navEngine.setWalkableRegion(nil)
@@ -898,15 +1269,25 @@ final class AppCoordinator {
         let polygonIndices = resource.polygonIndices
         let floorElevations = cleaned.floors.map(\.baseElevationY)
         let walked = trajectory.map(\.positionInMap)
-        let region = await Task.detached(priority: .userInitiated) {
-            NavMeshWalkableRegion(
+        let store = mapStore
+        let (region, pathfinder) = await Task.detached(priority: .userInitiated) {
+            let region = NavMeshWalkableRegion(
                 vertices: vertices,
                 polygonIndices: polygonIndices,
                 floorElevations: floorElevations,
                 trajectory: walked
             )
+            // Cache the baked polygons so the navigation function can start without cleaning + baking.
+            let cache = NavMeshCache(
+                sourceKey: store.navMeshSourceKey(mapID: mapID, manifest: manifest),
+                vertices: vertices,
+                polygons: polygonIndices,
+                floorElevations: floorElevations
+            )
+            store.saveNavMeshCache(cache, mapID: mapID)
+            return (region, NavMeshPathfinder(region: region))
         }.value
-        navEngine.setWalkableRegion(region)
+        navEngine.setWalkableRegion(region, pathfinder: pathfinder)
         NavMeshDebugExporter.export(
             region: region,
             mapID: mapID,

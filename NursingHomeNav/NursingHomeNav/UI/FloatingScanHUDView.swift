@@ -17,6 +17,29 @@ struct FloatingScanHUDView: View {
         VStack(alignment: .leading, spacing: 8) {
             headerRow
 
+            if coordinator.mode == .navigation {
+                navigationModeControls
+            } else {
+                mappingControls
+            }
+
+            if !coordinator.statusMessage.isEmpty {
+                Text(coordinator.statusMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .buttonStyle(.plain)
+        .controlSize(.regular)
+        .padding(12)
+        .frame(width: 280)
+        .background(.black.opacity(0.46), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private var mappingControls: some View {
             switch coordinator.phase {
             case .scanning:
                 scanningControls
@@ -39,25 +62,61 @@ struct FloatingScanHUDView: View {
             case .library, .error:
                 libraryShortcutControls
             }
+    }
 
-            if !coordinator.statusMessage.isEmpty {
-                Text(coordinator.statusMessage)
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+    // MARK: - Navigation function (no 3D model, only guidance)
+
+    @ViewBuilder
+    private var navigationModeControls: some View {
+        switch coordinator.phase {
+        case .processing:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在加载地图...")
+                    .font(.callout)
+                    .foregroundStyle(.white)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+        case .relocalizingForRealScale:
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("请原地缓慢环视四周")
+                        .font(.callout.bold())
+                        .foregroundStyle(.yellow)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                secondaryButton("退出导航") {
+                    coordinator.returnToLibrary()
+                }
+            }
+        case .inspectingRealScale:
+            if coordinator.navigationTargetID != nil {
+                navigationCard
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("要去哪里？")
+                        .font(.title3.bold())
+                        .foregroundStyle(.white)
+                    navigationTargetList
+                    secondaryButton("退出导航") {
+                        coordinator.returnToLibrary()
+                    }
+                }
+            }
+        default:
+            secondaryButton("返回地图库") {
+                coordinator.returnToLibrary()
             }
         }
-        .buttonStyle(.plain)
-        .controlSize(.regular)
-        .padding(12)
-        .frame(width: 280)
-        .background(.black.opacity(0.46), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var headerRow: some View {
         HStack {
-            Text(coordinator.phase.title)
+            Text(coordinator.displayPhaseTitle)
                 .font(.caption.bold())
                 .foregroundStyle(phaseTint)
             Spacer()
@@ -209,6 +268,95 @@ struct FloatingScanHUDView: View {
 
     @ViewBuilder
     private var realScaleControls: some View {
+        realScaleIdleControls
+    }
+
+    /// Big, calm status card while walking: target, next action, remaining distance, one button.
+    private var navigationCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if coordinator.navigationHasArrived {
+                Label("已到达 \(coordinator.navigationTargetName ?? "")", systemImage: "checkmark.circle.fill")
+                    .font(.title3.bold())
+                    .foregroundStyle(.green)
+                primaryButton("选择下一个目的地", accent: .green) {
+                    coordinator.stopNavigation()
+                }
+            } else {
+                Text("前往 \(coordinator.navigationTargetName ?? "")")
+                    .font(.callout.bold())
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(1)
+                Text(coordinator.isComputingRoute && coordinator.navigationRemainingMeters == 0 ? "正在规划路线…" : coordinator.navigationInstruction)
+                    .font(.title2.bold())
+                    .foregroundStyle(instructionTint)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.7)
+                    .fixedSize(horizontal: false, vertical: true)
+                if coordinator.navigationRemainingMeters > 0 {
+                    Text("剩余 \(max(1, Int(coordinator.navigationRemainingMeters.rounded()))) 米")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.85))
+                }
+                destructiveSecondaryButton("结束导航") {
+                    coordinator.stopNavigation()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var instructionTint: Color {
+        let text = coordinator.navigationInstruction
+        if text.contains("台阶") { return .orange }
+        if text.hasPrefix("请向") { return .yellow }
+        return .cyan
+    }
+
+    @ViewBuilder
+    private var navigationTargetList: some View {
+        if coordinator.currentPOIs.isEmpty {
+            Text("这张地图还没有目的地。请先在“建图”里切到 1:1 实景，到各房间标注 POI。")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.7))
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            ScrollView {
+                VStack(spacing: 5) {
+                    ForEach(coordinator.currentPOIs) { poi in
+                        let reachable = coordinator.isPOIReachable(poi)
+                        Button {
+                            Task { await coordinator.startNavigation(to: poi.id) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: poi.category.systemImage)
+                                    .font(.caption)
+                                    .foregroundStyle(color(for: poi.category))
+                                Text(poi.name)
+                                    .font(.callout.bold())
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                Text(reachable ? "导航" : "未连通")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(reachable ? .cyan : .orange)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
+                        }
+                        .hoverEffect(.highlight)
+                        .disabled(!reachable || !coordinator.canStartNavigation)
+                        .opacity(reachable ? 1 : 0.55)
+                    }
+                }
+            }
+            .frame(maxHeight: 170)
+        }
+    }
+
+    @ViewBuilder
+    private var realScaleIdleControls: some View {
         VStack(spacing: 6) {
             primaryButton(
                 showPOICategories ? "收起 POI 分类" : "+ 标注 POI（1:1 补标）",
@@ -271,6 +419,11 @@ struct FloatingScanHUDView: View {
     @ViewBuilder
     private var libraryShortcutControls: some View {
         VStack(spacing: 6) {
+            if let latest = coordinator.savedMaps.first {
+                primaryButton("开始导航（\(latest.displayName)）", accent: .cyan) {
+                    Task { await coordinator.enterNavigation(mapID: latest.mapID) }
+                }
+            }
             primaryButton("开始新建扫描", accent: .blue) {
                 Task { await coordinator.beginScanning() }
             }

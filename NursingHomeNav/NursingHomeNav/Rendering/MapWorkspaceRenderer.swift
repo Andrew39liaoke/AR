@@ -13,6 +13,9 @@ final class MapWorkspaceRenderer {
     let workspaceRoot = Entity()
     let realScaleRoot = Entity()
     let miniatureRoot = Entity()
+    /// Invisible, identity-transform holder of the NavMesh component and pathfinding agent, so
+    /// `NavigationController` works directly in map coordinates (map frame == this entity's frame).
+    let navigationRoot = Entity()
 
     // Live scanning containers (under realScaleRoot)
     private let liveChunksContainer = Entity()
@@ -89,8 +92,10 @@ final class MapWorkspaceRenderer {
         turntablePivot.addChild(miniaturePOIsContainer)
         miniatureRoot.addChild(turntablePivot)
 
+        navigationRoot.name = "NavigationMeshRoot"
         workspaceRoot.addChild(realScaleRoot)
         workspaceRoot.addChild(miniatureRoot)
+        workspaceRoot.addChild(navigationRoot)
 
         realScaleRoot.isEnabled = false
         miniatureRoot.isEnabled = false
