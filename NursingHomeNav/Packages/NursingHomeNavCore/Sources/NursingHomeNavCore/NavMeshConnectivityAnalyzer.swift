@@ -93,7 +93,7 @@ public struct NavMeshConnectivityAnalyzer: Sendable {
         var offMeshPOINames: [String] = []
         for (poiIdx, poi) in pois.enumerated() {
             if let snap = region.nearestPoint(
-                to: poi.positionInMap,
+                to: poi.navigationTarget,
                 kinds: [.main, .disconnectedFloor],
                 maxHorizontalDistance: maxPOISnapHorizontalMeters,
                 maxVerticalDistance: maxPOISnapVerticalMeters

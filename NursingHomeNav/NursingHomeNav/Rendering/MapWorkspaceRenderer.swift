@@ -66,6 +66,8 @@ final class MapWorkspaceRenderer {
     var showAnchors: Bool = true { didSet { applyVisibilityFlags() } }
     var showPOIs: Bool = true { didSet { applyVisibilityFlags() } }
     var showNavMeshPreview: Bool = false { didSet { applyVisibilityFlags() } }
+    /// 1:1 overlay of walls / furniture / floor; POIs, trajectory and NavMesh preview are separate.
+    var showRealScaleModel: Bool = true { didSet { applyVisibilityFlags() } }
 
     init() {
         workspaceRoot.name = "MapWorkspaceRoot"
@@ -393,6 +395,9 @@ final class MapWorkspaceRenderer {
             )
             pin.position = poi.positionInMap
             realScalePOIsContainer.addChild(pin)
+            if let entrance = poi.entrancePositionInMap {
+                realScalePOIsContainer.addChild(Self.entranceMarker(from: poi.positionInMap, to: entrance, scale: 1))
+            }
         }
         rebuildMiniaturePOIPinsOnly()
     }
@@ -410,13 +415,40 @@ final class MapWorkspaceRenderer {
             )
             pin.position = (poi.positionInMap - centerOffset) * effectiveScale
             miniaturePOIsContainer.addChild(pin)
+            if let entrance = poi.entrancePositionInMap {
+                miniaturePOIsContainer.addChild(Self.entranceMarker(
+                    from: (poi.positionInMap - centerOffset) * effectiveScale,
+                    to: (entrance - centerOffset) * effectiveScale,
+                    scale: effectiveScale
+                ))
+            }
         }
+    }
+
+    /// Navigation end point of a POI: a flat green disc on the floor plus a thin line back to the POI pin.
+    private static func entranceMarker(from poiPosition: SIMD3<Float>, to entrance: SIMD3<Float>, scale: Float) -> Entity {
+        let root = Entity()
+        root.name = "POIEntrance"
+        var discMaterial = UnlitMaterial(color: UIColor(red: 0.30, green: 0.95, blue: 0.55, alpha: 1))
+        discMaterial.blending = .transparent(opacity: .init(floatLiteral: 0.75))
+        let disc = ModelEntity(mesh: .generateCylinder(height: 0.01 * max(scale, 0.05), radius: 0.22 * scale), materials: [discMaterial])
+        disc.position = entrance + SIMD3(0, 0.01 * scale, 0)
+        root.addChild(disc)
+        let flat = SIMD3<Float>(entrance.x - poiPosition.x, 0, entrance.z - poiPosition.z)
+        let length = simd_length(flat)
+        if length > 0.05 * scale {
+            let line = ModelEntity(mesh: .generateBox(size: SIMD3(0.025 * scale, 0.005 * max(scale, 0.05), length)), materials: [discMaterial])
+            line.position = SIMD3((poiPosition.x + entrance.x) / 2, entrance.y + 0.012 * scale, (poiPosition.z + entrance.z) / 2)
+            line.orientation = simd_quatf(angle: atan2(flat.x, flat.z), axis: [0, 1, 0])
+            root.addChild(line)
+        }
+        return root
     }
 
     private func applyVisibilityFlags() {
         for layer in MapVisualLayer.allCases {
             let visible = layerVisibility[layer] ?? layer.defaultVisibleInInspector
-            realScaleLayerEntities[layer]?.isEnabled = visible
+            realScaleLayerEntities[layer]?.isEnabled = visible && showRealScaleModel
             miniatureLayerEntities[layer]?.isEnabled = visible
         }
         realScaleTrajectoryEntity?.isEnabled = showTrajectory

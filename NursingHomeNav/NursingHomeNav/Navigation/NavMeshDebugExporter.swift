@@ -66,6 +66,47 @@ enum NavMeshDebugExporter {
         }
     }
 
+    struct AlignmentSnapshot: Encodable {
+        struct Anchor: Encodable {
+            let id: String
+            let kind: String
+            /// Saved mapFromAnchor (column-major).
+            let mapFromAnchor: [Float]
+            /// Live world pose when tracked (column-major), else nil.
+            let worldFromAnchor: [Float]?
+        }
+        let exportedAt: Date
+        let reason: String
+        let phase: String
+        let mode: String
+        let headInWorld: [Float]
+        /// Full device pose (column-major) so heading can be checked offline.
+        let worldFromDevice: [Float]?
+        /// Mapped floor height in world under the head (≈ 0 when the alignment is right).
+        let floorHeightInWorld: Float?
+        let worldFromMapInUse: [Float]
+        let fittedWorldFromMap: [Float]?
+        let nearestAnchorID: String?
+        let trackedAnchorCount: Int
+        let anchors: [Anchor]
+    }
+
+    /// Rolling alignment snapshots → `Documents/NavMeshDebug/<mapID>_align.json` (to diagnose a 1:1 overlay
+    /// that does not match the room: are the re-localized WorldAnchors consistent with each other?).
+    static func exportAlignment(mapID: UUID, snapshots: [AlignmentSnapshot]) {
+        Task.detached(priority: .utility) {
+            do {
+                let dir = directory()
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                try encoder.encode(snapshots).write(to: dir.appendingPathComponent("\(mapID.uuidString)_align.json"), options: .atomic)
+            } catch {
+                // Diagnostics only.
+            }
+        }
+    }
+
     static func directory() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("NavMeshDebug", isDirectory: true)

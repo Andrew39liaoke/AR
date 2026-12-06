@@ -171,10 +171,18 @@ public struct NamedPOI: Codable, Sendable, Identifiable, Equatable {
     public var category: POICategory
     public var floorID: Int
     public var roomID: UUID?
+    /// Where the place is (room centre / where it was tagged). Used for labels and pins.
     public var positionInMap: SIMD3<Float>
     public var nearestAnchorID: UUID?
     public var note: String
     public let createdAt: Date
+    /// Where navigation should end (e.g. just inside the door, clear of furniture). `nil` = `positionInMap`.
+    public var entrancePositionInMap: SIMD3<Float>?
+    /// Shown first in the destination list.
+    public var isFavorite: Bool
+
+    /// Point that routes lead to and arrival is measured against.
+    public var navigationTarget: SIMD3<Float> { entrancePositionInMap ?? positionInMap }
 
     public init(
         id: UUID = UUID(),
@@ -185,7 +193,9 @@ public struct NamedPOI: Codable, Sendable, Identifiable, Equatable {
         positionInMap: SIMD3<Float>,
         nearestAnchorID: UUID? = nil,
         note: String = "",
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        entrancePositionInMap: SIMD3<Float>? = nil,
+        isFavorite: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -196,6 +206,43 @@ public struct NamedPOI: Codable, Sendable, Identifiable, Equatable {
         self.nearestAnchorID = nearestAnchorID
         self.note = note
         self.createdAt = createdAt
+        self.entrancePositionInMap = entrancePositionInMap
+        self.isFavorite = isFavorite
+    }
+
+    /// Older manifests have no entrance / favourite fields.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        category = try c.decode(POICategory.self, forKey: .category)
+        floorID = try c.decodeIfPresent(Int.self, forKey: .floorID) ?? 1
+        roomID = try c.decodeIfPresent(UUID.self, forKey: .roomID)
+        positionInMap = try c.decode(SIMD3<Float>.self, forKey: .positionInMap)
+        nearestAnchorID = try c.decodeIfPresent(UUID.self, forKey: .nearestAnchorID)
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        entrancePositionInMap = try c.decodeIfPresent(SIMD3<Float>.self, forKey: .entrancePositionInMap)
+        isFavorite = try c.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+    }
+}
+
+public extension Array where Element == NamedPOI {
+    /// Destination-list order: favourites first, then by category, then by name (natural number order).
+    var sortedForDestinationList: [NamedPOI] {
+        let order = Dictionary(uniqueKeysWithValues: POICategory.allCases.enumerated().map { ($1, $0) })
+        return sorted { a, b in
+            if a.isFavorite != b.isFavorite { return a.isFavorite }
+            if a.category != b.category { return (order[a.category] ?? 0) < (order[b.category] ?? 0) }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    /// Names used by more than one POI (connectivity reports and voice prompts refer to POIs by name).
+    var duplicateNames: Set<String> {
+        var seen: Set<String> = [], dup: Set<String> = []
+        for poi in self where !seen.insert(poi.name).inserted { dup.insert(poi.name) }
+        return dup
     }
 }
 

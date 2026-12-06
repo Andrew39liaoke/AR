@@ -205,13 +205,14 @@ enum SemanticMapEntityBuilder {
         case .realScaleOverlay:
             let opacity: Float
             switch layer {
-            case .floor:     opacity = 0.34
-            case .wall:      opacity = 0.28
-            case .door:      opacity = 0.48
-            case .window:    opacity = 0.24
-            case .furniture: opacity = 0.32
-            case .stairs:    opacity = 0.50
-            case .ceiling:   opacity = 0.18
+            // Kept faint so the real room stays clearly visible through the overlay while walking.
+            case .floor:     opacity = 0.10
+            case .wall:      opacity = 0.14
+            case .door:      opacity = 0.30
+            case .window:    opacity = 0.10
+            case .furniture: opacity = 0.16
+            case .stairs:    opacity = 0.35
+            case .ceiling:   opacity = 0.08
             }
             mat.blending = .transparent(opacity: .init(floatLiteral: opacity))
         }

@@ -1463,3 +1463,210 @@ struct RouteWaypointPlannerTests {
         }
     }
 }
+
+@Suite("Navigation run log")
+struct NavigationRunLogTests {
+    private static func recorder() -> NavigationRunRecorder {
+        NavigationRunRecorder(
+            mapID: UUID(), mapName: "测试", targetID: UUID(), targetName: "活动室",
+            targetPosition: SIMD3(0, 0, -10), startPosition: SIMD3(0, 0, 0),
+            route: [SIMD3(0, 0, 0), SIMD3(0, 0, -10)], routeLength: 10,
+            relocalizeSeconds: 4.2, reusedAlignment: false, startedAt: Date(timeIntervalSince1970: 0)
+        )
+    }
+
+    @Test("Accumulates distance, off-route time, tracking gaps, reroutes and arrival")
+    func accumulates() {
+        var r = Self.recorder()
+        for k in 0...20 {
+            let t = Double(k) * 0.1
+            r.recordSample(t: t, position: SIMD3(0, 0, -Float(k) * 0.1), lateral: k >= 10 ? 1.5 : 0.2)
+        }
+        r.recordTrackingLost(t: 2.1)
+        r.recordTrackingLost(t: 2.5) // still the same gap
+        r.recordSample(t: 3.1, position: SIMD3(0, 0, -2.1), lateral: 0.3)
+        r.recordReroute(t: 3.2, position: SIMD3(0, 0, -2.1), newRouteLength: 8)
+        // A 5 m alignment snap must not count as walked distance.
+        r.recordSample(t: 3.3, position: SIMD3(5, 0, -2.1), lateral: 0.3)
+        r.recordArrival(t: 9, distanceToTarget: 0.8)
+        r.finish(outcome: .cancelled, t: 10, at: Date(timeIntervalSince1970: 10))
+
+        let log = r.log
+        #expect(abs(log.walkedDistance - 2.1) < 1e-3)
+        #expect(abs(log.offRouteSeconds - 1.1) < 1e-4)  // samples 10…20, 0.1 s each
+        #expect(log.trackingGaps.count == 1 && abs(log.trackingGaps[0].duration - 1.0) < 1e-6)
+        #expect(log.reroutes.count == 1)
+        #expect(log.maxLateral == 1.5)
+        #expect(log.trace.count >= 5) // every 0.5 s
+        #expect(log.outcome == .arrived) // arrival was detected before the user ended it
+        #expect(log.durationSeconds == 10)
+    }
+
+    @Test("Ground truth error and alignment events")
+    func groundTruthAndAlignment() {
+        var r = Self.recorder()
+        r.recordGroundTruth(position: SIMD3(0.3, 0.5, -9.6))
+        #expect(abs((r.log.groundTruthError ?? 0) - 0.5) < 1e-4)
+
+        let a = matrix_identity_float4x4
+        var b = matrix_identity_float4x4
+        b.columns.3 = SIMD4(0.05, 0, 0, 1)
+        r.recordAlignment(t: 1, anchorSwitched: false, current: a, target: b) // small, same anchor → ignored
+        r.recordAlignment(t: 2, anchorSwitched: true, current: a, target: b)
+        b.columns.3 = SIMD4(0.4, 0, 0, 1)
+        r.recordAlignment(t: 3, anchorSwitched: false, current: a, target: b)
+        r.recordAlignment(t: 3.5, anchorSwitched: false, current: a, target: b) // throttled
+        #expect(r.log.alignmentEvents.map(\.anchorSwitched) == [true, false])
+        #expect(abs(r.log.alignmentEvents[1].translationOffset - 0.4) < 1e-4)
+    }
+
+    @Test("Summary, store round trip and bundle export")
+    func summaryAndStore() throws {
+        var arrived = Self.recorder()
+        arrived.recordArrival(t: 20, distanceToTarget: 0.9)
+        arrived.recordGroundTruth(position: SIMD3(0, 0, -9.7))
+        arrived.finish(outcome: .cancelled, t: 25)
+        var cancelled = Self.recorder()
+        cancelled.recordReroute(t: 1, position: .zero, newRouteLength: 9)
+        cancelled.finish(outcome: .cancelled, t: 5)
+
+        let summary = NavigationRunSummary(runs: [arrived.log, cancelled.log])
+        #expect(summary.runCount == 2 && summary.arrivedCount == 1)
+        #expect(summary.arrivalRate == 0.5)
+        #expect(abs((summary.medianGroundTruthError ?? 0) - 0.3) < 1e-4)
+        #expect(summary.reroutesPerRun == 0.5)
+        #expect(abs((summary.medianRelocalizeSeconds ?? 0) - 4.2) < 1e-9)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("navlog-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = NavigationLogStore(rootURL: root)
+        try store.save(arrived.log)
+        try store.save(cancelled.log)
+        try store.save(cancelled.log) // overwrite, not duplicate
+        #expect(store.loadAll().count == 2)
+        #expect(store.loadAll(mapID: arrived.log.mapID).count == 1)
+        let bundle = try store.exportBundle(to: root.appendingPathComponent("export/all.json"))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        #expect(try decoder.decode([NavigationRunLog].self, from: Data(contentsOf: bundle)).count == 2)
+        store.deleteAll()
+        #expect(store.loadAll().isEmpty)
+    }
+}
+
+@Suite("POI management model")
+struct POIManagementTests {
+    @Test("Old manifests decode; entrance overrides the navigation target")
+    func decodesLegacyPOI() throws {
+        let legacy = """
+        {"id":"\(UUID().uuidString)","name":"活动室","category":"activityRoom","floorID":1,
+         "positionInMap":[1,0,2],"note":"","createdAt":0}
+        """
+        var poi = try JSONDecoder().decode(NamedPOI.self, from: Data(legacy.utf8))
+        #expect(poi.entrancePositionInMap == nil && !poi.isFavorite)
+        #expect(poi.navigationTarget == SIMD3(1, 0, 2))
+        poi.entrancePositionInMap = SIMD3(3, 0, 2)
+        let roundTrip = try JSONDecoder().decode(NamedPOI.self, from: JSONEncoder().encode(poi))
+        #expect(roundTrip.navigationTarget == SIMD3(3, 0, 2))
+    }
+
+    @Test("Destination list order and duplicate names")
+    func ordering() {
+        let pois = [
+            NamedPOI(name: "房间 10", category: .room, positionInMap: .zero),
+            NamedPOI(name: "房间 2", category: .room, positionInMap: .zero),
+            NamedPOI(name: "活动室", category: .activityRoom, positionInMap: .zero),
+            NamedPOI(name: "卫生间", category: .restroom, positionInMap: .zero, isFavorite: true),
+            NamedPOI(name: "房间 2", category: .room, positionInMap: .zero)
+        ]
+        #expect(pois.sortedForDestinationList.map(\.name) == ["卫生间", "房间 2", "房间 2", "房间 10", "活动室"])
+        #expect(pois.duplicateNames == ["房间 2"])
+    }
+}
+
+@Suite("Multi-anchor alignment fit")
+struct MultiAnchorAlignmentTests {
+    private static func transform(yawDegrees: Float, translation: SIMD3<Float>) -> simd_float4x4 {
+        var m = simd_float4x4(simd_quatf(angle: yawDegrees * .pi / 180, axis: SIMD3(0, 1, 0)))
+        m.columns.3 = SIMD4(translation, 1)
+        return m
+    }
+
+    private static func pose(_ p: SIMD3<Float>, yawDegrees: Float = 0) -> simd_float4x4 {
+        transform(yawDegrees: yawDegrees, translation: p)
+    }
+
+    @Test("Recovers yaw + translation from anchor positions even when each anchor's orientation is off")
+    func recoversTransform() throws {
+        let truth = Self.transform(yawDegrees: 37, translation: SIMD3(-0.8, 0.5, -2.4))
+        let mapPositions: [SIMD3<Float>] = [SIMD3(0, 0, 0), SIMD3(5, 0, 0.3), SIMD3(9.5, 0, 4), SIMD3(2, 0, 6)]
+        var nodes: [AnchorNode] = []
+        var live: [UUID: simd_float4x4] = [:]
+        for (i, p) in mapPositions.enumerated() {
+            let id = UUID()
+            nodes.append(AnchorNode(worldAnchorID: id, matrix: Self.pose(p)))
+            let w = truth * SIMD4(p, 1)
+            // Each anchor re-localized with a 2.5° orientation error (alternating sign) and 2 cm position noise.
+            live[id] = Self.pose(SIMD3(w.x + 0.02 * Float(i % 2), w.y, w.z), yawDegrees: 37 + (i % 2 == 0 ? 2.5 : -2.5))
+        }
+        let relocalizer = AnchorChainRelocalizer()
+        let head = truth * SIMD4(SIMD3<Float>(4, 1.6, 2), 1)
+        let fit = try #require(relocalizer.fitWorldFromMap(
+            headPositionInWorld: SIMD3(head.x, head.y, head.z), liveTrackedAnchors: live, savedNodes: nodes
+        ))
+        // A point 10 m from the anchors lands within a few cm; the single-anchor solve is off by > 30 cm.
+        let far = SIMD4<Float>(14, 0, 9, 1)
+        let expected = truth * far
+        #expect(simd_distance(fit * far, expected) < 0.06)
+        let single = relocalizer.solveWorldFromMap(liveAnchorPose: live[nodes[0].worldAnchorID]!, savedMapFromAnchor: nodes[0].matrix)
+        #expect(simd_distance(single * far, expected) > 0.3)
+    }
+
+    @Test("Drops a wrongly re-localized anchor; needs spread")
+    func outlierAndSpread() throws {
+        let truth = Self.transform(yawDegrees: -20, translation: SIMD3(3, 0, 1))
+        let mapPositions: [SIMD3<Float>] = [SIMD3(0, 0, 0), SIMD3(6, 0, 0), SIMD3(6, 0, 6), SIMD3(0, 0, 6)]
+        var nodes: [AnchorNode] = []
+        var live: [UUID: simd_float4x4] = [:]
+        for (i, p) in mapPositions.enumerated() {
+            let id = UUID()
+            nodes.append(AnchorNode(worldAnchorID: id, matrix: Self.pose(p)))
+            var w = truth * SIMD4(p, 1)
+            if i == 3 { w.x += 2.0 } // re-localized 2 m off
+            live[id] = Self.pose(SIMD3(w.x, w.y, w.z))
+        }
+        let relocalizer = AnchorChainRelocalizer()
+        let fit = try #require(relocalizer.fitWorldFromMap(headPositionInWorld: SIMD3(3, 1.6, 3), liveTrackedAnchors: live, savedNodes: nodes))
+        let probe = SIMD4<Float>(3, 0, 3, 1)
+        #expect(simd_distance(fit * probe, truth * probe) < 0.05)
+
+        // Two anchors 1 m apart do not pin the rotation: no fit.
+        let close = [nodes[0], AnchorNode(worldAnchorID: UUID(), matrix: Self.pose(SIMD3(1, 0, 0)))]
+        var closeLive: [UUID: simd_float4x4] = [close[0].worldAnchorID: live[nodes[0].worldAnchorID]!]
+        let w1 = truth * SIMD4<Float>(1, 0, 0, 1)
+        closeLive[close[1].worldAnchorID] = Self.pose(SIMD3(w1.x, w1.y, w1.z))
+        #expect(relocalizer.fitWorldFromMap(headPositionInWorld: .zero, liveTrackedAnchors: closeLive, savedNodes: close) == nil)
+    }
+
+    @Test("Rejects an anchor frame that puts the floor 0.6 m low (device log 12-06), accepts the corrected one")
+    func verticalPlausibility() {
+        let mapFloorY: Float = -1.589
+        // Before ARKit converged: worldFromMap t.y = 0.95, head at 1.55 → mapped floor at -0.64, head 2.19 above it.
+        let bad = Self.transform(yawDegrees: -111.2, translation: SIMD3(0.27, 0.95, -2.56))
+        let badCheck = AnchorChainRelocalizer.verticalPlausibility(
+            worldFromMap: bad, headInWorld: SIMD3(-0.21, 1.55, 0.43), mapFloorY: mapFloorY
+        )
+        #expect(!badCheck.isPlausible)
+        #expect(abs(badCheck.floorHeightInWorld + 0.64) < 0.02)
+
+        // After it corrected itself: floor at -0.03.
+        let good = Self.transform(yawDegrees: -79.3, translation: SIMD3(-1.10, 1.56, -2.41))
+        #expect(AnchorChainRelocalizer.verticalPlausibility(
+            worldFromMap: good, headInWorld: SIMD3(-3.15, 1.56, 12.56), mapFloorY: mapFloorY
+        ).isPlausible)
+        // Crouching (head 1.19 m) with the same alignment is still fine.
+        #expect(AnchorChainRelocalizer.verticalPlausibility(
+            worldFromMap: good, headInWorld: SIMD3(0.05, 1.19, 0.15), mapFloorY: mapFloorY
+        ).isPlausible)
+    }
+}

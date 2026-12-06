@@ -48,6 +48,67 @@ public struct AnchorChainRelocalizer: Sendable {
         liveAnchorPose * simd_inverse(savedMapFromAnchor)
     }
 
+    /// Gravity-aligned (yaw + translation) best fit of the map onto the world using every tracked anchor near
+    /// the user, weighted by distance to the head (Gaussian, `sigma`). A single anchor's re-localized
+    /// orientation is often off by 1–3°, which moves geometry 10 m away by 20–50 cm; the anchor *positions*
+    /// spread over several meters pin the rotation much better. Anchors that disagree with the fit by more
+    /// than `outlierMeters` (wrongly re-localized) are dropped and the fit is repeated.
+    /// Returns nil when fewer than two usable anchors span at least `minSpread` meters (use the single-anchor
+    /// alignment then).
+    public func fitWorldFromMap(
+        headPositionInWorld: SIMD3<Float>,
+        liveTrackedAnchors: [UUID: simd_float4x4],
+        savedNodes: [AnchorNode],
+        sigma: Float = 6,
+        maxDistance: Float = 18,
+        minSpread: Float = 2.5,
+        outlierMeters: Float = 0.6
+    ) -> simd_float4x4? {
+        struct Pair { let map: SIMD3<Float>; let world: SIMD3<Float>; let weight: Float }
+        var pairs: [Pair] = []
+        for node in savedNodes {
+            guard let live = liveTrackedAnchors[node.worldAnchorID] else { continue }
+            let world = live.translation
+            let d = simd_distance(SIMD2(world.x, world.z), SIMD2(headPositionInWorld.x, headPositionInWorld.z))
+            guard d <= maxDistance else { continue }
+            pairs.append(Pair(map: node.matrix.translation, world: world, weight: exp(-(d * d) / (2 * sigma * sigma))))
+        }
+
+        func solve(_ pairs: [Pair]) -> simd_float4x4? {
+            guard pairs.count >= 2 else { return nil }
+            let wSum = pairs.reduce(Float(0)) { $0 + $1.weight }
+            guard wSum > 1e-6 else { return nil }
+            let mapC = pairs.reduce(SIMD3<Float>.zero) { $0 + $1.map * $1.weight } / wSum
+            let worldC = pairs.reduce(SIMD3<Float>.zero) { $0 + $1.world * $1.weight } / wSum
+            // Horizontal spread of the anchors that actually carry weight.
+            let spread = pairs.filter { $0.weight > 0.05 }.map { simd_distance(SIMD2($0.map.x, $0.map.z), SIMD2(mapC.x, mapC.z)) }.max() ?? 0
+            guard spread * 2 >= minSpread else { return nil }
+            // 2D weighted Procrustes in XZ: rotation about +Y.
+            var sxx: Float = 0, sxy: Float = 0
+            for p in pairs {
+                let a = SIMD2(p.map.x - mapC.x, p.map.z - mapC.z)
+                let b = SIMD2(p.world.x - worldC.x, p.world.z - worldC.z)
+                sxx += p.weight * (a.x * b.x + a.y * b.y)
+                sxy += p.weight * (a.x * b.y - a.y * b.x)
+            }
+            // Angle that rotates map XZ onto world XZ (x→z positive), converted to a rotation about +Y.
+            let theta = atan2(sxy, sxx)
+            let rotation = simd_quatf(angle: -theta, axis: SIMD3(0, 1, 0))
+            let t = worldC - rotation.act(mapC)
+            var m = simd_float4x4(rotation)
+            m.columns.3 = SIMD4(t, 1)
+            return m
+        }
+
+        guard let first = solve(pairs) else { return nil }
+        let inliers = pairs.filter { p in
+            let mapped = first * SIMD4(p.map, 1)
+            return simd_distance(SIMD3(mapped.x, mapped.y, mapped.z), p.world) <= outlierMeters
+        }
+        if inliers.count == pairs.count { return first }
+        return solve(inliers)
+    }
+
     /// Selects the closest currently tracked anchor node with hysteresis to avoid rapid anchor flipping.
     public func selectBestAlignment(
         headPositionInWorld: SIMD3<Float>,
@@ -107,6 +168,38 @@ public struct AnchorChainRelocalizer: Sendable {
         var result = simd_matrix4x4(blendedQuat)
         result.columns.3 = SIMD4(blendedPos.x, blendedPos.y, blendedPos.z, 1)
         return BlendResult(transform: result, didHardSnap: false)
+    }
+
+    /// Height sanity check of an alignment against the user's head.
+    public struct VerticalPlausibility: Sendable, Equatable {
+        /// World height of the mapped floor under the head (visionOS puts the world origin on the floor, so ≈ 0).
+        public let floorHeightInWorld: Float
+        /// Head height above the mapped floor.
+        public let headAboveFloor: Float
+        public let isPlausible: Bool
+    }
+
+    /// Checks that `worldFromMap` puts the mapped floor where the real floor is.
+    ///
+    /// Right after launch visionOS can report restored WorldAnchors in a frame that is rigidly wrong as a
+    /// whole (seen on device: all anchors agreed with each other to 2 cm, but the floor came out 0.6 m low
+    /// and the overlay sat across the corridor, until ARKit corrected itself ~35 s later). Such a frame passes
+    /// every anchor-consistency test, so it is caught by height instead: the mapped floor must be within
+    /// `floorTolerance` of the world floor and the head at a human height above it.
+    public static func verticalPlausibility(
+        worldFromMap: simd_float4x4,
+        headInWorld: SIMD3<Float>,
+        mapFloorY: Float,
+        worldFloorY: Float = 0,
+        floorTolerance: Float = 0.35,
+        headHeightRange: ClosedRange<Float> = 0.5...2.1
+    ) -> VerticalPlausibility {
+        let headInMap = worldFromMap.inverse * SIMD4(headInWorld, 1)
+        let floorUnderHead = worldFromMap * SIMD4(headInMap.x, mapFloorY, headInMap.z, 1)
+        let floorHeight = floorUnderHead.y
+        let headAbove = headInWorld.y - floorHeight
+        let ok = abs(floorHeight - worldFloorY) <= floorTolerance && headHeightRange.contains(headAbove)
+        return VerticalPlausibility(floorHeightInWorld: floorHeight, headAboveFloor: headAbove, isPlausible: ok)
     }
 
     /// Extracts a gravity-aligned horizontal (yaw-only) origin transform from any headset pose.

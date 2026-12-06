@@ -102,8 +102,13 @@ struct FloatingScanHUDView: View {
                         .font(.title3.bold())
                         .foregroundStyle(.white)
                     navigationTargetList
-                    secondaryButton("退出导航") {
-                        coordinator.returnToLibrary()
+                    HStack(spacing: 6) {
+                        secondaryButton("重新定位") {
+                            Task { await coordinator.relocalizeAgain() }
+                        }
+                        secondaryButton("退出导航") {
+                            coordinator.returnToLibrary()
+                        }
                     }
                 }
             }
@@ -278,6 +283,7 @@ struct FloatingScanHUDView: View {
                 Label("已到达 \(coordinator.navigationTargetName ?? "")", systemImage: "checkmark.circle.fill")
                     .font(.title3.bold())
                     .foregroundStyle(.green)
+                groundTruthRow
                 primaryButton("选择下一个目的地", accent: .green) {
                     coordinator.stopNavigation()
                 }
@@ -297,12 +303,26 @@ struct FloatingScanHUDView: View {
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.85))
                 }
+                groundTruthRow
                 destructiveSecondaryButton("结束导航") {
                     coordinator.stopNavigation()
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Field test: stand on the real destination spot and tap to log the alignment error there.
+    @ViewBuilder
+    private var groundTruthRow: some View {
+        if let error = coordinator.currentGroundTruthError {
+            Text(String(format: "实际到达点偏差 %.2f 米", error))
+                .font(.caption.monospacedDigit().bold())
+                .foregroundStyle(error <= 0.5 ? .green : .orange)
+        }
+        secondaryButton(coordinator.currentGroundTruthError == nil ? "标记实际到达点" : "重新标记实际到达点") {
+            coordinator.markActualArrivalPoint()
+        }
     }
 
     private var instructionTint: Color {
@@ -322,12 +342,17 @@ struct FloatingScanHUDView: View {
         } else {
             ScrollView {
                 VStack(spacing: 5) {
-                    ForEach(coordinator.currentPOIs) { poi in
+                    ForEach(coordinator.currentPOIs.sortedForDestinationList) { poi in
                         let reachable = coordinator.isPOIReachable(poi)
                         Button {
                             Task { await coordinator.startNavigation(to: poi.id) }
                         } label: {
                             HStack(spacing: 6) {
+                                if poi.isFavorite {
+                                    Image(systemName: "star.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.yellow)
+                                }
                                 Image(systemName: poi.category.systemImage)
                                     .font(.caption)
                                     .foregroundStyle(color(for: poi.category))
@@ -377,7 +402,7 @@ struct FloatingScanHUDView: View {
                     destructiveSecondaryButton("撤销上个 POI") {
                         coordinator.undoLastPOI()
                     }
-                    secondaryButton(showPOIManager ? "收起列表" : "删除 POI(\(coordinator.currentPOIs.count))") {
+                    secondaryButton(showPOIManager ? "收起目的地管理" : "目的地管理(\(coordinator.currentPOIs.count))") {
                         withAnimation(.snappy) {
                             showPOIManager.toggle()
                             if showPOIManager { showPOICategories = false }
@@ -387,7 +412,7 @@ struct FloatingScanHUDView: View {
             }
 
             if showPOIManager {
-                poiDeleteList
+                poiManageList
             }
 
             HStack(spacing: 6) {
@@ -404,8 +429,16 @@ struct FloatingScanHUDView: View {
             }
 
             HStack(spacing: 6) {
+                secondaryButton(coordinator.showRealScaleModel ? "隐藏模型" : "显示模型") {
+                    coordinator.showRealScaleModel.toggle()
+                }
                 secondaryButton(coordinator.showNavMeshPreview ? "隐藏连通区" : "看门洞连通") {
                     coordinator.showNavMeshPreview.toggle()
+                }
+            }
+            HStack(spacing: 6) {
+                secondaryButton("重新定位") {
+                    Task { await coordinator.relocalizeAgain() }
                 }
                 secondaryButton("返回地图库") {
                     showPOICategories = false
@@ -464,6 +497,91 @@ struct FloatingScanHUDView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    /// 1:1 mapping: manage destinations on site — stand on the spot and set it as the navigation end point.
+    private var poiManageList: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("站到门内空地，点“设为终点”；☆ = 常用目的地。改名请用主面板。")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.7))
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach(coordinator.currentPOIs.sortedForDestinationList) { poi in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Button {
+                                    coordinator.setPOIFavorite(id: poi.id, !poi.isFavorite)
+                                } label: {
+                                    Image(systemName: poi.isFavorite ? "star.fill" : "star")
+                                        .font(.caption)
+                                        .foregroundStyle(poi.isFavorite ? .yellow : .white.opacity(0.6))
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
+                                }
+                                .hoverEffect(.highlight)
+                                Button {
+                                    coordinator.selectAndHighlightPOI(coordinator.highlightedPOIID == poi.id ? nil : poi.id)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: poi.category.systemImage)
+                                            .font(.caption2)
+                                            .foregroundStyle(color(for: poi.category))
+                                        Text(poi.name)
+                                            .font(.caption.bold())
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 2)
+                                        Text(poi.entrancePositionInMap == nil ? "未设终点" : "已设终点")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(poi.entrancePositionInMap == nil ? .white.opacity(0.5) : .green)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .hoverEffect(.highlight)
+                            }
+                            HStack(spacing: 5) {
+                                smallHUDButton("设为终点", tint: .green) {
+                                    coordinator.setPOIEntranceToCurrentPosition(id: poi.id)
+                                }
+                                if poi.entrancePositionInMap != nil {
+                                    smallHUDButton("清除终点", tint: .white) {
+                                        coordinator.clearPOIEntrance(id: poi.id)
+                                    }
+                                }
+                                smallHUDButton("移到此处", tint: .cyan) {
+                                    coordinator.movePOIToCurrentPosition(id: poi.id)
+                                }
+                                smallHUDButton("删除", tint: .red) {
+                                    coordinator.deletePOI(id: poi.id)
+                                    if coordinator.currentPOIs.isEmpty { showPOIManager = false }
+                                }
+                            }
+                        }
+                        .padding(6)
+                        .background(
+                            (coordinator.highlightedPOIID == poi.id ? Color.orange.opacity(0.30) : Color.white.opacity(0.08)),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                    }
+                }
+            }
+            .frame(maxHeight: 260)
+        }
+    }
+
+    private func smallHUDButton(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.bold())
+                .foregroundStyle(tint)
+                .frame(maxWidth: .infinity, minHeight: 26)
+                .background(tint.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .hoverEffect(.highlight)
     }
 
     @ViewBuilder

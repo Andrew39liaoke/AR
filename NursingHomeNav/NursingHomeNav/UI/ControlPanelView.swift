@@ -13,6 +13,7 @@ struct ControlPanelView: View {
     @State private var editPOICategory: POICategory = .room
     @State private var showRenameMapSheet = false
     @State private var renameMapText = ""
+    @State private var confirmClearLogs = false
 
     var body: some View {
         ScrollView {
@@ -219,6 +220,7 @@ struct ControlPanelView: View {
                             Label("已到达 \(coordinator.navigationTargetName ?? "")", systemImage: "checkmark.circle.fill")
                                 .font(.title.bold())
                                 .foregroundStyle(.green)
+                            groundTruthControls
                             Button("选择下一个目的地") { coordinator.stopNavigation() }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.green)
@@ -234,6 +236,7 @@ struct ControlPanelView: View {
                                     .font(.title3.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
+                            groundTruthControls
                             Button("结束导航", role: .destructive) { coordinator.stopNavigation() }
                                 .buttonStyle(.bordered)
                                 .controlSize(.large)
@@ -251,12 +254,15 @@ struct ControlPanelView: View {
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
-                        ForEach(manifest.pois) { poi in
+                        ForEach(manifest.pois.sortedForDestinationList) { poi in
                             let reachable = coordinator.isPOIReachable(poi)
                             Button {
                                 Task { await coordinator.startNavigation(to: poi.id) }
                             } label: {
                                 HStack(spacing: 12) {
+                                    if poi.isFavorite {
+                                        Image(systemName: "star.fill").foregroundStyle(.yellow)
+                                    }
                                     Image(systemName: poi.category.systemImage)
                                         .font(.title2)
                                         .foregroundStyle(color(for: poi.category))
@@ -286,12 +292,125 @@ struct ControlPanelView: View {
                     .padding(28)
             }
 
+            if coordinator.activeManifest != nil {
+                navigationLogCard
+            }
+
             Button("退出导航，返回地图库") {
                 coordinator.returnToLibrary()
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
         }
+        .confirmationDialog("清空这张地图的全部导航测试记录？", isPresented: $confirmClearLogs, titleVisibility: .visible) {
+            Button("清空记录", role: .destructive) { coordinator.clearNavigationRunLogs() }
+        }
+    }
+
+    // MARK: - Navigation test log
+
+    @ViewBuilder
+    private var groundTruthControls: some View {
+        HStack(spacing: 12) {
+            Button {
+                coordinator.markActualArrivalPoint()
+            } label: {
+                Label(coordinator.currentGroundTruthError == nil ? "标记实际到达点" : "重新标记", systemImage: "scope")
+            }
+            .buttonStyle(.bordered)
+            if let error = coordinator.currentGroundTruthError {
+                Text(String(format: "偏差 %.2f 米", error))
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(error <= 0.5 ? .green : .orange)
+            }
+        }
+        Text("测试用：站到真实目的地的位置上点一下，记录地图与现场的偏差。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private var navigationLogCard: some View {
+        let summary = coordinator.navigationRunSummary
+        let runs = coordinator.navigationRunLogs
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("导航测试记录（\(summary.runCount) 次）", systemImage: "chart.bar.doc.horizontal")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    coordinator.exportNavigationRunLogs()
+                } label: {
+                    Label("导出", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(runs.isEmpty)
+                if let url = coordinator.exportedNavLogURL {
+                    ShareLink(item: url) { Label("分享", systemImage: "paperplane") }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+                Button(role: .destructive) {
+                    confirmClearLogs = true
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(runs.isEmpty)
+            }
+
+            if runs.isEmpty {
+                Text("每次导航都会自动记录：定位用时、路线、重新规划、跟踪丢失、锚点切换和行走轨迹。到达后站到真实目的地点“标记实际到达点”，就能得到定位偏差。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                    metricCard(title: "到达率", value: String(format: "%.0f%%（%d/%d）", summary.arrivalRate * 100, summary.arrivedCount, summary.runCount))
+                    metricCard(title: "首次定位用时（中位）", value: summary.medianRelocalizeSeconds.map { String(format: "%.1f 秒", $0) } ?? "—")
+                    metricCard(title: "实际到达偏差（中位/最大）", value: summary.medianGroundTruthError.map {
+                        String(format: "%.2f / %.2f 米（%d 次）", $0, summary.maxGroundTruthError ?? $0, summary.groundTruthCount)
+                    } ?? "未标记")
+                    metricCard(title: "每次重新规划", value: String(format: "%.1f 次", summary.reroutesPerRun))
+                    metricCard(title: "每次跟踪丢失", value: String(format: "%.1f 次", summary.trackingGapsPerRun))
+                    metricCard(title: "每次锚点切换", value: String(format: "%.1f 次", summary.anchorSwitchesPerRun))
+                }
+
+                ForEach(runs.prefix(8)) { run in
+                    HStack(spacing: 10) {
+                        Image(systemName: run.outcome == .arrived ? "checkmark.circle.fill" : (run.outcome == .inProgress ? "clock" : "xmark.circle"))
+                            .foregroundStyle(run.outcome == .arrived ? .green : (run.outcome == .inProgress ? .blue : .orange))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(run.startedAt.formatted(date: .omitted, time: .shortened)) → \(run.targetName)")
+                                .font(.subheadline.bold())
+                            Text(Self.runDetail(run))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if let error = run.groundTruthError {
+                            Text(String(format: "%.2f m", error))
+                                .font(.subheadline.monospacedDigit().bold())
+                                .foregroundStyle(error <= 0.5 ? .green : .orange)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private static func runDetail(_ run: NavigationRunLog) -> String {
+        var parts = [String(format: "路线 %.0f 米", run.initialRouteLength)]
+        if let duration = run.durationSeconds { parts.append(String(format: "%.0f 秒", duration)) }
+        if let seconds = run.relocalizeSeconds { parts.append(String(format: "定位 %.0f 秒", seconds)) }
+        if !run.reroutes.isEmpty { parts.append("重规划 \(run.reroutes.count)") }
+        if !run.trackingGaps.isEmpty { parts.append("跟踪丢失 \(run.trackingGaps.count)") }
+        let switches = run.alignmentEvents.filter(\.anchorSwitched).count
+        if switches > 0 { parts.append("锚点切换 \(switches)") }
+        return parts.joined(separator: " · ")
     }
 
     private var navigationLocationText: String {
@@ -578,7 +697,7 @@ struct ControlPanelView: View {
                 // POI List + Highlight / Edit / Delete
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("沿途 POI 标注（\(manifest.pois.count)）")
+                        Text("目的地管理（\(manifest.pois.count) 个 POI）")
                             .font(.headline)
                         Spacer()
                         if coordinator.highlightedPOIID != nil {
@@ -595,55 +714,20 @@ struct ControlPanelView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(manifest.pois) { poi in
-                            let isSelected = coordinator.highlightedPOIID == poi.id
-                            HStack(spacing: 12) {
-                                Image(systemName: poi.category.systemImage)
-                                    .font(.title3)
-                                    .foregroundStyle(color(for: poi.category))
-                                    .frame(width: 28)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(poi.name)
-                                        .font(.headline)
-                                    Text("\(poi.category.displayTitle) · (\(String(format: "%.1f, %.1f", poi.positionInMap.x, poi.positionInMap.z))) m")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-
-                                Button(isSelected ? "已高亮" : "定位") {
-                                    coordinator.selectAndHighlightPOI(isSelected ? nil : poi.id)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(isSelected ? .orange : .gray.opacity(0.4))
-                                .controlSize(.small)
-
-                                Button {
-                                    editPOINameText = poi.name
-                                    editPOICategory = poi.category
-                                    editingPOI = poi
-                                } label: {
-                                    Image(systemName: "pencil")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-
-                                Button(role: .destructive) {
-                                    coordinator.deletePOI(id: poi.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            .padding(10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .fill(isSelected ? color(for: poi.category).opacity(0.18) : Color.clear)
-                            )
+                        ForEach(manifest.pois.sortedForDestinationList) { poi in
+                            poiManagementRow(poi)
                         }
                     }
+                    if !manifest.pois.duplicateNames.isEmpty {
+                        Label("有重名地点：\(manifest.pois.duplicateNames.sorted().joined(separator: "、"))。请改名，否则导航和连通性报告会混淆。", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    Text(coordinator.phase == .inspectingRealScale
+                         ? "绿色圆盘是导航终点。站到门内空地，在“更多”里点“设为导航终点”；老人常去的地方点 ☆ 设为常用，会排在目的地列表最前面。"
+                         : "切到 1:1 实景后，可以站到现场设置导航终点、移动地点标注。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(16)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -719,6 +803,103 @@ struct ControlPanelView: View {
         }
     }
 
+    // MARK: - POI management row
+
+    private func poiManagementRow(_ poi: NamedPOI) -> some View {
+        let isSelected = coordinator.highlightedPOIID == poi.id
+        let inRealScale = coordinator.phase == .inspectingRealScale
+        return HStack(spacing: 12) {
+            Button {
+                coordinator.setPOIFavorite(id: poi.id, !poi.isFavorite)
+            } label: {
+                Image(systemName: poi.isFavorite ? "star.fill" : "star")
+                    .foregroundStyle(poi.isFavorite ? .yellow : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(poi.isFavorite ? "取消常用" : "设为常用")
+
+            Image(systemName: poi.category.systemImage)
+                .font(.title3)
+                .foregroundStyle(color(for: poi.category))
+                .frame(width: 28)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(poi.name).font(.headline)
+                    if !coordinator.isPOIReachable(poi) {
+                        Text("未连通").font(.caption.bold()).foregroundStyle(.orange)
+                    }
+                }
+                Text(poi.category.displayTitle + " · " + entranceText(poi))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+
+            Button(isSelected ? "已高亮" : "定位") {
+                coordinator.selectAndHighlightPOI(isSelected ? nil : poi.id)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isSelected ? .orange : .gray.opacity(0.4))
+            .controlSize(.small)
+
+            Button {
+                editPOINameText = poi.name
+                editPOICategory = poi.category
+                editingPOI = poi
+            } label: {
+                Image(systemName: "pencil")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Menu {
+                Button {
+                    coordinator.setPOIEntranceToCurrentPosition(id: poi.id)
+                } label: {
+                    Label("设为导航终点（站在此处）", systemImage: "figure.stand")
+                }
+                .disabled(!inRealScale)
+                Button {
+                    coordinator.movePOIToCurrentPosition(id: poi.id)
+                } label: {
+                    Label("把地点标注移到这里", systemImage: "mappin.and.ellipse")
+                }
+                .disabled(!inRealScale)
+                if poi.entrancePositionInMap != nil {
+                    Button {
+                        coordinator.clearPOIEntrance(id: poi.id)
+                    } label: {
+                        Label("清除导航终点", systemImage: "arrow.uturn.backward")
+                    }
+                }
+                Divider()
+                Button(role: .destructive) {
+                    coordinator.deletePOI(id: poi.id)
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.button)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(isSelected ? color(for: poi.category).opacity(0.18) : Color.clear)
+        )
+    }
+
+    private func entranceText(_ poi: NamedPOI) -> String {
+        if let entrance = poi.entrancePositionInMap {
+            return String(format: "导航终点：已设置（距标注 %.1f 米）", entrance.horizontalDistance(to: poi.positionInMap))
+        }
+        return "导航终点：同地点标注"
+    }
+
     // MARK: - Sheets & Helpers
 
     private func poiEditSheet(poi: NamedPOI) -> some View {
@@ -733,6 +914,12 @@ struct ControlPanelView: View {
                 }
             }
             .pickerStyle(.menu)
+            let nameTaken = coordinator.isPOINameTaken(editPOINameText, excluding: poi.id)
+            if nameTaken {
+                Text("已有同名地点，请换一个名字（例如加上房号）。")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
             HStack {
                 Button("取消") { editingPOI = nil }
                     .buttonStyle(.bordered)
@@ -742,6 +929,7 @@ struct ControlPanelView: View {
                     editingPOI = nil
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(nameTaken || editPOINameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(24)

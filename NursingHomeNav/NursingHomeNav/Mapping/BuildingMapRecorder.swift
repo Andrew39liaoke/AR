@@ -223,7 +223,8 @@ final class BuildingMapRecorder {
         if let roomID, roomID != lastAnchorRoomID, nearestDist >= 2.5 {
             return .roomTransition
         }
-        if nearestDist >= 6.5 {
+        // Corridor anchors every ~5 m so long corridors always have one nearby for 1:1 alignment.
+        if nearestDist >= 5.0 {
             return .corridor
         }
         return nil

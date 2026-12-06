@@ -153,6 +153,7 @@ final class AppCoordinator {
     var showAnchors: Bool = true { didSet { workspaceRenderer.showAnchors = showAnchors } }
     var showPOIs: Bool = true { didSet { workspaceRenderer.showPOIs = showPOIs } }
     var showNavMeshPreview: Bool = false { didSet { workspaceRenderer.showNavMeshPreview = showNavMeshPreview } }
+    var showRealScaleModel: Bool = true { didSet { workspaceRenderer.showRealScaleModel = showRealScaleModel } }
 
     // Model export URLs (ready for ShareLink AirDrop)
     private(set) var exportedUSDZURL: URL?
@@ -167,6 +168,10 @@ final class AppCoordinator {
     private var sessionAlignments: [UUID: (generation: Int, worldFromMap: simd_float4x4, anchorID: UUID?)] = [:]
     private var relocalizeStartedAt: Date?
     private var relocalizeHintShown = false
+    private var alignmentSnapshots: [NavMeshDebugExporter.AlignmentSnapshot] = []
+    private var lastAlignmentSnapshotUptime: TimeInterval = 0
+    /// Since when the live anchor alignment has failed the floor-height check while inspecting (nil = passing).
+    private var implausibleAlignmentSince: TimeInterval?
     /// Baked NavMesh split into main floor / cut-off floor / furniture-top islands.
     private var navMeshRegion: NavMeshWalkableRegion?
     private var backgroundLoopTask: Task<Void, Never>?
@@ -174,6 +179,19 @@ final class AppCoordinator {
     private var isStartingResumeScan = false
     private var navigationSession: NavigationSession?
     private var lastUserFloorPosition: SIMD3<Float>?
+
+    // Navigation test logs (Documents/NavLogs)
+    private let navLogStore = NavigationLogStore.defaultStore()
+    private var runRecorder: NavigationRunRecorder?
+    private var runStartUptime: TimeInterval = 0
+    /// Relocalization info for the first walk after entering navigation.
+    private var pendingRelocalizeInfo: (seconds: Double?, reused: Bool)?
+    private(set) var navigationRunLogs: [NavigationRunLog] = []
+    private(set) var exportedNavLogURL: URL?
+    /// Ground-truth error of the current walk once "标记实际到达点" was tapped.
+    private(set) var currentGroundTruthError: Float?
+    var hasActiveRunLog: Bool { runRecorder != nil }
+    var navigationRunSummary: NavigationRunSummary { NavigationRunSummary(runs: navigationRunLogs) }
 
     init() {
         workspaceRenderer.realScaleRoot.addChild(guideRenderer.root)
@@ -420,9 +438,14 @@ final class AppCoordinator {
             let headInMap4 = mapFromWorld * SIMD4(pose.translation, 1)
             let headInMap = SIMD3(headInMap4.x, headInMap4.y, headInMap4.z)
             let floorY = activeCleanedGeometry?.floors.first?.baseElevationY ?? (headInMap.y - 1.55)
-            let existingCount = manifest.pois.filter { $0.category == category }.count
             let trimmed = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let resolvedName = trimmed.isEmpty ? "\(category.displayTitle) \(existingCount + 1)" : trimmed
+            var number = manifest.pois.filter { $0.category == category }.count + 1
+            while isPOINameTaken("\(category.displayTitle) \(number)", excluding: nil) { number += 1 }
+            let resolvedName = trimmed.isEmpty ? "\(category.displayTitle) \(number)" : trimmed
+            if isPOINameTaken(resolvedName, excluding: nil) {
+                statusMessage = "已有名为“\(resolvedName)”的地点，请换一个名字。"
+                return
+            }
 
             let newPOI = NamedPOI(
                 name: resolvedName,
@@ -676,7 +699,9 @@ final class AppCoordinator {
             }
 
             // Same map already aligned in this ARKit session: the world origin has not changed, reuse it.
+            refreshNavigationRunLogs()
             if restoreSessionAlignment(mapID: manifest.mapID) {
+                pendingRelocalizeInfo = (nil, true)
                 statusMessage = manifest.pois.isEmpty ? statusMessage : "已沿用本次定位结果，请选择目的地。"
                 startInspectionHUDLoop()
                 return
@@ -763,6 +788,10 @@ final class AppCoordinator {
     func updatePOI(id: UUID, newName: String, newCategory: POICategory) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let mapID = activeManifest?.mapID else { return }
+        guard !isPOINameTaken(trimmed, excluding: id) else {
+            statusMessage = "已有名为“\(trimmed)”的地点，请换一个名字。"
+            return
+        }
         if let updated = try? mapStore.updateManifest(mapID: mapID, mutate: { manifest in
             if let idx = manifest.pois.firstIndex(where: { $0.id == id }) {
                 manifest.pois[idx].name = trimmed
@@ -832,12 +861,13 @@ final class AppCoordinator {
             return
         }
 
-        if feet.horizontalDistance(to: poi.positionInMap) <= 1.0 {
+        if feet.horizontalDistance(to: poi.navigationTarget) <= 1.0 {
             statusMessage = "你已经在“\(poi.name)”附近了。"
             voice.speak("您已经在\(poi.name)附近")
             return
         }
 
+        finishRunLog(outcome: .cancelled)
         guideRenderer.clear()
         navigationSession = nil
         navigationTargetID = poi.id
@@ -848,7 +878,7 @@ final class AppCoordinator {
         highlightedPOIID = poi.id
 
         isComputingRoute = true
-        let raw = await navEngine.computePath(from: feet, to: poi.positionInMap)
+        let raw = await navEngine.computePath(from: feet, to: poi.navigationTarget)
         isComputingRoute = false
         guard navigationTargetID == poi.id else { return } // cancelled meanwhile
 
@@ -870,7 +900,26 @@ final class AppCoordinator {
         )
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler())
         if let mapID = activeManifest?.mapID {
-            NavMeshDebugExporter.exportRoute(mapID: mapID, target: poi.name, start: feet, goal: poi.positionInMap, path: route.rawPoints, worldFromMap: currentWorldFromMap)
+            NavMeshDebugExporter.exportRoute(mapID: mapID, target: poi.name, start: feet, goal: poi.navigationTarget, path: route.rawPoints, worldFromMap: currentWorldFromMap)
+        }
+        if let manifest = activeManifest {
+            let relocalize = pendingRelocalizeInfo ?? (nil, true)
+            pendingRelocalizeInfo = nil
+            runStartUptime = ProcessInfo.processInfo.systemUptime
+            currentGroundTruthError = nil
+            runRecorder = NavigationRunRecorder(
+                mapID: manifest.mapID,
+                mapName: manifest.displayName,
+                targetID: poi.id,
+                targetName: poi.name,
+                targetPosition: poi.navigationTarget,
+                startPosition: feet,
+                route: route.rawPoints,
+                routeLength: route.totalLength,
+                relocalizeSeconds: relocalize.seconds,
+                reusedAlignment: relocalize.reused
+            )
+            saveRunLog()
         }
         navigationRemainingMeters = route.totalLength
         navigationInstruction = "直行"
@@ -880,6 +929,7 @@ final class AppCoordinator {
 
     /// Ends navigation (user tapped "结束导航" / "完成", or the map/mode changed).
     func stopNavigation(silently: Bool = false) {
+        finishRunLog(outcome: silently ? .interrupted : .cancelled)
         let wasActive = navigationTargetID != nil
         navigationSession = nil
         navigationTargetID = nil
@@ -909,6 +959,7 @@ final class AppCoordinator {
         let now = ProcessInfo.processInfo.systemUptime
         let update = session.update(userFloorPosition: feet, userForward: SIMD3(forward4.x, forward4.y, forward4.z), now: now)
         navigationSession = session
+        runRecorder?.recordSample(t: now - runStartUptime, position: feet, lateral: update.lateralDistanceFromRoute)
         navigationInstruction = update.instruction
         navigationRemainingMeters = update.remainingDistance
         guideRenderer.updateProgress(distanceAlongRoute: update.distanceAlongRoute, userPosition: headInMap, isApproaching: update.isApproaching)
@@ -917,6 +968,8 @@ final class AppCoordinator {
             voice.speak(session.spokenText(for: announcement))
         }
         if update.hasArrived {
+            runRecorder?.recordArrival(t: now - runStartUptime, distanceToTarget: feet.horizontalDistance(to: session.route.destination ?? feet))
+            saveRunLog()
             navigationHasArrived = true
             guideRenderer.playArrival()
             statusMessage = "已到达“\(session.targetName)”。"
@@ -933,7 +986,7 @@ final class AppCoordinator {
         guard let targetID = navigationTargetID,
               let poi = currentPOIs.first(where: { $0.id == targetID }) else { return }
         isComputingRoute = true
-        let raw = await navEngine.computePath(from: feet, to: poi.positionInMap)
+        let raw = await navEngine.computePath(from: feet, to: poi.navigationTarget)
         isComputingRoute = false
         let now = ProcessInfo.processInfo.systemUptime
         guard navigationTargetID == targetID, !navigationHasArrived else { return }
@@ -943,6 +996,7 @@ final class AppCoordinator {
         }
         let (route, maneuvers) = built
         navigationSession?.replaceRoute(route, maneuvers: maneuvers, now: now)
+        runRecorder?.recordReroute(t: now - runStartUptime, position: feet, newRouteLength: route.totalLength)
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler())
         voice.speak("已为您重新规划路线")
     }
@@ -965,6 +1019,133 @@ final class AppCoordinator {
         let feet = region.userFloorPosition(headInMap: SIMD3(head4.x, head4.y, head4.z))
         if let feet { lastUserFloorPosition = feet }
         return feet ?? lastUserFloorPosition
+    }
+
+    // MARK: - Navigation Test Logs
+
+    /// Head position projected to the floor in map coordinates (not snapped onto the NavMesh).
+    private func currentHeadFloorPositionInMap() -> SIMD3<Float>? {
+        let sample = sensing.sampleDevicePose()
+        guard sample.isTracked, let pose = sample.pose, isRealScaleAligned else { return nil }
+        let head4 = simd_inverse(currentWorldFromMap) * SIMD4(pose.translation, 1)
+        let head = SIMD3(head4.x, head4.y, head4.z)
+        let floorY = navMeshRegion?.mainFloorHeight(at: head - SIMD3(0, 1.55, 0)) ?? (head.y - 1.55)
+        return SIMD3(head.x, floorY, head.z)
+    }
+
+    /// Field-test ground truth: the user stands on the real destination spot and taps this; the gap to the
+    /// destination in the aligned map is the alignment error there.
+    func markActualArrivalPoint() {
+        guard runRecorder != nil else {
+            statusMessage = "请在导航中或刚到达时使用“标记实际到达点”。"
+            return
+        }
+        guard let position = currentHeadFloorPositionInMap() else {
+            statusMessage = "暂未获取稳定位姿，请原地稍停后再标记。"
+            return
+        }
+        runRecorder?.recordGroundTruth(position: position)
+        currentGroundTruthError = runRecorder?.log.groundTruthError
+        saveRunLog()
+        let error = currentGroundTruthError ?? 0
+        statusMessage = String(format: "已记录实际到达点：与地图上的目的地相差 %.2f 米。", error)
+        voice.speak(String(format: "已记录，偏差%.1f米", error))
+    }
+
+    private func saveRunLog() {
+        guard let log = runRecorder?.log else { return }
+        try? navLogStore.save(log)
+        refreshNavigationRunLogs()
+    }
+
+    private func finishRunLog(outcome: NavigationRunLog.Outcome) {
+        guard var recorder = runRecorder else { return }
+        recorder.finish(outcome: outcome, t: ProcessInfo.processInfo.systemUptime - runStartUptime)
+        runRecorder = recorder
+        saveRunLog()
+        runRecorder = nil
+        currentGroundTruthError = nil
+    }
+
+    func refreshNavigationRunLogs() {
+        navigationRunLogs = navLogStore.loadAll(mapID: activeManifest?.mapID)
+    }
+
+    func exportNavigationRunLogs() {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NursingHomeNavLogs", isDirectory: true)
+            .appendingPathComponent("导航测试记录_\(activeManifest?.displayName ?? "全部").json")
+        exportedNavLogURL = try? navLogStore.exportBundle(mapID: activeManifest?.mapID, to: url)
+        statusMessage = exportedNavLogURL == nil ? "导出导航记录失败。" : "已生成导航记录文件，可点“分享”发送。"
+    }
+
+    func clearNavigationRunLogs() {
+        navLogStore.deleteAll(mapID: activeManifest?.mapID)
+        exportedNavLogURL = nil
+        refreshNavigationRunLogs()
+        statusMessage = "已清空这张地图的导航测试记录。"
+    }
+
+    // MARK: - POI Management
+
+    private func mutatePOI(_ id: UUID, message: String, _ change: @escaping (inout NamedPOI) -> Void) {
+        guard let mapID = activeManifest?.mapID else { return }
+        if let updated = try? mapStore.updateManifest(mapID: mapID, mutate: { manifest in
+            if let idx = manifest.pois.firstIndex(where: { $0.id == id }) { change(&manifest.pois[idx]) }
+        }) {
+            activeManifest = updated
+            workspaceRenderer.updatePOIs(updated.pois, highlightedID: highlightedPOIID)
+            refreshNavMeshHealthReport()
+            refreshSavedMaps()
+            statusMessage = message
+        }
+    }
+
+    /// Name already used by another POI of this map (reports and voice prompts refer to POIs by name).
+    func isPOINameTaken(_ name: String, excluding id: UUID?) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return currentPOIs.contains { $0.id != id && $0.name == trimmed }
+    }
+
+    func setPOIFavorite(id: UUID, _ favorite: Bool) {
+        guard let poi = currentPOIs.first(where: { $0.id == id }) else { return }
+        mutatePOI(id, message: favorite ? "已将“\(poi.name)”设为常用目的地。" : "已取消“\(poi.name)”的常用标记。") { $0.isFavorite = favorite }
+    }
+
+    /// 1:1 mapping view: makes the spot the user stands on the POI's navigation end point.
+    func setPOIEntranceToCurrentPosition(id: UUID) {
+        guard phase == .inspectingRealScale, isRealScaleAligned else {
+            statusMessage = "请先切到 1:1 实景并完成对齐，再站到导航终点上设置。"
+            return
+        }
+        guard let poi = currentPOIs.first(where: { $0.id == id }) else { return }
+        guard let head = currentHeadFloorPositionInMap() else {
+            statusMessage = "暂未获取稳定位姿，请原地稍停后再设置。"
+            return
+        }
+        guard let feet = navMeshRegion?.userFloorPosition(headInMap: SIMD3(head.x, head.y + 1.55, head.z)) else {
+            statusMessage = "你站的位置不在主通道可通行区域内，请换到门内空地再设置。"
+            return
+        }
+        mutatePOI(id, message: String(format: "已把“%@”的导航终点设为当前位置（距地点标注 %.1f 米）。", poi.name, feet.horizontalDistance(to: poi.positionInMap))) {
+            $0.entrancePositionInMap = feet
+        }
+    }
+
+    func clearPOIEntrance(id: UUID) {
+        guard let poi = currentPOIs.first(where: { $0.id == id }) else { return }
+        mutatePOI(id, message: "“\(poi.name)”的导航终点已恢复为地点标注位置。") { $0.entrancePositionInMap = nil }
+    }
+
+    /// 1:1 mapping view: moves the POI label to where the user stands.
+    func movePOIToCurrentPosition(id: UUID) {
+        guard phase == .inspectingRealScale, isRealScaleAligned,
+              let poi = currentPOIs.first(where: { $0.id == id }),
+              let head = currentHeadFloorPositionInMap() else {
+            statusMessage = "请先切到 1:1 实景并完成对齐，再站到地点上移动标注。"
+            return
+        }
+        mutatePOI(id, message: "已把“\(poi.name)”移动到当前位置。") { $0.positionInMap = head }
     }
 
     // MARK: - Model Export (.usdz / .obj)
@@ -1115,22 +1296,44 @@ final class AppCoordinator {
                             savedNodes: manifest.anchorNodes,
                             currentAnchorID: self.matchedRelocalizeAnchorID
                         ) {
+                            let target = self.fittedWorldFromMap(match: match, headInWorld: pose.translation, nodes: manifest.anchorNodes)
+                            let check = self.verticalCheck(target, headInWorld: pose.translation)
+                            if !check.isPlausible {
+                                let now = ProcessInfo.processInfo.systemUptime
+                                let since = self.implausibleAlignmentSince ?? now
+                                self.implausibleAlignmentSince = since
+                                if now - since > 1.0 {
+                                    self.dropImplausibleAlignment(check)
+                                }
+                                try? await Task.sleep(for: .milliseconds(100))
+                                continue
+                            }
+                            self.implausibleAlignmentSince = nil
+                            self.runRecorder?.recordAlignment(
+                                t: ProcessInfo.processInfo.systemUptime - self.runStartUptime,
+                                anchorSwitched: match.anchorID != self.matchedRelocalizeAnchorID,
+                                current: self.currentWorldFromMap,
+                                target: target
+                            )
                             self.matchedRelocalizeAnchorID = match.anchorID
                             self.nearestRelocalizeAnchorDistance = match.distanceToHead
                             let blended = self.relocalizer.blendTransform(
                                 current: self.currentWorldFromMap,
-                                target: match.worldFromMap,
+                                target: target,
                                 alpha: 0.15
                             )
                             self.currentWorldFromMap = blended.transform
                             self.workspaceRenderer.updateRealScaleTransform(blended.transform)
                         }
                         self.rememberAlignment()
+                        self.recordAlignmentSnapshot(reason: "tick")
                         self.updateNavigation(headPoseInWorld: pose)
                     } else if self.phase == .relocalizingForRealScale || self.phase == .relocalizingForResumeScan {
                         self.tryRelocalizeRealScale(using: self.sensing.liveTrackedWorldAnchors)
                         self.updateRelocalizeHint()
                     }
+                } else if self.runRecorder != nil, !self.navigationHasArrived {
+                    self.runRecorder?.recordTrackingLost(t: ProcessInfo.processInfo.systemUptime - self.runStartUptime)
                 }
                 try? await Task.sleep(for: .milliseconds(100))
             }
@@ -1160,6 +1363,93 @@ final class AppCoordinator {
         }
     }
 
+    /// Multi-anchor best fit around the user when enough tracked anchors are spread out, otherwise the
+    /// nearest anchor's own alignment.
+    private func fittedWorldFromMap(match: AnchorChainRelocalizer.AlignmentMatch, headInWorld: SIMD3<Float>, nodes: [AnchorNode]) -> simd_float4x4 {
+        relocalizer.fitWorldFromMap(
+            headPositionInWorld: headInWorld,
+            liveTrackedAnchors: sensing.liveTrackedWorldAnchors,
+            savedNodes: nodes
+        ) ?? match.worldFromMap
+    }
+
+    /// Records the anchors / alignment for offline diagnosis (every 3 s while aligned, and on events).
+    private func recordAlignmentSnapshot(reason: String, force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now - lastAlignmentSnapshotUptime >= 3, let manifest = activeManifest else { return }
+        lastAlignmentSnapshotUptime = now
+        let live = sensing.liveTrackedWorldAnchors
+        let devicePose = sensing.sampleDevicePose().pose
+        let head = devicePose?.translation ?? .zero
+        let fitted = relocalizer.fitWorldFromMap(headPositionInWorld: head, liveTrackedAnchors: live, savedNodes: manifest.anchorNodes)
+        let snapshot = NavMeshDebugExporter.AlignmentSnapshot(
+            exportedAt: Date(),
+            reason: reason,
+            phase: "\(phase)",
+            mode: "\(mode)",
+            headInWorld: [head.x, head.y, head.z],
+            worldFromDevice: devicePose?.flatColumnMajorArray,
+            floorHeightInWorld: devicePose == nil ? nil : verticalCheck(currentWorldFromMap, headInWorld: head).floorHeightInWorld,
+            worldFromMapInUse: currentWorldFromMap.flatColumnMajorArray,
+            fittedWorldFromMap: fitted?.flatColumnMajorArray,
+            nearestAnchorID: matchedRelocalizeAnchorID?.uuidString,
+            trackedAnchorCount: manifest.anchorNodes.filter { live[$0.worldAnchorID] != nil }.count,
+            anchors: manifest.anchorNodes.map { node in
+                .init(
+                    id: node.worldAnchorID.uuidString,
+                    kind: node.kind.rawValue,
+                    mapFromAnchor: node.mapFromAnchor,
+                    worldFromAnchor: live[node.worldAnchorID]?.flatColumnMajorArray
+                )
+            }
+        )
+        alignmentSnapshots.append(snapshot)
+        if alignmentSnapshots.count > 120 { alignmentSnapshots.removeFirst(alignmentSnapshots.count - 120) }
+        NavMeshDebugExporter.exportAlignment(mapID: manifest.mapID, snapshots: alignmentSnapshots)
+    }
+
+    /// Drops the current / remembered alignment for this map and re-localizes from the WorldAnchors.
+    func relocalizeAgain() async {
+        guard let manifest = activeManifest, !manifest.anchorNodes.isEmpty else { return }
+        recordAlignmentSnapshot(reason: "relocalizeAgain(before)", force: true)
+        sessionAlignments[manifest.mapID] = nil
+        isRealScaleAligned = false
+        matchedRelocalizeAnchorID = nil
+        workspaceRenderer.setInspectionMode(miniature: false, realScale: false)
+        phase = .relocalizingForRealScale
+        beginRelocalizeTiming()
+        statusMessage = "正在重新定位：请原地缓慢环视四周..."
+        await sensing.syncAllWorldAnchors()
+        tryRelocalizeRealScale(using: sensing.liveTrackedWorldAnchors)
+        startInspectionHUDLoop()
+    }
+
+    /// The live anchors stopped matching the floor (ARKit re-shuffled its world frame): hide the overlay and
+    /// re-localize instead of keeping a misplaced model in view.
+    private func dropImplausibleAlignment(_ check: AnchorChainRelocalizer.VerticalPlausibility) {
+        guard let manifest = activeManifest else { return }
+        recordAlignmentSnapshot(reason: "droppedImplausible", force: true)
+        implausibleAlignmentSince = nil
+        sessionAlignments[manifest.mapID] = nil
+        isRealScaleAligned = false
+        matchedRelocalizeAnchorID = nil
+        workspaceRenderer.setInspectionMode(miniature: false, realScale: false)
+        phase = .relocalizingForRealScale
+        beginRelocalizeTiming()
+        statusMessage = implausibleAlignmentMessage(check)
+    }
+
+    /// Mapped floor height check (see `AnchorChainRelocalizer.verticalPlausibility`).
+    private func verticalCheck(_ worldFromMap: simd_float4x4, headInWorld: SIMD3<Float>) -> AnchorChainRelocalizer.VerticalPlausibility {
+        let mapFloorY = activeManifest?.floors.first?.baseElevationY ?? -1.55
+        return AnchorChainRelocalizer.verticalPlausibility(worldFromMap: worldFromMap, headInWorld: headInWorld, mapFloorY: mapFloorY)
+    }
+
+    private func implausibleAlignmentMessage(_ check: AnchorChainRelocalizer.VerticalPlausibility) -> String {
+        let offset = String(format: "%.1f", abs(check.floorHeightInWorld))
+        return "空间锚点还没校准好（地面偏差 \(offset) m），先不显示模型：请在附近慢慢走几步，环视墙面和家具，系统校准后会自动对齐。"
+    }
+
     private func rememberAlignment() {
         guard isRealScaleAligned, sensing.isRunning, let mapID = activeManifest?.mapID else { return }
         sessionAlignments[mapID] = (sensing.generation, currentWorldFromMap, matchedRelocalizeAnchorID)
@@ -1168,6 +1458,13 @@ final class AppCoordinator {
     /// Reuses this session's alignment for `mapID` (valid while ARKit has not been restarted).
     private func restoreSessionAlignment(mapID: UUID) -> Bool {
         guard sensing.isRunning, let saved = sessionAlignments[mapID], saved.generation == sensing.generation else { return false }
+        // ARKit may have shifted its world frame since (same session): only reuse it if the floor still lines up.
+        guard let head = sensing.sampleDevicePose().pose?.translation,
+              verticalCheck(saved.worldFromMap, headInWorld: head).isPlausible else {
+            sessionAlignments[mapID] = nil
+            return false
+        }
+        defer { recordAlignmentSnapshot(reason: "restoredSessionAlignment", force: true) }
         currentWorldFromMap = saved.worldFromMap
         matchedRelocalizeAnchorID = saved.anchorID
         isRealScaleAligned = true
@@ -1207,11 +1504,21 @@ final class AppCoordinator {
             return
         }
 
+        let fitted = fittedWorldFromMap(match: match, headInWorld: headPos, nodes: manifest.anchorNodes)
+        let check = verticalCheck(fitted, headInWorld: headPos)
+        guard check.isPlausible else {
+            // Anchors are back but ARKit has not converged yet: keep waiting instead of showing a misplaced model.
+            statusMessage = implausibleAlignmentMessage(check)
+            recordAlignmentSnapshot(reason: "rejectedImplausible")
+            return
+        }
         matchedRelocalizeAnchorID = match.anchorID
         nearestRelocalizeAnchorDistance = match.distanceToHead
-        currentWorldFromMap = match.worldFromMap
+        currentWorldFromMap = fitted
+        implausibleAlignmentSince = nil
         isRealScaleAligned = true
         rememberAlignment()
+        recordAlignmentSnapshot(reason: "relocalized", force: true)
         let relocalizeSeconds = relocalizeStartedAt.map { Date().timeIntervalSince($0) }
         relocalizeStartedAt = nil
         if let relocalizeSeconds { print(String(format: "[Nav] relocalized in %.1f s", relocalizeSeconds)) }
@@ -1223,10 +1530,11 @@ final class AppCoordinator {
             return
         }
 
-        workspaceRenderer.updateRealScaleTransform(match.worldFromMap)
+        workspaceRenderer.updateRealScaleTransform(currentWorldFromMap)
         workspaceRenderer.setInspectionMode(miniature: false, realScale: true)
         phase = .inspectingRealScale
         if mode == .navigation {
+            pendingRelocalizeInfo = (relocalizeSeconds, false)
             let took = relocalizeSeconds.map { String(format: "（用时 %.0f 秒）", $0) } ?? ""
             statusMessage = "定位完成\(took)，请选择目的地。"
             voice.speak("定位完成，请选择目的地")
