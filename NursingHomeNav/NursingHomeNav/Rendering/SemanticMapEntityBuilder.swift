@@ -14,28 +14,57 @@ enum MapRenderStyle {
 /// trajectory ribbons, WorldAnchor pins, and Billboard 3D POI nameplates.
 @MainActor
 enum SemanticMapEntityBuilder {
-    /// Builds one `ModelEntity` per non-empty semantic layer (`floor`, `wall`, `door`, `window`, `furniture`, `stairs`, `ceiling`).
-    static func buildSemanticLayers(
-        from cleaned: CleanedBuildingGeometry,
+    /// Generates one `MeshResource` per non-empty semantic layer off the main actor. The 1:1 overlay and
+    /// the miniature share these resources and differ only in material, so each layer is generated once.
+    static func buildSemanticLayerMeshes(
+        from cleaned: CleanedBuildingGeometry
+    ) async -> [MapVisualLayer: MeshResource] {
+        var result: [MapVisualLayer: MeshResource] = [:]
+        for layer in MapVisualLayer.allCases {
+            guard let smooth = cleaned.layeredMeshes[layer], !smooth.isEmpty else { continue }
+            guard let mesh = try? await makeMeshResource(
+                name: "Layer_\(layer.rawValue)",
+                positions: smooth.vertices,
+                normals: smooth.normals,
+                indices: smooth.triangleIndices
+            ) else { continue }
+            result[layer] = mesh
+        }
+        return result
+    }
+
+    /// One `ModelEntity` per semantic layer (`floor`, `wall`, `door`, `window`, `furniture`, `stairs`, `ceiling`).
+    static func makeSemanticLayerEntities(
+        meshes: [MapVisualLayer: MeshResource],
         style: MapRenderStyle
     ) -> [MapVisualLayer: ModelEntity] {
         var result: [MapVisualLayer: ModelEntity] = [:]
-        for layer in MapVisualLayer.allCases {
-            guard let smooth = cleaned.layeredMeshes[layer], !smooth.isEmpty else { continue }
-            guard let mesh = try? makeMeshResource(name: "Layer_\(layer.rawValue)", smooth: smooth) else { continue }
-            let material = makeLayerMaterial(layer: layer, style: style)
-            let entity = ModelEntity(mesh: mesh, materials: [material])
+        for (layer, mesh) in meshes {
+            let entity = ModelEntity(mesh: mesh, materials: [makeLayerMaterial(layer: layer, style: style)])
             entity.name = "SemanticLayer_\(layer.rawValue)"
             result[layer] = entity
         }
         return result
     }
 
-    /// Lightweight live translucent coverage mesh rendered in real time while walking & scanning
-    /// so missed wall corners or floor gaps are immediately visible.
-    static func buildLiveScanChunkEntity(from chunk: CapturedMeshChunk) -> ModelEntity? {
+    /// Cheap stand-in for a saved map while resume-scanning over it: same meshes as the 1:1 overlay,
+    /// but unlit (no lighting cost on hundreds of thousands of translucent faces), same colours / opacity.
+    static func makeResumeOverlayEntity(layer: MapVisualLayer, mesh: MeshResource) -> ModelEntity {
+        let c = layer.rgbColor
+        var mat = UnlitMaterial(color: UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1.0))
+        mat.blending = .transparent(opacity: .init(floatLiteral: realScaleOverlayOpacity(for: layer)))
+        mat.faceCulling = .none
+        let entity = ModelEntity(mesh: mesh, materials: [mat])
+        entity.name = "ResumeOverlay_\(layer.rawValue)"
+        return entity
+    }
+
+    /// Live coverage geometry of one scanned chunk with ceiling faces dropped (overhead triangles only
+    /// clutter the view). Pure data work: safe to run off the main actor.
+    nonisolated static func liveScanGeometry(
+        from chunk: CapturedMeshChunk
+    ) -> (positions: [SIMD3<Float>], indices: [UInt32])? {
         guard !chunk.vertices.isEmpty, chunk.triangleIndices.count >= 3 else { return nil }
-        // Exclude ceiling faces from live scan preview so overhead triangles never clutter view.
         var keptIndices: [UInt32] = []
         keptIndices.reserveCapacity(chunk.triangleIndices.count)
         let faceCount = chunk.faceCount
@@ -47,20 +76,95 @@ enum SemanticMapEntityBuilder {
             keptIndices.append(chunk.triangleIndices[f * 3 + 2])
         }
         guard keptIndices.count >= 3 else { return nil }
+        return (chunk.vertices, keptIndices)
+    }
 
-        var descriptor = MeshDescriptor(name: "LiveScan_\(chunk.id.uuidString.prefix(6))")
-        descriptor.positions = MeshBuffers.Positions(chunk.vertices)
-        descriptor.primitives = .triangles(keptIndices)
-        guard let mesh = try? MeshResource.generate(from: [descriptor]) else { return nil }
-
+    /// Material shared by every live scan chunk.
+    static let liveScanMaterial: UnlitMaterial = {
         var mat = UnlitMaterial(color: UIColor(red: 0.28, green: 0.82, blue: 0.86, alpha: 0.24))
         mat.blending = .transparent(opacity: .init(floatLiteral: 0.22))
         mat.faceCulling = .none
+        return mat
+    }()
 
-        let entity = ModelEntity(mesh: mesh, materials: [mat])
-        entity.name = "LiveChunk_\(chunk.id)"
-        return entity
+    /// Builds a mesh off the main actor (`MeshResource.generate` is synchronous on the main actor).
+    nonisolated static func makeMeshResource(
+        name: String,
+        positions: [SIMD3<Float>],
+        normals: [SIMD3<Float>]? = nil,
+        indices: [UInt32]
+    ) async throws -> MeshResource {
+        var descriptor = MeshDescriptor(name: name)
+        descriptor.positions = MeshBuffers.Positions(positions)
+        if let normals {
+            descriptor.normals = MeshBuffers.Normals(normals)
+        }
+        descriptor.primitives = .triangles(indices)
+        return try await MeshResource(from: [descriptor])
     }
+
+    // MARK: - Trajectory beads
+
+    /// Beads per merged mesh. One entity per bead meant ~1800 separately generated meshes and transparent
+    /// draw calls for a resumed map; batching keeps the look and needs a few dozen draw calls.
+    static let beadsPerBatch = 64
+
+    static func trajectoryBeadMaterial(colorAlpha: CGFloat, opacity: Float) -> UnlitMaterial {
+        var mat = UnlitMaterial(color: UIColor(red: 0.16, green: 0.94, blue: 0.56, alpha: colorAlpha))
+        mat.blending = .transparent(opacity: .init(floatLiteral: opacity))
+        return mat
+    }
+
+    /// One mesh holding a small sphere at every centre.
+    static func buildBeadBatchEntity(centers: [SIMD3<Float>], radius: Float, material: UnlitMaterial) -> ModelEntity? {
+        guard !centers.isEmpty else { return nil }
+        let template = unitSphere
+        var positions: [SIMD3<Float>] = []
+        var normals: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        positions.reserveCapacity(centers.count * template.positions.count)
+        normals.reserveCapacity(centers.count * template.positions.count)
+        indices.reserveCapacity(centers.count * template.indices.count)
+        for center in centers {
+            let base = UInt32(positions.count)
+            for p in template.positions {
+                positions.append(center + p * radius)
+                normals.append(p)
+            }
+            for i in template.indices {
+                indices.append(base + i)
+            }
+        }
+        var descriptor = MeshDescriptor(name: "TrajectoryBeads")
+        descriptor.positions = MeshBuffers.Positions(positions)
+        descriptor.normals = MeshBuffers.Normals(normals)
+        descriptor.primitives = .triangles(indices)
+        guard let mesh = try? MeshResource.generate(from: [descriptor]) else { return nil }
+        return ModelEntity(mesh: mesh, materials: [material])
+    }
+
+    /// Unit UV sphere (12 segments × 8 rings, 168 triangles) used as the bead template.
+    private static let unitSphere: (positions: [SIMD3<Float>], indices: [UInt32]) = {
+        let segments = 12, rings = 8
+        var positions: [SIMD3<Float>] = []
+        for r in 0...rings {
+            let phi = Float.pi * Float(r) / Float(rings)
+            for s in 0...segments {
+                let theta = 2 * Float.pi * Float(s) / Float(segments)
+                positions.append(SIMD3(sin(phi) * cos(theta), cos(phi), sin(phi) * sin(theta)))
+            }
+        }
+        var indices: [UInt32] = []
+        let row = segments + 1
+        for r in 0..<rings {
+            for s in 0..<segments {
+                let a = UInt32(r * row + s), b = UInt32((r + 1) * row + s)
+                if r != 0 { indices += [a, a + 1, b] }
+                if r != rings - 1 { indices += [a + 1, b + 1, b] }
+            }
+        }
+        return (positions, indices)
+    }()
 
     static func buildTrajectoryEntity(
         points: [WalkedTrajectoryPoint],
@@ -71,14 +175,13 @@ enum SemanticMapEntityBuilder {
         guard !points.isEmpty else { return root }
 
         let radius: Float = isMiniature ? 0.08 : 0.055
-        let beadMesh = MeshResource.generateSphere(radius: radius)
-        var mat = UnlitMaterial(color: UIColor(red: 0.16, green: 0.94, blue: 0.56, alpha: 0.88))
-        mat.blending = .transparent(opacity: .init(floatLiteral: 0.82))
-
-        for pt in points {
-            let bead = ModelEntity(mesh: beadMesh, materials: [mat])
-            bead.position = pt.positionInMap + SIMD3(0, 0.05, 0)
-            root.addChild(bead)
+        let mat = trajectoryBeadMaterial(colorAlpha: 0.88, opacity: 0.82)
+        let centers = points.map { $0.positionInMap + SIMD3(0, 0.05, 0) }
+        for start in stride(from: 0, to: centers.count, by: beadsPerBatch * 4) {
+            let batch = Array(centers[start..<min(start + beadsPerBatch * 4, centers.count)])
+            if let entity = buildBeadBatchEntity(centers: batch, radius: radius, material: mat) {
+                root.addChild(entity)
+            }
         }
         return root
     }
@@ -177,14 +280,6 @@ enum SemanticMapEntityBuilder {
         return disk
     }
 
-    private static func makeMeshResource(name: String, smooth: SmoothMeshBuffers) throws -> MeshResource {
-        var descriptor = MeshDescriptor(name: name)
-        descriptor.positions = MeshBuffers.Positions(smooth.vertices)
-        descriptor.normals = MeshBuffers.Normals(smooth.normals)
-        descriptor.primitives = .triangles(smooth.triangleIndices)
-        return try MeshResource.generate(from: [descriptor])
-    }
-
     private static func makeLayerMaterial(layer: MapVisualLayer, style: MapRenderStyle) -> any RealityKit.Material {
         let c = layer.rgbColor
         let baseTint = UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1.0)
@@ -203,20 +298,22 @@ enum SemanticMapEntityBuilder {
                 mat.blending = .transparent(opacity: .init(floatLiteral: 0.38))
             }
         case .realScaleOverlay:
-            let opacity: Float
-            switch layer {
-            // Kept faint so the real room stays clearly visible through the overlay while walking.
-            case .floor:     opacity = 0.10
-            case .wall:      opacity = 0.14
-            case .door:      opacity = 0.30
-            case .window:    opacity = 0.10
-            case .furniture: opacity = 0.16
-            case .stairs:    opacity = 0.35
-            case .ceiling:   opacity = 0.08
-            }
-            mat.blending = .transparent(opacity: .init(floatLiteral: opacity))
+            mat.blending = .transparent(opacity: .init(floatLiteral: realScaleOverlayOpacity(for: layer)))
         }
         return mat
+    }
+
+    /// Kept faint so the real room stays clearly visible through the overlay while walking.
+    private static func realScaleOverlayOpacity(for layer: MapVisualLayer) -> Float {
+        switch layer {
+        case .floor:     return 0.10
+        case .wall:      return 0.14
+        case .door:      return 0.30
+        case .window:    return 0.10
+        case .furniture: return 0.16
+        case .stairs:    return 0.35
+        case .ceiling:   return 0.08
+        }
     }
 }
 

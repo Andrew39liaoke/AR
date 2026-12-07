@@ -33,7 +33,8 @@ final class ARKitSensingService {
         }
     }
 
-    var onMeshUpdate: ((UUID, CapturedMeshChunk?, Bool) -> Void)?
+    /// (anchor id, decoded chunk, isRemoval, chunk is already in map space).
+    var onMeshUpdate: ((UUID, CapturedMeshChunk?, Bool, Bool) -> Void)?
     var onPlaneUpdate: ((UUID, CapturedFloorPlane?, Bool) -> Void)?
     var onWorldAnchorsChanged: (([UUID: simd_float4x4]) -> Void)?
     var onRoomChanged: ((UUID?, Int) -> Void)?
@@ -41,6 +42,9 @@ final class ARKitSensingService {
     var onStatusMessage: ((String) -> Void)?
 
     private(set) var liveTrackedWorldAnchors: [UUID: simd_float4x4] = [:]
+    /// When set, mesh chunks are decoded straight into map space (folded into the per-vertex anchor transform
+    /// the decoder applies anyway, off the main actor) instead of being re-transformed on the main actor.
+    var meshMapFromWorld: simd_float4x4?
     private(set) var currentRoomID: UUID?
     private(set) var trackedRoomCount: Int = 0
 
@@ -200,7 +204,8 @@ final class ARKitSensingService {
 
     /// Snapshot of every mesh anchor ARKit still holds, plus any parked (throttled) latest updates for
     /// anchors ARKit has meanwhile dropped from `allAnchors` (far-away areas), so nothing is lost at save.
-    func captureAllExistingMeshChunks() async -> [CapturedMeshChunk] {
+    /// `inMapSpace` tells whether the chunks were decoded with `meshMapFromWorld`.
+    func captureAllExistingMeshChunks() async -> (chunks: [CapturedMeshChunk], inMapSpace: Bool) {
         var anchorsByID: [UUID: MeshAnchor] = [:]
         for (id, pending) in pendingMeshAnchors {
             anchorsByID[id] = pending.anchor
@@ -214,11 +219,13 @@ final class ARKitSensingService {
                 anchorsByID[anchor.id] = anchor
             }
         }
-        guard !anchorsByID.isEmpty else { return [] }
+        let mapFromWorld = meshMapFromWorld
+        guard !anchorsByID.isEmpty else { return ([], mapFromWorld != nil) }
         let anchors = Array(anchorsByID.values)
-        return await Task.detached(priority: .utility) {
-            anchors.compactMap { MeshAnchorDecoder.decode($0) }
+        let chunks = await Task.detached(priority: .userInitiated) {
+            anchors.compactMap { MeshAnchorDecoder.decode($0, mapFromWorld: mapFromWorld) }
         }.value
+        return (chunks, mapFromWorld != nil)
     }
 
     func snapshotRooms(mapFromWorld: simd_float4x4) -> [SavedRoomSummary] {
@@ -317,7 +324,7 @@ final class ARKitSensingService {
                     // Removal is ignored by the recorder (keeps the last geometry), but a parked update
                     // for this anchor is still worth ingesting before it goes away.
                     self.meshLastProcessedTime.removeValue(forKey: anchor.id)
-                    self.onMeshUpdate?(anchor.id, nil, true)
+                    self.onMeshUpdate?(anchor.id, nil, true, false)
                     continue
                 }
 
@@ -353,18 +360,21 @@ final class ARKitSensingService {
 
     /// Decodes off the main actor and delivers only if no newer version of this anchor was delivered meanwhile.
     private func decodeAndDeliverMesh(_ anchor: MeshAnchor, version: Int, token: Int) async {
+        let mapFromWorld = meshMapFromWorld
         let decoded = await Task.detached(priority: .utility) {
-            MeshAnchorDecoder.decode(anchor)
+            MeshAnchorDecoder.decode(anchor, mapFromWorld: mapFromWorld)
         }.value
         guard !Task.isCancelled, token == generation else { return }
         guard let decoded, version > (meshDeliveredVersion[anchor.id] ?? 0) else { return }
         meshDeliveredVersion[anchor.id] = version
-        onMeshUpdate?(anchor.id, decoded, false)
+        onMeshUpdate?(anchor.id, decoded, false, mapFromWorld != nil)
     }
 }
 
 private enum MeshAnchorDecoder {
-    static func decode(_ anchor: MeshAnchor) -> CapturedMeshChunk? {
+    /// Decodes an anchor's mesh in world space, or in map space when `mapFromWorld` is given. The floor-area
+    /// estimate is always measured on the world-space geometry (as before).
+    static func decode(_ anchor: MeshAnchor, mapFromWorld: simd_float4x4? = nil) -> CapturedMeshChunk? {
         let geometry = anchor.geometry
         let transform = anchor.originFromAnchorTransform
         let verticesSource = geometry.vertices
@@ -444,9 +454,18 @@ private enum MeshAnchorDecoder {
         }
 
         guard !triangleIndices.isEmpty else { return nil }
+        let outputVertices: [SIMD3<Float>]
+        if let mapFromWorld {
+            outputVertices = worldVertices.map { v in
+                let p = mapFromWorld * SIMD4(v, 1)
+                return SIMD3(p.x, p.y, p.z)
+            }
+        } else {
+            outputVertices = worldVertices
+        }
         return CapturedMeshChunk(
             id: anchor.id,
-            vertices: worldVertices,
+            vertices: outputVertices,
             triangleIndices: triangleIndices,
             faceClassifications: classifications,
             approximateFloorArea: approxFloorArea

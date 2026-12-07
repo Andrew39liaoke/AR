@@ -25,6 +25,33 @@ final class MapWorkspaceRenderer {
     private var liveChunkEntities: [UUID: ModelEntity] = [:]
     private var livePOIEntities: [UUID: Entity] = [:]
 
+    // Live chunk preview queue: newest geometry per chunk, rebuilt a few at a time with meshes generated
+    // off the main actor, so the burst of anchors ARKit re-delivers when a scan starts cannot stall the UI.
+    private var pendingLiveChunks: [UUID: CapturedMeshChunk] = [:]
+    private var pendingLiveChunkOrder: [UUID] = []
+    private var liveChunkPumpTask: Task<Void, Never>?
+    /// Bumped whenever live visuals are cleared; in-flight preview builds from an older generation are dropped.
+    private var liveVisualsGeneration = 0
+    private static let liveChunksPerRound = 3
+    private static let liveChunkRoundInterval: Duration = .milliseconds(30)
+
+    // Live trajectory beads, merged per batch (the open batch is rebuilt as points arrive).
+    private var openBeadBatchCenters: [SIMD3<Float>] = []
+    private var openBeadBatchEntity: ModelEntity?
+    private lazy var liveBeadMaterial = SemanticMapEntityBuilder.trajectoryBeadMaterial(colorAlpha: 0.90, opacity: 0.85)
+    private lazy var liveAnchorMesh = MeshResource.generateBox(size: SIMD3(repeating: 0.11), cornerRadius: 0.025)
+    private lazy var liveAnchorMaterial: UnlitMaterial = {
+        var mat = UnlitMaterial(color: UIColor(red: 0.24, green: 0.72, blue: 1.0, alpha: 0.92))
+        mat.blending = .transparent(opacity: .init(floatLiteral: 0.88))
+        return mat
+    }()
+
+    // Resume-scan overlay: unlit floor / wall / stairs of the saved map instead of every lit layer.
+    private let resumeOverlayContainer = Entity()
+    private var resumeOverlayEntities: [MapVisualLayer: ModelEntity] = [:]
+    private var isResumeOverlayActive = false
+    private static let resumeOverlayLayers: [MapVisualLayer] = [.floor, .wall, .stairs]
+
     // 1:1 Inspection containers (under realScaleRoot)
     private let realScaleSemanticContainer = Entity()
     private var realScaleLayerEntities: [MapVisualLayer: ModelEntity] = [:]
@@ -32,6 +59,10 @@ final class MapWorkspaceRenderer {
     private var realScaleAnchorsEntity: Entity?
     private var realScalePOIsContainer = Entity()
     private var realScaleNavMeshEntity: Entity?
+    /// Layer meshes of the inspected map, shared by the 1:1 overlay, the miniature and the resume overlay.
+    private var layerMeshes: [MapVisualLayer: MeshResource] = [:]
+    /// Bumped whenever inspection visuals are cleared, so an install still generating meshes is abandoned.
+    private var inspectionGeneration = 0
 
     // 3D Miniature turntable containers (under miniatureRoot)
     let turntablePivot = Entity()
@@ -68,6 +99,8 @@ final class MapWorkspaceRenderer {
     var showNavMeshPreview: Bool = false { didSet { applyVisibilityFlags() } }
     /// 1:1 overlay of walls / furniture / floor; POIs, trajectory and NavMesh preview are separate.
     var showRealScaleModel: Bool = true { didSet { applyVisibilityFlags() } }
+    /// While resume-scanning: show every lit layer of the saved map instead of the light floor / wall overlay.
+    var showFullModelDuringResume: Bool = false { didSet { applyVisibilityFlags() } }
 
     init() {
         workspaceRoot.name = "MapWorkspaceRoot"
@@ -78,12 +111,14 @@ final class MapWorkspaceRenderer {
         liveTrajectoryContainer.name = "LiveScanTrajectory"
         liveAnchorsContainer.name = "LiveScanAnchors"
         livePOIsContainer.name = "LiveScanPOIs"
+        resumeOverlayContainer.name = "ResumeScanOverlay"
 
         realScaleRoot.addChild(liveChunksContainer)
         realScaleRoot.addChild(liveTrajectoryContainer)
         realScaleRoot.addChild(liveAnchorsContainer)
         realScaleRoot.addChild(livePOIsContainer)
         realScaleRoot.addChild(realScaleSemanticContainer)
+        realScaleRoot.addChild(resumeOverlayContainer)
         realScaleRoot.addChild(realScalePOIsContainer)
 
         turntablePivot.name = "MiniatureTurntablePivot"
@@ -126,17 +161,20 @@ final class MapWorkspaceRenderer {
         realScaleRoot.isEnabled = true
         miniatureRoot.isEnabled = false
 
-        // Keep existing semantic architecture visible softly; hide static inspection markers
-        // so live containers own trajectory/anchors/POIs without duplicates.
+        // Keep the saved map softly visible so the user sees what is already covered. By default only an
+        // unlit floor / wall / stairs overlay (the full lit model is hundreds of thousands of translucent
+        // faces); static inspection markers stay hidden so live containers own trajectory/anchors/POIs.
         realScaleSemanticContainer.isEnabled = true
-        realScaleTrajectoryEntity?.isEnabled = false
-        realScaleAnchorsEntity?.isEnabled = false
-        realScalePOIsContainer.isEnabled = false
-        realScaleNavMeshEntity?.isEnabled = false
-
-        for pt in existingTrajectory {
-            appendLiveTrajectoryPoint(pt)
+        for layer in Self.resumeOverlayLayers {
+            guard let mesh = layerMeshes[layer] else { continue }
+            let entity = SemanticMapEntityBuilder.makeResumeOverlayEntity(layer: layer, mesh: mesh)
+            resumeOverlayEntities[layer] = entity
+            resumeOverlayContainer.addChild(entity)
         }
+        isResumeOverlayActive = true
+        applyVisibilityFlags()
+
+        appendLiveTrajectoryPoints(existingTrajectory)
         for node in existingAnchors {
             appendLiveAnchorMarker(node)
         }
@@ -149,30 +187,83 @@ final class MapWorkspaceRenderer {
         realScaleRoot.transform = Transform(matrix: worldFromMap)
     }
 
+    /// Queues the newest geometry of a scanned chunk for the live preview. Only the latest version per chunk
+    /// is kept; the preview catches up a few chunks per round (data capture itself is not delayed).
     func upsertLiveScanChunk(_ mapChunk: CapturedMeshChunk) {
-        if let existing = liveChunkEntities[mapChunk.id] {
-            existing.removeFromParent()
+        if pendingLiveChunks.updateValue(mapChunk, forKey: mapChunk.id) == nil {
+            pendingLiveChunkOrder.append(mapChunk.id)
         }
-        if let entity = SemanticMapEntityBuilder.buildLiveScanChunkEntity(from: mapChunk) {
-            liveChunkEntities[mapChunk.id] = entity
-            liveChunksContainer.addChild(entity)
+        guard liveChunkPumpTask == nil else { return }
+        let generation = liveVisualsGeneration
+        liveChunkPumpTask = Task { @MainActor [weak self] in
+            await self?.pumpLiveChunks(generation: generation)
+        }
+    }
+
+    private func pumpLiveChunks(generation: Int) async {
+        defer { if generation == liveVisualsGeneration { liveChunkPumpTask = nil } }
+        while !pendingLiveChunkOrder.isEmpty {
+            let take = min(Self.liveChunksPerRound, pendingLiveChunkOrder.count)
+            let ids = Array(pendingLiveChunkOrder.prefix(take))
+            pendingLiveChunkOrder.removeFirst(take)
+            for id in ids {
+                guard let chunk = pendingLiveChunks.removeValue(forKey: id) else { continue }
+                // Index filtering + mesh generation run off the main actor; only the entity swap runs here.
+                // Chunks are built one after another, so an older version can never replace a newer one.
+                let mesh = await Task.detached(priority: .userInitiated) { () -> MeshResource? in
+                    guard let geometry = SemanticMapEntityBuilder.liveScanGeometry(from: chunk) else { return nil }
+                    return try? await SemanticMapEntityBuilder.makeMeshResource(
+                        name: "LiveScan_\(chunk.id.uuidString.prefix(6))",
+                        positions: geometry.positions,
+                        indices: geometry.indices
+                    )
+                }.value
+                guard !Task.isCancelled, generation == liveVisualsGeneration else { return }
+                liveChunkEntities.removeValue(forKey: id)?.removeFromParent()
+                if let mesh {
+                    let entity = ModelEntity(mesh: mesh, materials: [SemanticMapEntityBuilder.liveScanMaterial])
+                    entity.name = "LiveChunk_\(id)"
+                    liveChunkEntities[id] = entity
+                    liveChunksContainer.addChild(entity)
+                }
+            }
+            try? await Task.sleep(for: Self.liveChunkRoundInterval)
+            guard !Task.isCancelled, generation == liveVisualsGeneration else { return }
         }
     }
 
     func appendLiveTrajectoryPoint(_ point: WalkedTrajectoryPoint) {
-        let beadMesh = MeshResource.generateSphere(radius: 0.05)
-        var mat = UnlitMaterial(color: UIColor(red: 0.16, green: 0.94, blue: 0.56, alpha: 0.90))
-        mat.blending = .transparent(opacity: .init(floatLiteral: 0.85))
-        let bead = ModelEntity(mesh: beadMesh, materials: [mat])
-        bead.position = point.positionInMap + SIMD3(0, 0.05, 0)
-        liveTrajectoryContainer.addChild(bead)
+        appendLiveTrajectoryPoints([point])
+    }
+
+    /// Adds beads to the merged live trajectory: full batches become fixed entities, the last partial batch
+    /// stays open and is rebuilt (at most `beadsPerBatch` beads) when the next point arrives.
+    func appendLiveTrajectoryPoints(_ points: [WalkedTrajectoryPoint]) {
+        guard !points.isEmpty else { return }
+        let batchSize = SemanticMapEntityBuilder.beadsPerBatch
+        for (index, point) in points.enumerated() {
+            if openBeadBatchCenters.count >= batchSize {
+                openBeadBatchCenters.removeAll(keepingCapacity: true)
+                openBeadBatchEntity = nil // sealed: stays in the container as it is
+            }
+            openBeadBatchCenters.append(point.positionInMap + SIMD3(0, 0.05, 0))
+            // Rebuild the open batch only when it fills up or at the end of this call.
+            if openBeadBatchCenters.count == batchSize || index == points.count - 1 {
+                openBeadBatchEntity?.removeFromParent()
+                openBeadBatchEntity = SemanticMapEntityBuilder.buildBeadBatchEntity(
+                    centers: openBeadBatchCenters,
+                    radius: 0.05,
+                    material: liveBeadMaterial
+                )
+                if let openBeadBatchEntity {
+                    liveTrajectoryContainer.addChild(openBeadBatchEntity)
+                }
+            }
+        }
     }
 
     func appendLiveAnchorMarker(_ node: AnchorNode) {
-        let mesh = MeshResource.generateBox(size: SIMD3(repeating: 0.11), cornerRadius: 0.025)
-        var mat = UnlitMaterial(color: UIColor(red: 0.24, green: 0.72, blue: 1.0, alpha: 0.92))
-        mat.blending = .transparent(opacity: .init(floatLiteral: 0.88))
-        let box = ModelEntity(mesh: mesh, materials: [mat])
+        let box = ModelEntity(mesh: liveAnchorMesh, materials: [liveAnchorMaterial])
         box.position = node.positionInMap
         liveAnchorsContainer.addChild(box)
     }
@@ -191,14 +282,21 @@ final class MapWorkspaceRenderer {
 
     // MARK: - Dual-View Inspected Map Loading
 
+    /// Builds the 1:1 overlay and the miniature for a cleaned map. Layer meshes are generated off the main
+    /// actor and shared by both views; returns `false` if the visuals were cleared while it was generating.
+    @discardableResult
     func installInspectedMap(
         cleaned: CleanedBuildingGeometry,
         manifest: BuildingMapManifest,
         navMeshRegion: NavMeshWalkableRegion?,
         headPoseInWorld: simd_float4x4?
-    ) {
+    ) async -> Bool {
         clearLiveScanVisuals()
         clearInspectionVisuals()
+        let generation = inspectionGeneration
+        let meshes = await SemanticMapEntityBuilder.buildSemanticLayerMeshes(from: cleaned)
+        guard generation == inspectionGeneration else { return false }
+        layerMeshes = meshes
 
         currentBoundsCenter = cleaned.boundsCenter
         currentFloorY = cleaned.floors.first?.baseElevationY ?? cleaned.boundsMin.y
@@ -212,7 +310,7 @@ final class MapWorkspaceRenderer {
         pitchAngleRadians = 0.22
 
         // 1. Build 1:1 Real-Scale semantic layers
-        realScaleLayerEntities = SemanticMapEntityBuilder.buildSemanticLayers(from: cleaned, style: .realScaleOverlay)
+        realScaleLayerEntities = SemanticMapEntityBuilder.makeSemanticLayerEntities(meshes: meshes, style: .realScaleOverlay)
         for entity in realScaleLayerEntities.values {
             realScaleSemanticContainer.addChild(entity)
         }
@@ -231,7 +329,7 @@ final class MapWorkspaceRenderer {
         }
 
         // 2. Build 3D Miniature Turntable model (centered at boundsCenter XZ, resting at floorY = 0)
-        miniatureLayerEntities = SemanticMapEntityBuilder.buildSemanticLayers(from: cleaned, style: .miniatureModel)
+        miniatureLayerEntities = SemanticMapEntityBuilder.makeSemanticLayerEntities(meshes: meshes, style: .miniatureModel)
         for entity in miniatureLayerEntities.values {
             miniatureModelScaleContainer.addChild(entity)
         }
@@ -263,6 +361,7 @@ final class MapWorkspaceRenderer {
         applyVisibilityFlags()
 
         positionMiniatureInFrontOfUser(headPose: headPoseInWorld, force: true)
+        return true
     }
 
     func cancelResumeScanningVisuals() {
@@ -344,15 +443,27 @@ final class MapWorkspaceRenderer {
     }
 
     private func clearLiveScanVisuals() {
+        liveVisualsGeneration += 1
+        liveChunkPumpTask?.cancel()
+        liveChunkPumpTask = nil
+        pendingLiveChunks.removeAll()
+        pendingLiveChunkOrder.removeAll()
         liveChunksContainer.children.removeAll()
         liveTrajectoryContainer.children.removeAll()
         liveAnchorsContainer.children.removeAll()
         livePOIsContainer.children.removeAll()
         liveChunkEntities.removeAll()
         livePOIEntities.removeAll()
+        openBeadBatchCenters.removeAll()
+        openBeadBatchEntity = nil
+        resumeOverlayContainer.children.removeAll()
+        resumeOverlayEntities.removeAll()
+        isResumeOverlayActive = false
     }
 
     private func clearInspectionVisuals() {
+        inspectionGeneration += 1
+        layerMeshes.removeAll()
         realScaleSemanticContainer.children.removeAll()
         realScalePOIsContainer.children.removeAll()
         realScaleLayerEntities.removeAll()
@@ -446,18 +557,24 @@ final class MapWorkspaceRenderer {
     }
 
     private func applyVisibilityFlags() {
+        // While resume-scanning the live containers own trajectory / anchors / POIs, and the saved map is
+        // shown as the light overlay unless the full model was asked for.
+        let resuming = isResumeOverlayActive
+        let fullRealScaleModel = resuming ? showFullModelDuringResume : showRealScaleModel
         for layer in MapVisualLayer.allCases {
             let visible = layerVisibility[layer] ?? layer.defaultVisibleInInspector
-            realScaleLayerEntities[layer]?.isEnabled = visible && showRealScaleModel
+            realScaleLayerEntities[layer]?.isEnabled = visible && fullRealScaleModel
             miniatureLayerEntities[layer]?.isEnabled = visible
+            resumeOverlayEntities[layer]?.isEnabled = visible
         }
-        realScaleTrajectoryEntity?.isEnabled = showTrajectory
+        resumeOverlayContainer.isEnabled = resuming && !showFullModelDuringResume
+        realScaleTrajectoryEntity?.isEnabled = showTrajectory && !resuming
         miniatureTrajectoryEntity?.isEnabled = showTrajectory
-        realScaleAnchorsEntity?.isEnabled = showAnchors
+        realScaleAnchorsEntity?.isEnabled = showAnchors && !resuming
         miniatureAnchorsEntity?.isEnabled = showAnchors
-        realScalePOIsContainer.isEnabled = showPOIs
+        realScalePOIsContainer.isEnabled = showPOIs && !resuming
         miniaturePOIsContainer.isEnabled = showPOIs
-        realScaleNavMeshEntity?.isEnabled = showNavMeshPreview
+        realScaleNavMeshEntity?.isEnabled = showNavMeshPreview && !resuming
         miniatureNavMeshEntity?.isEnabled = showNavMeshPreview
     }
 

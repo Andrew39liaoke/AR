@@ -107,6 +107,44 @@ enum NavMeshDebugExporter {
         }
     }
 
+    /// Timing of one map save, stage by stage.
+    struct SaveTiming: Codable, Sendable {
+        struct Stage: Codable, Sendable {
+            let name: String
+            let milliseconds: Double
+        }
+
+        let savedAt: Date
+        let wasResuming: Bool
+        let chunkCount: Int
+        let rawTriangleCount: Int
+        let trajectoryPointCount: Int
+        let stages: [Stage]
+        let totalMilliseconds: Double
+    }
+
+    /// Appends a save timing to `Documents/NavMeshDebug/<mapID>_save_timing.json` (newest last, last 20 kept),
+    /// so save performance can be read off the device without a console attached.
+    static func exportSaveTiming(mapID: UUID, timing: SaveTiming) {
+        Task.detached(priority: .utility) {
+            let url = directory().appendingPathComponent("\(mapID.uuidString)_save_timing.json")
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            var history = (try? Data(contentsOf: url)).flatMap { try? decoder.decode([SaveTiming].self, from: $0) } ?? []
+            history.append(timing)
+            history = Array(history.suffix(20))
+            do {
+                try FileManager.default.createDirectory(at: directory(), withIntermediateDirectories: true)
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                encoder.outputFormatting = [.prettyPrinted]
+                try encoder.encode(history).write(to: url, options: .atomic)
+            } catch {
+                // Diagnostics only.
+            }
+        }
+    }
+
     static func directory() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("NavMeshDebug", isDirectory: true)

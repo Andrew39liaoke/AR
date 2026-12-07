@@ -154,6 +154,8 @@ final class AppCoordinator {
     var showPOIs: Bool = true { didSet { workspaceRenderer.showPOIs = showPOIs } }
     var showNavMeshPreview: Bool = false { didSet { workspaceRenderer.showNavMeshPreview = showNavMeshPreview } }
     var showRealScaleModel: Bool = true { didSet { workspaceRenderer.showRealScaleModel = showRealScaleModel } }
+    /// Resume scanning shows the saved map as a light unlit floor / wall overlay; this switches to the full model.
+    var showFullModelDuringResume: Bool = false { didSet { workspaceRenderer.showFullModelDuringResume = showFullModelDuringResume } }
 
     // Model export URLs (ready for ShareLink AirDrop)
     private(set) var exportedUSDZURL: URL?
@@ -470,11 +472,24 @@ final class AppCoordinator {
         stopBackgroundLoop()
         phase = .processing
         statusMessage = "正在补齐存量网格、清除浮空噪点、计算平滑法线并保存地图..."
+        // Per-stage timings: printed to the console ("[Save] ...") and appended to
+        // Documents/NavMeshDebug/<mapID>_save_timing.json, to see where a slow save spends its time.
+        var stageStart = Date()
+        let saveStart = stageStart
+        var stages: [NavMeshDebugExporter.SaveTiming.Stage] = []
+        func endStage(_ name: String, next status: String? = nil) {
+            let ms = Date().timeIntervalSince(stageStart) * 1000
+            print(String(format: "[Save] %@ %.0f ms", name, ms))
+            stages.append(.init(name: name, milliseconds: ms.rounded()))
+            stageStart = Date()
+            if let status { statusMessage = status }
+        }
 
-        let snapshotChunks = await sensing.captureAllExistingMeshChunks()
-        recorder.mergeWorldSnapshot(snapshotChunks)
+        let snapshot = await sensing.captureAllExistingMeshChunks()
+        recorder.mergeSnapshot(snapshot.chunks, alreadyInMapSpace: snapshot.inMapSpace)
         let rooms = sensing.snapshotRooms(mapFromWorld: recorder.mapFromWorld)
         syncScanStats()
+        endStage("capture \(snapshot.chunks.count) live chunks", next: "正在合并补扫与原地图网格...")
 
         let (inheritedChunks, freshChunks) = recorder.partitionedChunks()
         let planesCopy = Array(recorder.floorPlanes.values)
@@ -487,6 +502,7 @@ final class AppCoordinator {
             ResumeScanDeduplicator().deduplicate(inherited: inheritedChunks, fresh: freshChunks)
         }.value
         let chunksCopy = dedup.chunks
+        endStage("dedup", next: "正在清除噪点、生成分层模型...")
 
         let cleaned = await Task.detached(priority: .userInitiated) {
             cleaner.clean(
@@ -496,6 +512,7 @@ final class AppCoordinator {
                 rooms: rooms
             )
         }.value
+        endStage("clean \(chunksCopy.count) chunks", next: "正在写入地图文件...")
 
         guard !cleaned.layeredMeshes.isEmpty else {
             phase = .error("未采集到足够的室内三维网格，请返回重新走动扫描。")
@@ -513,9 +530,11 @@ final class AppCoordinator {
             let savedManifest = try await Task.detached(priority: .userInitiated) {
                 try store.save(manifest: draftManifest, chunks: chunksCopy, planes: planesCopy)
             }.value
+            endStage("write", next: "正在生成可通行区域...")
 
             // Silently bake NavMesh connectivity preview (0.06m cells / 0.28m radius / 0.22m climb).
             let bakedRegion = await bakeNavMeshRegion(from: cleaned, trajectory: trajectoryCopy, manifest: savedManifest)
+            endStage("navmesh", next: "正在生成 3D 模型...")
 
             let wasResuming = recorder.isResumingExistingMap
             activeManifest = savedManifest
@@ -530,14 +549,30 @@ final class AppCoordinator {
             refreshNavMeshHealthReport()
 
             workspaceRenderer.updateRealScaleTransform(currentWorldFromMap)
-            workspaceRenderer.installInspectedMap(
+            // Map is saved; if the user left while the meshes were generating there is nothing to show.
+            guard await workspaceRenderer.installInspectedMap(
                 cleaned: cleaned,
                 manifest: savedManifest,
                 navMeshRegion: bakedRegion,
                 headPoseInWorld: sensing.sampleDevicePose().pose
-            )
+            ) else { return }
             applyAllLayerVisibilityToRenderer()
             workspaceRenderer.setInspectionMode(miniature: true, realScale: false)
+            endStage("install visuals")
+            let totalMs = Date().timeIntervalSince(saveStart) * 1000
+            print(String(format: "[Save] total %.0f ms", totalMs))
+            NavMeshDebugExporter.exportSaveTiming(
+                mapID: savedManifest.mapID,
+                timing: .init(
+                    savedAt: Date(),
+                    wasResuming: wasResuming,
+                    chunkCount: chunksCopy.count,
+                    rawTriangleCount: chunksCopy.reduce(0) { $0 + $1.faceCount },
+                    trajectoryPointCount: trajectoryCopy.count,
+                    stages: stages,
+                    totalMilliseconds: totalMs.rounded()
+                )
+            )
 
             refreshSavedMaps()
             phase = .inspectingMiniature
@@ -576,12 +611,12 @@ final class AppCoordinator {
         do {
             let (loaded, cleaned, bakedRegion) = try await loadCleanAndBake(mapID: mapID)
 
-            workspaceRenderer.installInspectedMap(
+            guard await workspaceRenderer.installInspectedMap(
                 cleaned: cleaned,
                 manifest: loaded.manifest,
                 navMeshRegion: bakedRegion,
                 headPoseInWorld: sensing.sampleDevicePose().pose
-            )
+            ) else { return }
             applyAllLayerVisibilityToRenderer()
             workspaceRenderer.setInspectionMode(miniature: true, realScale: false)
 
@@ -1196,18 +1231,21 @@ final class AppCoordinator {
     // MARK: - Internal Loops & Callbacks
 
     private func wireSensingCallbacks() {
-        sensing.onMeshUpdate = { [weak self] id, worldChunk, isRemoval in
+        recorder.onMapFromWorldChanged = { [weak self] mapFromWorld in
+            self?.sensing.meshMapFromWorld = mapFromWorld
+        }
+
+        // Scan stats are refreshed by the 5 Hz scanning loop, not on every mesh / plane update.
+        sensing.onMeshUpdate = { [weak self] id, chunk, isRemoval, inMapSpace in
             guard let self, self.phase == .scanning else { return }
-            if let mapChunk = self.recorder.ingestMesh(id: id, worldChunk: worldChunk, isRemoval: isRemoval) {
+            if let mapChunk = self.recorder.ingestMesh(id: id, chunk: chunk, isRemoval: isRemoval, alreadyInMapSpace: inMapSpace) {
                 self.workspaceRenderer.upsertLiveScanChunk(mapChunk)
             }
-            self.syncScanStats()
         }
 
         sensing.onPlaneUpdate = { [weak self] id, worldPlane, isRemoval in
             guard let self, self.phase == .scanning else { return }
             self.recorder.ingestPlane(id: id, worldPlane: worldPlane, isRemoval: isRemoval)
-            self.syncScanStats()
         }
 
         sensing.onRoomChanged = { [weak self] _, count in
@@ -1610,15 +1648,20 @@ final class AppCoordinator {
         return region
     }
 
+    /// Copies recorder stats into the observed properties, writing only values that changed so the HUD is
+    /// not invalidated on every tick.
     private func syncScanStats() {
-        scannedChunkCount = recorder.chunkCount
-        scannedPlaneCount = recorder.planeCount
-        scannedTriangleCount = recorder.totalTriangleCount
-        scannedFloorArea = recorder.estimatedFloorArea
-        scannedAnchorCount = recorder.anchorCount
-        scannedPOICount = recorder.poiCount
-        liveScannedPOIs = recorder.pois
-        ignoredRemovalCount = recorder.ignoredRemovalCount
+        func assign<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<AppCoordinator, T>, _ value: T) {
+            if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
+        }
+        assign(\.scannedChunkCount, recorder.chunkCount)
+        assign(\.scannedPlaneCount, recorder.planeCount)
+        assign(\.scannedTriangleCount, recorder.totalTriangleCount)
+        assign(\.scannedFloorArea, recorder.estimatedFloorArea)
+        assign(\.scannedAnchorCount, recorder.anchorCount)
+        assign(\.scannedPOICount, recorder.poiCount)
+        assign(\.liveScannedPOIs, recorder.pois)
+        assign(\.ignoredRemovalCount, recorder.ignoredRemovalCount)
     }
 
     private func applyAllLayerVisibilityToRenderer() {

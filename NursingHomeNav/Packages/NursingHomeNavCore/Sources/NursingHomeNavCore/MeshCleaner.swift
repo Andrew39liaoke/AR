@@ -354,6 +354,16 @@ public struct MeshCleaner: Sendable {
                 into: &workingTriangles
             )
         }
+        // Per-face proximity tests below only look at segments bucketed near the face (same result as
+        // scanning all segments, which was O(faces × segments) and ~65% of the whole clean).
+        let segmentGrid = TrajectorySegmentGrid(
+            segments: trajectorySegments,
+            reach: max(
+                configuration.trajectoryCarveRadius,
+                configuration.doorwayClearHalfWidth,
+                configuration.doorCarveTrajectoryMargin
+            )
+        )
 
         // Partition into 7 semantic visual layers + NavMesh buffers + Occlusion buffers + FloorTriangles.
         var layerBuckets: [MapVisualLayer: [ExtractedTriangle]] = [:]
@@ -426,6 +436,7 @@ public struct MeshCleaner: Sendable {
                     shouldExcludeDoor = isNearWalkedTrajectory(
                         tri,
                         segments: trajectorySegments,
+                        grid: segmentGrid,
                         horizontalRadius: configuration.doorCarveTrajectoryMargin
                     )
                 }
@@ -442,6 +453,7 @@ public struct MeshCleaner: Sendable {
                         isCarvedByWalkedTrajectory(
                             tri,
                             segments: trajectorySegments,
+                            grid: segmentGrid,
                             // Floor-layer faces are only obstacles when clearly above the walked floor
                             // (door-head / closer junk at 1.5–1.85 m, shelf tops); real steps stay.
                             minHeightAboveWalkedFloor: layer == .floor ? 0.35 : 0.12
@@ -1430,15 +1442,50 @@ public struct MeshCleaner: Sendable {
         return segments
     }
 
+    /// XZ bucket grid over trajectory segments: each segment is listed in every cell its horizontal
+    /// bounding box, grown by `reach`, overlaps. Any point within `reach` (horizontally) of a segment lies
+    /// in that grown box, so the segments listed for the point's cell are a superset of those it can match.
+    private struct TrajectorySegmentGrid {
+        private let cellSize: Float
+        private let reach: Float
+        private var buckets: [GridCell: [Int32]] = [:]
+
+        init(segments: [TrajectorySegment], reach: Float, cellSize: Float = 1.0) {
+            self.cellSize = cellSize
+            self.reach = reach
+            for (index, seg) in segments.enumerated() {
+                let minX = min(seg.start.x, seg.end.x) - reach, maxX = max(seg.start.x, seg.end.x) + reach
+                let minZ = min(seg.start.z, seg.end.z) - reach, maxZ = max(seg.start.z, seg.end.z) + reach
+                for x in cell(minX)...cell(maxX) {
+                    for z in cell(minZ)...cell(maxZ) {
+                        buckets[GridCell(x: x, z: z), default: []].append(Int32(index))
+                    }
+                }
+            }
+        }
+
+        /// Indices (ascending) of segments that may lie within `radius <= reach` of `p` horizontally.
+        func candidates(near p: SIMD3<Float>, radius: Float) -> [Int32] {
+            precondition(radius <= reach, "query radius exceeds the grid reach")
+            return buckets[GridCell(x: cell(p.x), z: cell(p.z))] ?? []
+        }
+
+        private func cell(_ v: Float) -> Int {
+            Int((v / cellSize).rounded(.down))
+        }
+    }
+
     private func isNearWalkedTrajectory(
         _ tri: ExtractedTriangle,
         segments: [TrajectorySegment],
+        grid: TrajectorySegmentGrid,
         horizontalRadius: Float
     ) -> Bool {
         guard !segments.isEmpty, horizontalRadius > 0 else { return false }
         let c = tri.centroid
         let radiusSq = horizontalRadius * horizontalRadius
-        for seg in segments {
+        for index in grid.candidates(near: c, radius: horizontalRadius) {
+            let seg = segments[Int(index)]
             let minSegY = min(seg.start.y, seg.end.y) - 0.35
             let maxSegY = max(seg.start.y, seg.end.y) + 2.40
             guard c.y >= minSegY && c.y <= maxSegY else { continue }
@@ -1452,6 +1499,7 @@ public struct MeshCleaner: Sendable {
     private func isCarvedByWalkedTrajectory(
         _ tri: ExtractedTriangle,
         segments: [TrajectorySegment],
+        grid: TrajectorySegmentGrid,
         minHeightAboveWalkedFloor: Float = 0.12
     ) -> Bool {
         guard !segments.isEmpty else { return false }
@@ -1461,8 +1509,10 @@ public struct MeshCleaner: Sendable {
         // (see `TrajectorySegment.isPinch`); walking along a glass wall must never open a route through it.
         let isGlass = tri.surfaceClass == .window
         let wideRadiusSq = configuration.doorwayClearHalfWidth * configuration.doorwayClearHalfWidth
+        let maxRadius = max(configuration.trajectoryCarveRadius, configuration.doorwayClearHalfWidth)
 
-        for seg in segments {
+        for index in grid.candidates(near: c, radius: maxRadius) {
+            let seg = segments[Int(index)]
             let minSegY = min(seg.start.y, seg.end.y) + minHeightAboveWalkedFloor
             // The user physically walked under anything here; clear up to 2.40 m (the visual top cut) so
             // door headers near the NavMesh agent height cannot close a doorway. RealityKit's bake still

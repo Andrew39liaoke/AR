@@ -184,6 +184,9 @@ struct FloatingScanHUDView: View {
             }
 
             if coordinator.isResumingExistingMap {
+                secondaryButton(coordinator.showFullModelDuringResume ? "旧地图：只看地面墙面" : "旧地图：显示完整模型") {
+                    coordinator.showFullModelDuringResume.toggle()
+                }
                 destructiveSecondaryButton("取消补扫（返回沙盘）") {
                     showPOICategories = false
                     showPOIManager = false

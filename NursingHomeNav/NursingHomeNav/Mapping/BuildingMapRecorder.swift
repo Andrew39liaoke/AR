@@ -10,10 +10,16 @@ import simd
 @MainActor
 final class BuildingMapRecorder {
     private(set) var mapOriginTransform: simd_float4x4 = matrix_identity_float4x4
-    private(set) var mapFromWorld: simd_float4x4 = matrix_identity_float4x4
-    private(set) var hasEstablishedOrigin: Bool = false
+    private(set) var mapFromWorld: simd_float4x4 = matrix_identity_float4x4 { didSet { publishMapFromWorld() } }
+    private(set) var hasEstablishedOrigin: Bool = false { didSet { publishMapFromWorld() } }
+    /// Called with the map-from-world transform new mesh chunks should be decoded with (`nil` until the
+    /// map origin exists), so the sensing service can decode straight into map space.
+    var onMapFromWorldChanged: ((simd_float4x4?) -> Void)?
 
     private(set) var meshChunks: [UUID: CapturedMeshChunk] = [:]
+    /// Running totals over `meshChunks`, kept up to date on every change instead of summed on each query.
+    private(set) var totalTriangleCount: Int = 0
+    private var meshFloorAreaTotal: Float = 0
     private(set) var floorPlanes: [UUID: CapturedFloorPlane] = [:]
     private(set) var anchorNodes: [AnchorNode] = []
     private(set) var walkedTrajectory: [WalkedTrajectoryPoint] = []
@@ -37,14 +43,23 @@ final class BuildingMapRecorder {
     var anchorCount: Int { anchorNodes.count }
     var poiCount: Int { pois.count }
 
-    var totalTriangleCount: Int {
-        meshChunks.values.reduce(0) { $0 + $1.faceCount }
+    var estimatedFloorArea: Float {
+        if meshFloorAreaTotal > 0.5 { return meshFloorAreaTotal }
+        return floorPlanes.values.reduce(0) { $0 + $1.area }
     }
 
-    var estimatedFloorArea: Float {
-        let meshFloorArea = meshChunks.values.reduce(0) { $0 + $1.approximateFloorArea }
-        if meshFloorArea > 0.5 { return meshFloorArea }
-        return floorPlanes.values.reduce(0) { $0 + $1.area }
+    private func publishMapFromWorld() {
+        onMapFromWorldChanged?(hasEstablishedOrigin ? mapFromWorld : nil)
+    }
+
+    /// Inserts or replaces a chunk, keeping the running totals in step.
+    private func storeChunk(_ chunk: CapturedMeshChunk) {
+        if let old = meshChunks.updateValue(chunk, forKey: chunk.id) {
+            totalTriangleCount -= old.faceCount
+            meshFloorAreaTotal -= old.approximateFloorArea
+        }
+        totalTriangleCount += chunk.faceCount
+        meshFloorAreaTotal += chunk.approximateFloorArea
     }
 
     func reset() {
@@ -52,6 +67,8 @@ final class BuildingMapRecorder {
         mapFromWorld = matrix_identity_float4x4
         hasEstablishedOrigin = false
         meshChunks.removeAll()
+        totalTriangleCount = 0
+        meshFloorAreaTotal = 0
         floorPlanes.removeAll()
         anchorNodes.removeAll()
         walkedTrajectory.removeAll()
@@ -78,7 +95,7 @@ final class BuildingMapRecorder {
         editingMapDisplayName = loaded.manifest.displayName
 
         for chunk in loaded.chunks {
-            meshChunks[chunk.id] = chunk
+            storeChunk(chunk)
         }
         inheritedChunkIDs = Set(loaded.chunks.map(\.id))
         for plane in loaded.planes {
@@ -119,14 +136,16 @@ final class BuildingMapRecorder {
         mapFromWorld * worldTransform
     }
 
-    func ingestMesh(id: UUID, worldChunk: CapturedMeshChunk?, isRemoval: Bool) -> CapturedMeshChunk? {
+    /// Stores a scanned chunk. `alreadyInMapSpace` chunks were decoded with `mapFromWorld` by the sensing
+    /// service; others are world-space and transformed here.
+    func ingestMesh(id: UUID, chunk: CapturedMeshChunk?, isRemoval: Bool, alreadyInMapSpace: Bool) -> CapturedMeshChunk? {
         if isRemoval {
             ignoredRemovalCount += 1
             return nil
         }
-        guard let worldChunk else { return nil }
-        let mapChunk = transformChunkToMap(worldChunk)
-        meshChunks[id] = mapChunk
+        guard let chunk else { return nil }
+        let mapChunk = alreadyInMapSpace ? chunk : transformChunkToMap(chunk)
+        storeChunk(mapChunk)
         return mapChunk
     }
 
@@ -172,9 +191,9 @@ final class BuildingMapRecorder {
         return (inherited, fresh)
     }
 
-    func mergeWorldSnapshot(_ worldChunks: [CapturedMeshChunk]) {
-        for chunk in worldChunks {
-            meshChunks[chunk.id] = transformChunkToMap(chunk)
+    func mergeSnapshot(_ chunks: [CapturedMeshChunk], alreadyInMapSpace: Bool) {
+        for chunk in chunks {
+            storeChunk(alreadyInMapSpace ? chunk : transformChunkToMap(chunk))
         }
     }
 
