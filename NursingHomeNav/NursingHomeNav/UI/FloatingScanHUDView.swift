@@ -81,14 +81,7 @@ struct FloatingScanHUDView: View {
             .padding(.vertical, 6)
         case .relocalizingForRealScale:
             VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("请原地缓慢环视四周")
-                        .font(.callout.bold())
-                        .foregroundStyle(.yellow)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                relocalizeProgressView(large: true)
                 secondaryButton("退出导航") {
                     coordinator.returnToLibrary()
                 }
@@ -252,18 +245,50 @@ struct FloatingScanHUDView: View {
         }
     }
 
+    /// Stage, progress bar, what to do now, and how many saved anchors are recognised.
+    private func relocalizeProgressView(large: Bool) -> some View {
+        let progress = coordinator.relocalizationProgress
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: progress?.stage == .converging ? "scope" : "eye")
+                    .foregroundStyle(.yellow)
+                Text(progress?.title ?? "正在识别周围环境")
+                    .font(large ? .callout.bold() : .caption.bold())
+                    .foregroundStyle(.yellow)
+                Spacer(minLength: 4)
+                if let progress {
+                    Text("\(Int(progress.elapsed)) 秒")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ProgressView(value: progress?.fraction ?? 0.05)
+                .tint(progress?.stage == .converging ? .green : .yellow)
+                .animation(.easeInOut(duration: 0.4), value: progress?.fraction)
+            Text(progress?.hint ?? "请站在建图时走过的地方，慢慢环视四周的墙面和家具。")
+                .font(large ? .callout : .caption)
+                .foregroundStyle(.white.opacity(0.9))
+                .fixedSize(horizontal: false, vertical: true)
+            if let progress, progress.totalAnchors > 0 {
+                Text("已识别 \(progress.trackedAnchors)/\(progress.totalAnchors) 个空间锚点")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 2)
+    }
+
     @ViewBuilder
     private var relocalizingControls: some View {
         VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(coordinator.phase == .relocalizingForResumeScan ? "对齐锚点以开始补扫，请环视四周" : "请缓慢环视四周 2~5 秒")
-                    .font(.caption)
-                    .foregroundStyle(.yellow)
+            if coordinator.phase == .relocalizingForResumeScan {
+                Text("补扫前先对齐原地图")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 2)
+            relocalizeProgressView(large: false)
 
             primaryButton("返回 3D 沙盘", accent: .teal) {
                 coordinator.switchToMiniatureInspection()
@@ -301,7 +326,11 @@ struct FloatingScanHUDView: View {
                     .lineLimit(2)
                     .minimumScaleFactor(0.7)
                     .fixedSize(horizontal: false, vertical: true)
-                if coordinator.navigationRemainingMeters > 0 {
+                if let final = coordinator.navigationFinalApproach {
+                    Text(String(format: "还剩 %.1f 米", final.distance))
+                        .font(.callout.monospacedDigit().bold())
+                        .foregroundStyle(.green)
+                } else if coordinator.navigationRemainingMeters > 0 {
                     Text("剩余 \(max(1, Int(coordinator.navigationRemainingMeters.rounded()))) 米")
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.85))

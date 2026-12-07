@@ -241,7 +241,29 @@ public struct RouteManeuverBuilder: Sendable {
 public enum NavigationAnnouncement: Sendable, Equatable {
     case maneuver(RouteManeuverKind)
     case approaching
+    /// Entered the last couple of meters; carries where the destination is relative to the user ("右前方").
+    case finalApproach(String)
     case arrived
+}
+
+/// Precise guidance for the last meters: straight-line distance and where the destination is relative to the
+/// way the user faces, so they can step onto a door or bed position instead of stopping "somewhere close".
+public struct FinalApproach: Sendable, Equatable {
+    /// Horizontal straight-line distance to the destination (m).
+    public let distance: Float
+    /// Destination direction relative to the user's facing, degrees; positive = to the left. Nil without a heading.
+    public let bearingDegrees: Float?
+
+    /// "正前方" / "左前方" / "左侧" / "身后" …
+    public var directionText: String {
+        guard let b = bearingDegrees else { return "前方" }
+        let a = abs(b)
+        let side = b > 0 ? "左" : "右"
+        if a <= 25 { return "正前方" }
+        if a <= 65 { return "\(side)前方" }
+        if a <= 120 { return "\(side)侧" }
+        return "身后"
+    }
 }
 
 public struct NavigationUpdate: Sendable, Equatable {
@@ -253,6 +275,8 @@ public struct NavigationUpdate: Sendable, Equatable {
     /// `-1` turn left, `+1` turn right, `0` facing along the route.
     public let turnAroundHint: Int
     public let isApproaching: Bool
+    /// Set within `finalApproachDistance` of the destination (until arrival).
+    public let finalApproach: FinalApproach?
     public let hasArrived: Bool
     public let needsReroute: Bool
     public let instruction: String
@@ -266,10 +290,16 @@ public struct NavigationSession: Sendable {
         public var offRouteDistance: Float = 1.2
         public var offRouteDuration: TimeInterval = 2.0
         public var minRerouteInterval: TimeInterval = 3.0
-        public var arrivalHorizontal: Float = 1.0
+        /// Standing within this radius counts as arrived after `arrivalDwell`.
+        public var arrivalHorizontal: Float = 0.5
         public var arrivalVertical: Float = 0.6
         public var arrivalDwell: TimeInterval = 0.6
+        /// Stopping a little short (e.g. in front of a door) also counts after a longer `arrivalNearDwell`.
+        public var arrivalNearHorizontal: Float = 0.9
+        public var arrivalNearDwell: TimeInterval = 2.5
         public var approachDistance: Float = 3.0
+        /// Below this straight-line distance the guidance switches to precise final-approach directions.
+        public var finalApproachDistance: Float = 2.0
         public var turnAnnounceDistance: Float = 4.0
         public var stepAnnounceDistance: Float = 3.0
         public var turnAroundStartDegrees: Float = 70
@@ -290,6 +320,9 @@ public struct NavigationSession: Sendable {
     private var lastRouteTime: TimeInterval
     private var offRouteSince: TimeInterval?
     private var arrivalSince: TimeInterval?
+    private var nearArrivalSince: TimeInterval?
+    private var announcedFinalApproach = false
+    private var finalApproach: FinalApproach?
     private var announcedManeuverDistances: Set<Int> = []
     private var announcedApproach = false
     private var turnAroundHint = 0
@@ -320,6 +353,7 @@ public struct NavigationSession: Sendable {
         offRouteSince = nil
         announcedManeuverDistances = []
         announcedApproach = false
+        announcedFinalApproach = false
         rerouteCount += 1
     }
 
@@ -348,18 +382,51 @@ public struct NavigationSession: Sendable {
         let remaining = max(0, route.totalLength - along)
         var announcements: [NavigationAnnouncement] = []
 
-        // Arrival: close to the goal for a short dwell, so walking past does not count.
+        // Arrival: on the spot for a short dwell (walking past does not count), or stopped just short of it
+        // for a longer one (the user waits in front of the door / bed instead of stepping onto the exact point).
         let horizontal = userFloorPosition.horizontalDistance(to: destination)
         let vertical = abs(userFloorPosition.y - destination.y)
-        if horizontal <= config.arrivalHorizontal && vertical <= config.arrivalVertical {
+        let levelOK = vertical <= config.arrivalVertical
+        if levelOK && horizontal <= config.arrivalHorizontal {
             if arrivalSince == nil { arrivalSince = now }
-            if let since = arrivalSince, now - since >= config.arrivalDwell {
-                hasArrived = true
-                turnAroundHint = 0
-                return makeUpdate(along: route.totalLength, remaining: 0, lateral: progress.lateralDistanceFromRoute, next: nil, approaching: true, reroute: false, announcements: [.arrived])
-            }
         } else {
             arrivalSince = nil
+        }
+        if levelOK && horizontal <= config.arrivalNearHorizontal {
+            if nearArrivalSince == nil { nearArrivalSince = now }
+        } else {
+            nearArrivalSince = nil
+        }
+        let onSpot = arrivalSince.map { now - $0 >= config.arrivalDwell } ?? false
+        let stoppedShort = nearArrivalSince.map { now - $0 >= config.arrivalNearDwell } ?? false
+        if onSpot || stoppedShort {
+            hasArrived = true
+            turnAroundHint = 0
+            finalApproach = nil
+            return makeUpdate(along: route.totalLength, remaining: 0, lateral: progress.lateralDistanceFromRoute, next: nil, approaching: true, reroute: false, announcements: [.arrived])
+        }
+
+        // Final approach: straight-line distance + relative direction instead of route instructions.
+        if levelOK && (horizontal <= config.finalApproachDistance || remaining <= config.finalApproachDistance) {
+            var bearing: Float?
+            if let forward = userForward {
+                let f = SIMD3<Float>(forward.x, 0, forward.z)
+                let d = SIMD3<Float>(destination.x - userFloorPosition.x, 0, destination.z - userFloorPosition.z)
+                let fl = simd_length(f), dl = simd_length(d)
+                if fl > 1e-3, dl > 1e-3 {
+                    let fn = f / fl, dn = d / dl
+                    let cross = fn.z * dn.x - fn.x * dn.z
+                    bearing = atan2(cross, simd_clamp(simd_dot(fn, dn), -1, 1)) * 180 / .pi
+                }
+            }
+            finalApproach = FinalApproach(distance: horizontal, bearingDegrees: bearing)
+            if !announcedFinalApproach {
+                announcedFinalApproach = true
+                announcedApproach = true // the 3 m "ahead" prompt would now be redundant
+                announcements.append(.finalApproach(finalApproach!.directionText))
+            }
+        } else {
+            finalApproach = nil
         }
 
         // Off-route: sustained lateral error, rate-limited.
@@ -438,6 +505,7 @@ public struct NavigationSession: Sendable {
             distanceToNextManeuver: distanceToNext,
             turnAroundHint: hasArrived ? 0 : turnAroundHint,
             isApproaching: approaching,
+            finalApproach: hasArrived ? nil : finalApproach,
             hasArrived: hasArrived,
             needsReroute: reroute,
             instruction: instruction(remaining: remaining, next: next, distanceToNext: distanceToNext, approaching: approaching),
@@ -447,6 +515,10 @@ public struct NavigationSession: Sendable {
 
     private func instruction(remaining: Float, next: RouteManeuver?, distanceToNext: Float?, approaching: Bool) -> String {
         if hasArrived { return "已到达 \(targetName)" }
+        if let f = finalApproach {
+            if f.directionText == "身后" { return "目的地在身后，请转身" }
+            return String(format: "目的地在%@ %.1f 米", f.directionText, f.distance)
+        }
         if turnAroundHint != 0 { return turnAroundHint < 0 ? "请向左转身" : "请向右转身" }
         if let next, let d = distanceToNext {
             if next.kind.isStep, d <= configuration.stepAnnounceDistance {
@@ -475,6 +547,8 @@ public struct NavigationSession: Sendable {
             default: return "前方\(kind.actionText)"
             }
         case .approaching: return "目的地就在前方"
+        case .finalApproach(let direction):
+            return direction == "身后" ? "目的地在您身后，请转身" : "目的地在\(direction)，还有两米，请慢慢走"
         case .arrived: return "已到达\(targetName)"
         }
     }

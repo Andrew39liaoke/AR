@@ -50,6 +50,9 @@ final class NavigationGuideRenderer {
     private var guideFade: Float = 1
     private var arrivalStart: Date?
     private var ripples: [Entity] = []
+    /// "Stand here" ring + disc on the destination during the final approach.
+    private var standSpot: Entity?
+    private var lastFinalDecimeters: Int?
     private var animationTask: Task<Void, Never>?
 
     private lazy var ringMesh: MeshResource? = try? Self.ringMesh(innerRadius: 0.40, outerRadius: 0.45)
@@ -113,9 +116,44 @@ final class NavigationGuideRenderer {
         applyVisibility()
     }
 
+    /// Last ~2 m: marks the exact spot to stand on (ring ≈ arrival radius, brighter as the user gets closer)
+    /// and counts the remaining distance down on the destination label. Pass nil to leave final approach.
+    func updateFinalApproach(_ approach: FinalApproach?) {
+        guard destination != nil, arrivalStart == nil else { return }
+        guard let approach else {
+            removeStandSpot()
+            if lastFinalDecimeters != nil {
+                lastFinalDecimeters = nil
+                setDestinationLabel(title: targetName, subtitle: nil)
+            }
+            return
+        }
+        if standSpot == nil {
+            let spot = Entity()
+            spot.name = "NavStandSpot"
+            spot.position = destinationPoint + SIMD3(0, arrowLift + 0.002, 0)
+            if let mesh = ringMesh {
+                spot.addChild(ModelEntity(mesh: mesh, materials: [Self.material(Self.goal, opacity: 1)]))
+            }
+            let disc = ModelEntity(mesh: .generateCylinder(height: 0.002, radius: 0.40), materials: [Self.material(Self.goal, opacity: 0.22)])
+            spot.addChild(disc)
+            root.addChild(spot)
+            standSpot = spot
+        }
+        let closeness = simd_clamp(1 - approach.distance / 2, 0, 1)
+        standSpot?.components.set(OpacityComponent(opacity: 0.45 + 0.55 * closeness))
+        let decimeters = Int((approach.distance * 10).rounded())
+        if decimeters != lastFinalDecimeters {
+            lastFinalDecimeters = decimeters
+            setDestinationLabel(title: targetName, subtitle: String(format: "还有 %.1f 米 · 站到绿圈内", approach.distance))
+        }
+    }
+
     /// Calm ~2.5 s arrival sequence; the "已到达" label stays 3 s more, then everything is removed.
     func playArrival() {
         guard destination != nil else { return }
+        removeStandSpot()
+        lastFinalDecimeters = nil
         arrivalStart = Date()
         setDestinationLabel(title: targetName, subtitle: "已到达")
         for i in 0..<2 {
@@ -365,7 +403,14 @@ final class NavigationGuideRenderer {
         destinationLabel?.components.set(ViewAttachmentComponent(rootView: DestinationLabelView(title: title, subtitle: subtitle)))
     }
 
+    private func removeStandSpot() {
+        standSpot?.removeFromParent()
+        standSpot = nil
+    }
+
     private func removeDestination() {
+        removeStandSpot()
+        lastFinalDecimeters = nil
         destination?.removeFromParent()
         destination = nil
         destinationModel = nil

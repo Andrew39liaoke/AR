@@ -1313,7 +1313,7 @@ struct NavigationSessionTests {
         #expect(!session.update(userFloorPosition: off, now: 12.4).needsReroute)
     }
 
-    @Test("Arrival needs a 0.6 s dwell within 1 m; walking past the goal does not count")
+    @Test("Arrival needs a 0.6 s dwell within 0.5 m; walking past the goal does not count")
     func debouncedArrival() {
         var session = NavigationSession(targetID: UUID(), targetName: "护士站", route: Self.straightRoute(length: 6), maneuvers: [], now: 0)
         let goal = SIMD3<Float>(0, 0, -6)
@@ -1329,6 +1329,46 @@ struct NavigationSessionTests {
         // Arrival is final and announced once.
         let after = session.update(userFloorPosition: SIMD3(0, 0, 0), now: 3)
         #expect(after.hasArrived && after.announcements.isEmpty)
+    }
+
+    @Test("Stopping 0.8 m short counts only after a 2.5 s wait; 1 m away never does")
+    func stoppedShortArrival() {
+        var session = NavigationSession(targetID: UUID(), targetName: "102 房", route: Self.straightRoute(length: 6), maneuvers: [], now: 0)
+        let goal = SIMD3<Float>(0, 0, -6)
+        let short = goal + SIMD3(0, 0, 0.8)
+        #expect(!session.update(userFloorPosition: short, now: 1.0).hasArrived)
+        #expect(!session.update(userFloorPosition: short, now: 2.0).hasArrived) // old 1 m rule would have arrived here
+        #expect(!session.update(userFloorPosition: short, now: 3.4).hasArrived)
+        #expect(session.update(userFloorPosition: short, now: 3.6).hasArrived)
+
+        var far = NavigationSession(targetID: UUID(), targetName: "102 房", route: Self.straightRoute(length: 6), maneuvers: [], now: 0)
+        for t in stride(from: 1.0, through: 10.0, by: 0.5) {
+            #expect(!far.update(userFloorPosition: goal + SIMD3(0, 0, 1.0), now: t).hasArrived)
+        }
+    }
+
+    @Test("Last 2 m: straight-line distance and direction relative to the user's facing, announced once")
+    func finalApproach() throws {
+        var session = NavigationSession(targetID: UUID(), targetName: "102 房", route: Self.straightRoute(length: 6), maneuvers: [], now: 0)
+        let goal = SIMD3<Float>(0, 0, -6)
+        let mid = session.update(userFloorPosition: SIMD3(0, 0, -2), userForward: SIMD3(0, 0, -1), now: 1)
+        #expect(mid.finalApproach == nil)
+
+        let ahead = session.update(userFloorPosition: goal + SIMD3(0, 0, 1.5), userForward: SIMD3(0, 0, -1), now: 2)
+        let fa = try #require(ahead.finalApproach)
+        #expect(abs(fa.distance - 1.5) < 1e-3)
+        #expect(fa.directionText == "正前方")
+        #expect(ahead.instruction == "目的地在正前方 1.5 米")
+        #expect(ahead.announcements == [.finalApproach("正前方")])
+        #expect(session.spokenText(for: .finalApproach("正前方")) == "目的地在正前方，还有两米，请慢慢走")
+
+        // Facing north with the door 1 m to the east → right side; no second announcement.
+        let right = session.update(userFloorPosition: goal + SIMD3(-1, 0, 0), userForward: SIMD3(0, 0, -1), now: 3)
+        #expect(right.finalApproach?.directionText == "右侧")
+        #expect(right.announcements.isEmpty)
+        // Walked past it: behind.
+        let behind = session.update(userFloorPosition: goal + SIMD3(0, 0, -1.2), userForward: SIMD3(0, 0, -1), now: 4)
+        #expect(behind.instruction == "目的地在身后，请转身")
     }
 
     @Test("Facing away from the route asks the user to turn around, with hysteresis")
@@ -1406,6 +1446,29 @@ extension NavMeshWalkableRegionTests {
         }
         let maneuvers = RouteManeuverBuilder().maneuvers(for: PathPostProcessor().process(rawPoints: path))
         #expect(maneuvers.count == 1 && maneuvers.first?.kind.isTurn == true)
+    }
+}
+
+@Suite("Relocalization progress")
+struct RelocalizationProgressTests {
+    @Test("Searching → move hint after 8 s; converging bar follows the floor error; aligned is full")
+    func stages() {
+        let start = RelocalizationProgress.evaluate(elapsed: 2, trackedAnchors: 0, totalAnchors: 23, floorOffset: nil, isAligned: false)
+        #expect(start.stage == .searching && start.voiceKey == nil)
+        let stuck = RelocalizationProgress.evaluate(elapsed: 12, trackedAnchors: 0, totalAnchors: 23, floorOffset: nil, isAligned: false)
+        #expect(stuck.voiceKey == "searchingMove" && stuck.hint.contains("走廊"))
+        #expect(stuck.fraction > start.fraction && stuck.fraction <= 0.3)
+
+        // Device log 12-06: anchors back with the floor 0.67 m off, then corrected.
+        let far = RelocalizationProgress.evaluate(elapsed: 20, trackedAnchors: 9, totalAnchors: 23, floorOffset: -0.67, isAligned: false)
+        let near = RelocalizationProgress.evaluate(elapsed: 40, trackedAnchors: 9, totalAnchors: 23, floorOffset: 0.4, isAligned: false)
+        #expect(far.stage == .converging && far.voiceKey == "converging")
+        #expect(far.hint.contains("0.7"))
+        #expect(far.fraction >= 0.4 && near.fraction > far.fraction && near.fraction < 0.96)
+        #expect(RelocalizationProgress.spokenText(for: "converging") != nil)
+
+        let done = RelocalizationProgress.evaluate(elapsed: 41, trackedAnchors: 9, totalAnchors: 23, floorOffset: 0.05, isAligned: true)
+        #expect(done.stage == .aligned && done.fraction == 1)
     }
 }
 

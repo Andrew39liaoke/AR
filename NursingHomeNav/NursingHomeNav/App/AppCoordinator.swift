@@ -116,6 +116,8 @@ final class AppCoordinator {
     private(set) var navigationTargetName: String?
     private(set) var navigationInstruction: String = ""
     private(set) var navigationRemainingMeters: Float = 0
+    /// Straight-line distance / direction in the last ~2 m (nil otherwise).
+    private(set) var navigationFinalApproach: FinalApproach?
     private(set) var navigationHasArrived = false
     private(set) var isComputingRoute = false
     var isNavigating: Bool { navigationTargetID != nil && !navigationHasArrived }
@@ -170,6 +172,11 @@ final class AppCoordinator {
     private var sessionAlignments: [UUID: (generation: Int, worldFromMap: simd_float4x4, anchorID: UUID?)] = [:]
     private var relocalizeStartedAt: Date?
     private var relocalizeHintShown = false
+    /// Progress shown while waiting for the saved anchors to line up (nil when not relocalizing).
+    private(set) var relocalizationProgress: RelocalizationProgress?
+    /// Floor error of the last alignment rejected by the height check (cleared when no anchor is tracked).
+    private var lastRejectedFloorOffset: Float?
+    private var lastRelocalizeVoiceKey: String?
     private var alignmentSnapshots: [NavMeshDebugExporter.AlignmentSnapshot] = []
     private var lastAlignmentSnapshotUptime: TimeInterval = 0
     /// Since when the live anchor alignment has failed the floor-height check while inspecting (nil = passing).
@@ -896,7 +903,7 @@ final class AppCoordinator {
             return
         }
 
-        if feet.horizontalDistance(to: poi.navigationTarget) <= 1.0 {
+        if feet.horizontalDistance(to: poi.navigationTarget) <= NavigationSession.Configuration().arrivalHorizontal {
             statusMessage = "你已经在“\(poi.name)”附近了。"
             voice.speak("您已经在\(poi.name)附近")
             return
@@ -910,6 +917,7 @@ final class AppCoordinator {
         navigationHasArrived = false
         navigationInstruction = "正在规划路线…"
         navigationRemainingMeters = 0
+        navigationFinalApproach = nil
         highlightedPOIID = poi.id
 
         isComputingRoute = true
@@ -971,6 +979,7 @@ final class AppCoordinator {
         navigationTargetName = nil
         navigationInstruction = ""
         navigationRemainingMeters = 0
+        navigationFinalApproach = nil
         navigationHasArrived = false
         lastUserFloorPosition = nil
         guideRenderer.clear()
@@ -997,7 +1006,9 @@ final class AppCoordinator {
         runRecorder?.recordSample(t: now - runStartUptime, position: feet, lateral: update.lateralDistanceFromRoute)
         navigationInstruction = update.instruction
         navigationRemainingMeters = update.remainingDistance
+        navigationFinalApproach = update.finalApproach
         guideRenderer.updateProgress(distanceAlongRoute: update.distanceAlongRoute, userPosition: headInMap, isApproaching: update.isApproaching)
+        guideRenderer.updateFinalApproach(update.finalApproach)
 
         for announcement in update.announcements {
             voice.speak(session.spokenText(for: announcement))
@@ -1479,6 +1490,8 @@ final class AppCoordinator {
         workspaceRenderer.setInspectionMode(miniature: false, realScale: false)
         phase = .relocalizingForRealScale
         beginRelocalizeTiming()
+        lastRejectedFloorOffset = check.floorHeightInWorld
+        updateRelocalizeHint()
         statusMessage = implausibleAlignmentMessage(check)
     }
 
@@ -1511,6 +1524,7 @@ final class AppCoordinator {
         currentWorldFromMap = saved.worldFromMap
         matchedRelocalizeAnchorID = saved.anchorID
         isRealScaleAligned = true
+        relocalizationProgress = nil
         workspaceRenderer.updateRealScaleTransform(saved.worldFromMap)
         workspaceRenderer.setInspectionMode(miniature: false, realScale: true)
         phase = .inspectingRealScale
@@ -1520,15 +1534,35 @@ final class AppCoordinator {
     private func beginRelocalizeTiming() {
         relocalizeStartedAt = Date()
         relocalizeHintShown = false
+        lastRejectedFloorOffset = nil
+        lastRelocalizeVoiceKey = nil
+        updateRelocalizeHint()
     }
 
-    /// While relocalizing for navigation: after 8 s without a tracked anchor, explain what helps.
+    /// Refreshes the relocalization progress (stage, bar, hint) and, in navigation mode, speaks each new hint once.
     private func updateRelocalizeHint() {
-        guard mode == .navigation, phase == .relocalizingForRealScale, !relocalizeHintShown,
-              let started = relocalizeStartedAt, Date().timeIntervalSince(started) > 8,
-              let manifest = activeManifest else { return }
-        relocalizeHintShown = true
-        statusMessage = "仍在定位（已识别 \(matchedWorldAnchorCount)/\(manifest.anchorNodes.count) 个锚点）：请走到建图时走过的位置，如走廊或房间门口，面向墙面和家具慢慢环视。"
+        guard phase == .relocalizingForRealScale || phase == .relocalizingForResumeScan,
+              let manifest = activeManifest else {
+            relocalizationProgress = nil
+            return
+        }
+        let elapsed = relocalizeStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        if matchedWorldAnchorCount == 0 { lastRejectedFloorOffset = nil }
+        let progress = RelocalizationProgress.evaluate(
+            elapsed: elapsed,
+            trackedAnchors: matchedWorldAnchorCount,
+            totalAnchors: manifest.anchorNodes.count,
+            floorOffset: lastRejectedFloorOffset,
+            isAligned: false
+        )
+        relocalizationProgress = progress
+        if let key = progress.voiceKey, key != lastRelocalizeVoiceKey {
+            lastRelocalizeVoiceKey = key
+            statusMessage = progress.hint
+            if mode == .navigation, let text = RelocalizationProgress.spokenText(for: key) {
+                voice.speak(text)
+            }
+        }
     }
 
     private func tryRelocalizeRealScale(using liveAnchors: [UUID: simd_float4x4]) {
@@ -1551,14 +1585,17 @@ final class AppCoordinator {
         let check = verticalCheck(fitted, headInWorld: headPos)
         guard check.isPlausible else {
             // Anchors are back but ARKit has not converged yet: keep waiting instead of showing a misplaced model.
+            lastRejectedFloorOffset = check.floorHeightInWorld
             statusMessage = implausibleAlignmentMessage(check)
             recordAlignmentSnapshot(reason: "rejectedImplausible")
+            updateRelocalizeHint()
             return
         }
         matchedRelocalizeAnchorID = match.anchorID
         nearestRelocalizeAnchorDistance = match.distanceToHead
         currentWorldFromMap = fitted
         implausibleAlignmentSince = nil
+        relocalizationProgress = nil
         isRealScaleAligned = true
         rememberAlignment()
         recordAlignmentSnapshot(reason: "relocalized", force: true)
