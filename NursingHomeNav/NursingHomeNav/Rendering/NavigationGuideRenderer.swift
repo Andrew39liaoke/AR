@@ -6,12 +6,14 @@ import simd
 import SwiftUI
 import UIKit
 
-/// 1:1 walking guidance, all in map coordinates under `root` (wayfinding assets exported from Arrow.blend):
-/// - glowing floor arrows every 0.65 m along each route segment, shown only for the next ~10 m;
-///   the last arrow before a corner is a left / right turn arrow, arrows around a floor step are stair chevrons,
-/// - waypoint beacons (`RouteWaypointPlanner`): ~2 m before every turn with an upright turn arrow hovering
-///   above it (like a junction sign), ~1.5 m after it, before steps and every ≤ 6 m on long straights;
-///   always turned toward the user,
+/// 1:1 walking guidance, all in map coordinates under `root`. Same look as VisionArrowDemo (assets shared with it:
+/// arrows from Arrow.blend / Arrow6.blend, waypoint marker from the 箭头.usdz design):
+/// - glowing floor arrows every 0.65 m along each route segment, shown only for the next ~10 m; they are all
+///   straight (stair chevrons around a floor step) — turns are announced only by the turn sign below,
+/// - waypoint markers (`RouteWaypointPlanner`, MarkerChevron: three floating V shapes over a glowing floor ring):
+///   on every corner, ~2.5 m before / ~1.5 m after it, before steps and every ≤ 6 m on long straights;
+///   always turned toward the user. The corner marker carries an upright turn arrow (Arrow6) hovering above it
+///   like a junction sign: each time it fades in it starts straight and then bends toward the turn,
 /// - a destination badge with the destination name,
 /// - a calm arrival sequence (two ripples, badge sinks, "已到达" label).
 @MainActor
@@ -65,6 +67,8 @@ final class NavigationGuideRenderer {
             NavCoreBreathingSystem.registerSystem()
             NavTurnCueComponent.registerComponent()
             NavTurnCueSystem.registerSystem()
+            NavTurnMorphComponent.registerComponent()
+            NavTurnMorphSystem.registerSystem()
         }
         // Models load asynchronously once; rebuild the current route with them when they arrive.
         WayfindingModels.prepare { [weak self] in
@@ -178,9 +182,9 @@ final class NavigationGuideRenderer {
     // MARK: - Layout
 
     /// Arrows every `arrowSpacing` along each polyline segment (first one half a spacing in), oriented along
-    /// the segment. The last arrow before a turn shows the turn; arrows within 0.8 m of a step are chevrons.
+    /// the segment. Arrows within 0.8 m of a step are chevrons, all others straight (as in VisionArrowDemo the
+    /// turn is shown only by the sign above the corner marker).
     private func buildArrows(route: ProcessedRoute) {
-        let turns = maneuvers.filter(\.kind.isTurn)
         let steps = maneuvers.filter(\.kind.isStep).map(\.distanceFromStart)
         var placements: [(distance: Float, position: SIMD3<Float>, direction: SIMD3<Float>)] = []
         var segmentStart: Float = 0
@@ -198,24 +202,8 @@ final class NavigationGuideRenderer {
             segmentStart += simd_distance(a, b)
         }
 
-        var turnStyleIndex: [Int: RouteManeuverKind] = [:]
-        for turn in turns {
-            // The arrow right in front of the corner (within 1 m), so the floor shows the turn where it happens.
-            if let index = placements.lastIndex(where: { $0.distance < turn.distanceFromStart - 0.05 }),
-               turn.distanceFromStart - placements[index].distance < 1.0 {
-                turnStyleIndex[index] = turn.kind
-            }
-        }
-
-        for (index, placement) in placements.enumerated() {
-            let asset: WayfindingAsset
-            if let kind = turnStyleIndex[index] {
-                asset = kind.isLeftTurn ? .turnLeft : .turnRight
-            } else if steps.contains(where: { abs($0 - placement.distance) < 0.8 }) {
-                asset = .stairs
-            } else {
-                asset = .straight
-            }
+        for placement in placements {
+            let asset: WayfindingAsset = steps.contains(where: { abs($0 - placement.distance) < 0.8 }) ? .stairs : .straight
             let entity = Entity()
             entity.name = "NavArrow"
             entity.addChild(WayfindingModels.instance(asset) ?? Self.fallbackArrow(asset))
@@ -519,8 +507,11 @@ private extension RouteManeuverKind {
 
 // MARK: - Wayfinding assets
 
-/// Navigation models exported from Arrow.blend. Each is centred on the origin, sits on y = 0, points along −Z
-/// and is scaled to its target size.
+/// Navigation models, the same files as VisionArrowDemo (see its Tools/export_arrow_usdz.py and
+/// Tools/prepare_marker_usdz.py): straight arrow / stair chevron from Arrow.blend, turn arrows from Arrow6.blend
+/// (flat arrow + 3 soft glow layers with a Straight → Bend shape key), waypoint marker MarkerChevron (design
+/// 箭头.usdz: three gradient V shapes + three floor ring layers + halo, animation baked in), destination badge.
+/// Each is centred on the origin, sits on y = 0, points along −Z and is scaled to its target size.
 enum WayfindingAsset: CaseIterable {
     case straight, turnLeft, turnRight, stairs, waypoint, destination
 
@@ -530,12 +521,15 @@ enum WayfindingAsset: CaseIterable {
         case .turnLeft: "ArrowTurnLeft"
         case .turnRight: "ArrowTurnRight"
         case .stairs: "ArrowStairChevron"
-        case .waypoint: "MarkerWaypoint"
+        case .waypoint: "MarkerChevron"
         case .destination: "MarkerDestination"
         }
     }
 
     /// Arrows: longest horizontal side (m); waypoint / destination markers: height (m).
+    /// MarkerChevron is ~1.18 m tall in the design and shown 0.7 m tall (V shapes ≈ 0.37–0.7 m above the floor);
+    /// its rings are shrunk a further 0.6× to ≈ 0.53 m (`NavWaypointMarkerSetup.ringScale`).
+    /// Turn arrows are straight at rest, so they are sized by their straight shape.
     var targetSize: Float {
         switch self {
         case .straight, .turnLeft, .turnRight, .stairs: 0.3
@@ -573,6 +567,7 @@ private enum WayfindingModels {
     private static func load(_ asset: WayfindingAsset) async -> Entity? {
         guard let url = Bundle.main.url(forResource: asset.resourceName, withExtension: "usdz"),
               let model = try? await Entity(contentsOf: url) else { return nil }
+        if asset == .waypoint { await NavWaypointMarkerSetup.prepare(model) }
         let bounds = model.visualBounds(relativeTo: nil)
         let reference = asset.isMarker ? bounds.extents.y : max(bounds.extents.x * asset.widthFactor, bounds.extents.z)
         guard reference > 0 else { return nil }
@@ -589,6 +584,16 @@ private enum WayfindingModels {
             for part in modelEntities(in: model) where part.name.contains("Core") {
                 part.components.set(NavCoreBreathingComponent())
             }
+            // Turn arrows (Arrow6) carry a Bend shape on every mesh; NavTurnMorphSystem drives straight → bent.
+            for part in modelEntities(in: model) {
+                if part.components[BlendShapeWeightsComponent.self] == nil, let mesh = part.model?.mesh {
+                    part.components.set(BlendShapeWeightsComponent(weightsMapping: BlendShapeWeightsMapping(meshResource: mesh)))
+                }
+                guard let weights = part.components[BlendShapeWeightsComponent.self],
+                      weights.weightSet.contains(where: { $0.weightNames.contains(where: { $0.contains(NavTurnMorphSystem.shapeName) }) })
+                else { continue }
+                part.components.set(NavTurnMorphComponent())
+            }
         }
         let wrapper = Entity()
         wrapper.name = asset.resourceName
@@ -598,7 +603,23 @@ private enum WayfindingModels {
 
     /// A copy sharing meshes and textures with the prototype.
     static func instance(_ asset: WayfindingAsset) -> Entity? {
-        prototypes[asset]?.clone(recursive: true)
+        guard let copy = prototypes[asset]?.clone(recursive: true) else { return nil }
+        // The turn arrow's 3 soft glow layers lie only 1–2 mm from the main plate; RealityKit's distance sorting
+        // makes them flicker, so each copy draws them in a fixed order, outermost first, main arrow last.
+        let parts = modelEntities(in: copy)
+        if parts.contains(where: { softLayer($0.name) != nil }) {
+            let group = ModelSortGroup()
+            for part in parts {
+                part.components.set(ModelSortGroupComponent(group: group, order: Int32(10 - (softLayer(part.name) ?? 0))))
+            }
+        }
+        return copy
+    }
+
+    /// Soft glow layer index: meshes named `…_Soft_N` return N (1 closest to the main arrow, 3 outermost).
+    static func softLayer(_ name: String) -> Int? {
+        guard let range = name.range(of: "_Soft_") else { return nil }
+        return Int(name[range.upperBound...].prefix { $0.isNumber })
     }
 
     static func modelEntities(in root: Entity) -> [ModelEntity] {
@@ -653,6 +674,8 @@ struct NavTurnCueComponent: Component {
     var visible = false
     var opacity: Float = 0
     var height: Float
+    /// When the current fade-in started (CACurrentMediaTime): every appearance bends again from straight.
+    var morphStart: Double = 0
 }
 
 /// 0.3 s fades and a ±3 cm bob with the same 2.5 s rhythm as the arrow-core breathing.
@@ -669,6 +692,7 @@ struct NavTurnCueSystem: System {
         for entity in context.entities(matching: Self.query, updatingSystemWhen: .rendering) {
             guard var cue = entity.components[NavTurnCueComponent.self] else { continue }
             let target: Float = cue.visible ? 1 : 0
+            if cue.visible && cue.opacity == 0 { cue.morphStart = CACurrentMediaTime() }
             if cue.opacity != target {
                 cue.opacity = cue.opacity < target ? min(target, cue.opacity + step) : max(target, cue.opacity - step)
                 entity.components.set(cue)
@@ -676,6 +700,100 @@ struct NavTurnCueSystem: System {
             }
             entity.position.y = cue.height + bob
         }
+    }
+}
+
+/// Turn arrow meshes with a Bend shape; `NavTurnMorphSystem` writes their weight every frame.
+struct NavTurnMorphComponent: Component {}
+
+/// Recreates the Arrow6.blend shape-key animation (exported with Straight as rest shape, Bend = weight 1), only its
+/// first half as in VisionArrowDemo: each time the turn sign fades in it stays straight for frames 1–12 (24 fps),
+/// bends toward the turn over frames 12→38 and then stays bent (bending back would read as "go straight").
+/// The keys are auto-clamped Béziers, i.e. smoothstep between the two frames.
+struct NavTurnMorphSystem: System {
+    static let query = EntityQuery(where: .has(NavTurnMorphComponent.self) && .has(BlendShapeWeightsComponent.self))
+    static let shapeName = "Bend"
+    static let keys: (bendStart: Double, bent: Double) = (11.0 / 24, 37.0 / 24)
+
+    /// Bend `elapsed` seconds after appearing: 0 = straight, 1 = fully bent 90° (kept from then on).
+    static func bend(at elapsed: Double) -> Float {
+        let u = Float(min(1, max(0, (elapsed - keys.bendStart) / (keys.bent - keys.bendStart))))
+        return u * u * (3 - 2 * u)
+    }
+
+    init(scene: RealityKit.Scene) {}
+
+    func update(context: SceneUpdateContext) {
+        let now = CACurrentMediaTime()
+        for entity in context.entities(matching: Self.query, updatingSystemWhen: .rendering) {
+            guard var component = entity.components[BlendShapeWeightsComponent.self] else { continue }
+            var ancestor = entity.parent
+            while let current = ancestor, current.components[NavTurnCueComponent.self] == nil { ancestor = current.parent }
+            let value = Self.bend(at: now - (ancestor?.components[NavTurnCueComponent.self]?.morphStart ?? 0))
+            var weightSet = component.weightSet
+            for index in weightSet.indices {
+                var data = weightSet[index]
+                for (slot, name) in data.weightNames.enumerated() where name.contains(Self.shapeName) {
+                    data.weights[data.weights.index(data.weights.startIndex, offsetBy: slot)] = value
+                }
+                weightSet[index] = data
+            }
+            component.weightSet = weightSet
+            entity.components.set(component)
+        }
+    }
+}
+
+/// Waypoint marker (MarkerChevron.usdz) material fix-ups, same as VisionArrowDemo's `WaypointMarkerSetup`.
+/// The animation (V shapes bob ±1.2 cm, ring pulse 1.00–1.03, 4 s loop) is baked in and played by
+/// `playLoopingAnimation`. Here only:
+/// - the three floor ring layers (dark contrast base, cyan shell, ice-white core) and the halo next to the V shapes
+///   are transparent quads. Transparent PBR still reflects specular where fully transparent, which shows as a grey
+///   plate on device, so they become unlit, non-tone-mapped materials with the design's texture and tint,
+/// - those quads face down, so back-face culling is off (otherwise the ring vanishes when seen from above),
+/// - the layers are 1–3 mm apart without depth writes, so one sort group draws them bottom-up in a fixed order.
+/// The V shapes themselves (opaque emissive Core, translucent Shell) keep their PBR materials.
+@MainActor
+private enum NavWaypointMarkerSetup {
+    /// Bottom-up draw order. The dark contrast base backs the ring on real floors; to drop it, remove
+    /// "MARKER_Ring_Contrast" here and add it to `hiddenLayers`.
+    static let planeLayers = ["MARKER_Ring_Contrast", "MARKER_Ring_Shell", "MARKER_Ring_Core", "MARKER_Chevron_Halo_Plane"]
+    static let hiddenLayers: [String] = []
+    /// The design ring is 1.5 m wide (≈ 0.9 m at 0.7 m marker height), too big on device; 0.6× gives ≈ 0.53 m.
+    /// Applied to the ring layer nodes, not MARKER_RingPulse (its baked scale animation would override it).
+    static let ringScale: Float = 0.6
+    static let ringLayers = ["MARKER_Ring_Contrast", "MARKER_Ring_Shell", "MARKER_Ring_Core"]
+
+    static func prepare(_ root: Entity) async {
+        var descriptor = UnlitMaterial.Program.Descriptor()
+        descriptor.applyPostProcessToneMap = false
+        descriptor.blendMode = .alpha
+        let program = await UnlitMaterial.Program(descriptor: descriptor)
+        let group = ModelSortGroup()
+        for (order, name) in planeLayers.enumerated() {
+            guard let entity = root.findEntity(named: name) else { continue }
+            for part in WayfindingModels.modelEntities(in: entity) {
+                makeUnlit(part, program: program)
+                part.components.set(ModelSortGroupComponent(group: group, order: Int32(order)))
+            }
+        }
+        for name in hiddenLayers { root.findEntity(named: name)?.isEnabled = false }
+        for name in ringLayers { root.findEntity(named: name)?.scale *= ringScale }
+    }
+
+    static func makeUnlit(_ part: ModelEntity, program: UnlitMaterial.Program) {
+        guard var model = part.model else { return }
+        model.materials = model.materials.map { material in
+            guard let pbr = material as? PhysicallyBasedMaterial else { return material }
+            var unlit = UnlitMaterial(program: program)
+            unlit.writesDepth = false
+            unlit.color = .init(tint: pbr.baseColor.tint, texture: pbr.baseColor.texture)
+            unlit.blending = pbr.blending
+            unlit.opacityThreshold = pbr.opacityThreshold
+            unlit.faceCulling = .none
+            return unlit
+        }
+        part.model = model
     }
 }
 

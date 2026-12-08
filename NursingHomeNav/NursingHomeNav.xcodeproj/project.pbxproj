@@ -30,7 +30,7 @@
 		F100000000000000000001A1 /* ArrowTurnLeft.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A1 /* ArrowTurnLeft.usdz */; };
 		F100000000000000000001A2 /* ArrowTurnRight.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A2 /* ArrowTurnRight.usdz */; };
 		F100000000000000000001A3 /* ArrowStairChevron.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A3 /* ArrowStairChevron.usdz */; };
-		F100000000000000000001A4 /* MarkerWaypoint.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A4 /* MarkerWaypoint.usdz */; };
+		F100000000000000000001A4 /* MarkerChevron.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A4 /* MarkerChevron.usdz */; };
 		F100000000000000000001A5 /* MarkerDestination.usdz in Resources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001A5 /* MarkerDestination.usdz */; };
 /* End PBXBuildFile section */
 
@@ -59,7 +59,7 @@
 		F200000000000000000001A1 /* ArrowTurnLeft.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = ArrowTurnLeft.usdz; sourceTree = "<group>"; };
 		F200000000000000000001A2 /* ArrowTurnRight.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = ArrowTurnRight.usdz; sourceTree = "<group>"; };
 		F200000000000000000001A3 /* ArrowStairChevron.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = ArrowStairChevron.usdz; sourceTree = "<group>"; };
-		F200000000000000000001A4 /* MarkerWaypoint.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = MarkerWaypoint.usdz; sourceTree = "<group>"; };
+		F200000000000000000001A4 /* MarkerChevron.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = MarkerChevron.usdz; sourceTree = "<group>"; };
 		F200000000000000000001A5 /* MarkerDestination.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = MarkerDestination.usdz; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -198,7 +198,7 @@
 				F200000000000000000001A1 /* ArrowTurnLeft.usdz */,
 				F200000000000000000001A2 /* ArrowTurnRight.usdz */,
 				F200000000000000000001A3 /* ArrowStairChevron.usdz */,
-				F200000000000000000001A4 /* MarkerWaypoint.usdz */,
+				F200000000000000000001A4 /* MarkerChevron.usdz */,
 				F200000000000000000001A5 /* MarkerDestination.usdz */,
 			);
 			path = Wayfinding;
@@ -275,7 +275,7 @@
 				F100000000000000000001A1 /* ArrowTurnLeft.usdz in Resources */,
 				F100000000000000000001A2 /* ArrowTurnRight.usdz in Resources */,
 				F100000000000000000001A3 /* ArrowStairChevron.usdz in Resources */,
-				F100000000000000000001A4 /* MarkerWaypoint.usdz in Resources */,
+				F100000000000000000001A4 /* MarkerChevron.usdz in Resources */,
 				F100000000000000000001A5 /* MarkerDestination.usdz in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
