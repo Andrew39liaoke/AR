@@ -336,6 +336,9 @@ struct FloatingScanHUDView: View {
                         .foregroundStyle(.white.opacity(0.85))
                 }
                 groundTruthRow
+                secondaryButton(coordinator.showCompanion ? "隐藏小导机器人" : "显示小导机器人") {
+                    coordinator.showCompanion.toggle()
+                }
                 destructiveSecondaryButton("结束导航") {
                     coordinator.stopNavigation()
                 }

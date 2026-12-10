@@ -53,6 +53,8 @@ final class AppCoordinator {
     let navEngine = NativeNavMeshEngine()
     let workspaceRenderer = MapWorkspaceRenderer()
     let guideRenderer = NavigationGuideRenderer()
+    /// "小导" robot that walks the route ahead of the user and talks.
+    let companion = NavigationCompanion()
 
     private let mapStore = BuildingMapStore()
     private let meshCleaner = MeshCleaner()
@@ -154,6 +156,22 @@ final class AppCoordinator {
     var showTrajectory: Bool = true { didSet { workspaceRenderer.showTrajectory = showTrajectory } }
     var showAnchors: Bool = true { didSet { workspaceRenderer.showAnchors = showAnchors } }
     var showPOIs: Bool = true { didSet { workspaceRenderer.showPOIs = showPOIs } }
+    /// Shows the "小导" companion robot while navigating.
+    var showCompanion: Bool = true {
+        didSet {
+            companion.isEnabled = showCompanion
+            if showCompanion, let session = navigationSession, !navigationHasArrived, let targetID = navigationTargetID {
+                companion.start(
+                    route: session.route,
+                    maneuvers: session.maneuvers,
+                    targetName: session.targetName,
+                    targetID: targetID,
+                    pois: currentPOIs,
+                    floorHeight: floorHeightSampler()
+                )
+            }
+        }
+    }
     var showNavMeshPreview: Bool = false { didSet { workspaceRenderer.showNavMeshPreview = showNavMeshPreview } }
     var showRealScaleModel: Bool = true { didSet { workspaceRenderer.showRealScaleModel = showRealScaleModel } }
     /// Resume scanning shows the saved map as a light unlit floor / wall overlay; this switches to the full model.
@@ -204,6 +222,8 @@ final class AppCoordinator {
 
     init() {
         workspaceRenderer.realScaleRoot.addChild(guideRenderer.root)
+        workspaceRenderer.realScaleRoot.addChild(companion.root)
+        companion.speak = { [weak self] text in self?.voice.speak(text) }
         wireSensingCallbacks()
         refreshSavedMaps()
     }
@@ -911,6 +931,7 @@ final class AppCoordinator {
 
         finishRunLog(outcome: .cancelled)
         guideRenderer.clear()
+        companion.clear()
         navigationSession = nil
         navigationTargetID = poi.id
         navigationTargetName = poi.name
@@ -942,6 +963,14 @@ final class AppCoordinator {
             now: ProcessInfo.processInfo.systemUptime
         )
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler())
+        companion.start(
+            route: route,
+            maneuvers: maneuvers,
+            targetName: poi.name,
+            targetID: poi.id,
+            pois: currentPOIs,
+            floorHeight: floorHeightSampler()
+        )
         if let mapID = activeManifest?.mapID {
             NavMeshDebugExporter.exportRoute(mapID: mapID, target: poi.name, start: feet, goal: poi.navigationTarget, path: route.rawPoints, worldFromMap: currentWorldFromMap)
         }
@@ -967,7 +996,11 @@ final class AppCoordinator {
         navigationRemainingMeters = route.totalLength
         navigationInstruction = "直行"
         statusMessage = "开始导航：前往“\(poi.name)”，约 \(Int(route.totalLength.rounded())) 米。"
-        voice.speak("开始导航，前往\(poi.name)，约\(max(1, Int(route.totalLength.rounded())))米")
+        if companion.isActive {
+            companion.say(companion.greeting(remainingMeters: route.totalLength))
+        } else {
+            voice.speak("开始导航，前往\(poi.name)，约\(max(1, Int(route.totalLength.rounded())))米")
+        }
     }
 
     /// Ends navigation (user tapped "结束导航" / "完成", or the map/mode changed).
@@ -983,6 +1016,7 @@ final class AppCoordinator {
         navigationHasArrived = false
         lastUserFloorPosition = nil
         guideRenderer.clear()
+        companion.clear()
         if !silently {
             voice.stop()
             if wasActive { statusMessage = "已结束导航。" }
@@ -1009,15 +1043,21 @@ final class AppCoordinator {
         navigationFinalApproach = update.finalApproach
         guideRenderer.updateProgress(distanceAlongRoute: update.distanceAlongRoute, userPosition: headInMap, isApproaching: update.isApproaching)
         guideRenderer.updateFinalApproach(update.finalApproach)
+        companion.update(update, userFeet: feet, now: now)
 
         for announcement in update.announcements {
-            voice.speak(session.spokenText(for: announcement))
+            if companion.isActive {
+                companion.say(companion.phrase(for: announcement) ?? session.spokenText(for: announcement), now: now)
+            } else {
+                voice.speak(session.spokenText(for: announcement))
+            }
         }
         if update.hasArrived {
             runRecorder?.recordArrival(t: now - runStartUptime, distanceToTarget: feet.horizontalDistance(to: session.route.destination ?? feet))
             saveRunLog()
             navigationHasArrived = true
             guideRenderer.playArrival()
+            companion.arrive(userFeet: feet)
             statusMessage = "已到达“\(session.targetName)”。"
             return
         }
@@ -1044,7 +1084,12 @@ final class AppCoordinator {
         navigationSession?.replaceRoute(route, maneuvers: maneuvers, now: now)
         runRecorder?.recordReroute(t: now - runStartUptime, position: feet, newRouteLength: route.totalLength)
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler())
-        voice.speak("已为您重新规划路线")
+        if companion.isActive {
+            companion.replaceRoute(route, maneuvers: maneuvers)
+            companion.say("我们换条路走，跟我来")
+        } else {
+            voice.speak("已为您重新规划路线")
+        }
     }
 
     private func buildRoute(_ raw: [SIMD3<Float>]) -> (ProcessedRoute, [RouteManeuver])? {

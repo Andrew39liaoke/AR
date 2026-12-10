@@ -14,6 +14,7 @@
 		F10000000000000000000105 /* NativeNavMeshEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000105 /* NativeNavMeshEngine.swift */; };
 		F10000000000000000000199 /* NavMeshDebugExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000199 /* NavMeshDebugExporter.swift */; };
 		F1000000000000000000019A /* NavigationVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000019A /* NavigationVoice.swift */; };
+		F100000000000000000001C1 /* NavigationCompanion.swift in Sources */ = {isa = PBXBuildFile; fileRef = F200000000000000000001C1 /* NavigationCompanion.swift */; };
 		F1000000000000000000019B /* NavigationGuideRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2000000000000000000019B /* NavigationGuideRenderer.swift */; };
 		F10000000000000000000106 /* VisualAssetProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000106 /* VisualAssetProtocol.swift */; };
 		F10000000000000000000107 /* DefaultPlaceholderVisualAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */; };
@@ -44,6 +45,7 @@
 		F20000000000000000000105 /* NativeNavMeshEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeNavMeshEngine.swift; sourceTree = "<group>"; };
 		F20000000000000000000199 /* NavMeshDebugExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavMeshDebugExporter.swift; sourceTree = "<group>"; };
 		F2000000000000000000019A /* NavigationVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationVoice.swift; sourceTree = "<group>"; };
+		F200000000000000000001C1 /* NavigationCompanion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationCompanion.swift; sourceTree = "<group>"; };
 		F2000000000000000000019B /* NavigationGuideRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationGuideRenderer.swift; sourceTree = "<group>"; };
 		F20000000000000000000106 /* VisualAssetProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisualAssetProtocol.swift; sourceTree = "<group>"; };
 		F20000000000000000000107 /* DefaultPlaceholderVisualAssets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DefaultPlaceholderVisualAssets.swift; sourceTree = "<group>"; };
@@ -141,6 +143,7 @@
 				F20000000000000000000108 /* OcclusionMeshBuilder.swift */,
 				F20000000000000000000109 /* NavigationPathRenderer.swift */,
 				F2000000000000000000019B /* NavigationGuideRenderer.swift */,
+				F200000000000000000001C1 /* NavigationCompanion.swift */,
 				F20000000000000000000113 /* SemanticMapEntityBuilder.swift */,
 				F20000000000000000000114 /* MapWorkspaceRenderer.swift */,
 				F40000000000000000000015 /* CustomVisuals */,
@@ -294,6 +297,7 @@
 				F10000000000000000000105 /* NativeNavMeshEngine.swift in Sources */,
 				F10000000000000000000199 /* NavMeshDebugExporter.swift in Sources */,
 				F1000000000000000000019A /* NavigationVoice.swift in Sources */,
+				F100000000000000000001C1 /* NavigationCompanion.swift in Sources */,
 				F1000000000000000000019B /* NavigationGuideRenderer.swift in Sources */,
 				F10000000000000000000106 /* VisualAssetProtocol.swift in Sources */,
 				F10000000000000000000107 /* DefaultPlaceholderVisualAssets.swift in Sources */,
