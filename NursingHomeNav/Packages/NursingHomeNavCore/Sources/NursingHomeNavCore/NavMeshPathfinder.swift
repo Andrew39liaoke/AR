@@ -136,6 +136,8 @@ public struct NavMeshPathfinder: Sendable {
     struct Corridor {
         var polygons: [Int]
         var portals: [(a: SIMD3<Float>, b: SIMD3<Float>)]
+        /// Polygons A* closed before reaching the goal (search effort, for tests and diagnostics).
+        var expandedPolygons = 0
     }
 
     func polygonCorridor(from startPoly: Int, startPoint: SIMD3<Float>, to goalPoly: Int, goalPoint: SIMD3<Float>) -> Corridor? {
@@ -146,6 +148,7 @@ public struct NavMeshPathfinder: Sendable {
         var cameVia = [Int](repeating: -1, count: n)
         var closed = [Bool](repeating: false, count: n)
         var heap = MinHeap()
+        var expanded = 0
 
         gScore[startPoly] = 0
         entry[startPoly] = startPoint
@@ -155,6 +158,7 @@ public struct NavMeshPathfinder: Sendable {
             if closed[current] { continue }
             if current == goalPoly { break }
             closed[current] = true
+            expanded += 1
             for (linkIndex, link) in links[current].enumerated() where !closed[link.neighbor] {
                 let mid = (link.a + link.b) * 0.5
                 // Cost to reach the next polygon's portal midpoint; the goal polygon also pays the last leg.
@@ -165,7 +169,9 @@ public struct NavMeshPathfinder: Sendable {
                     entry[link.neighbor] = mid
                     cameFrom[link.neighbor] = current
                     cameVia[link.neighbor] = linkIndex
-                    heap.push(tentative + simd_distance(mid, goalPoint), link.neighbor)
+                    // f = g + h. The goal polygon's g already includes the last leg, so its h is 0.
+                    let h: Float = link.neighbor == goalPoly ? 0 : simd_distance(mid, goalPoint)
+                    heap.push(tentative + h, link.neighbor)
                 }
             }
         }
@@ -181,7 +187,7 @@ public struct NavMeshPathfinder: Sendable {
             polys.append(prev)
             node = prev
         }
-        return Corridor(polygons: polys.reversed(), portals: portals.reversed())
+        return Corridor(polygons: polys.reversed(), portals: portals.reversed(), expandedPolygons: expanded)
     }
 
     // MARK: - Funnel

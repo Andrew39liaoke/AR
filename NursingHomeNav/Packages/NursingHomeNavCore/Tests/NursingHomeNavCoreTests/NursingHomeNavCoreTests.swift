@@ -1495,6 +1495,36 @@ extension NavMeshWalkableRegionTests {
         let maneuvers = RouteManeuverBuilder().maneuvers(for: PathPostProcessor().process(rawPoints: path))
         #expect(maneuvers.count == 1 && maneuvers.first?.kind.isTurn == true)
     }
+
+    @Test("Polygon A* gives the goal polygon h = 0, so a side branch is not expanded first")
+    func polygonAStarDoesNotOvercountGoalLeg() throws {
+        // Three 2 m squares in a row (P0 | P1 | P2) plus a dead-end P3 hanging off P1:
+        //   z 0 ┌────┬────┬────┐
+        //       │ P0 │ P1 │ P2 │   start (1, 1) in P0, goal (5, 1) in P2
+        //   z 2 └────┼────┼────┘
+        //            │ P3 │
+        //   z 4      └────┘
+        // P2 is reached with g = 4 and must be popped at f = 4, before P3 (f ≈ 4.65). Counting the last leg
+        // twice (f = 5) made A* expand P3 first.
+        let vertices: [SIMD3<Float>] = [
+            SIMD3(0, 0, 0), SIMD3(2, 0, 0), SIMD3(4, 0, 0), SIMD3(6, 0, 0),
+            SIMD3(0, 0, 2), SIMD3(2, 0, 2), SIMD3(4, 0, 2), SIMD3(6, 0, 2),
+            SIMD3(2, 0, 4), SIMD3(4, 0, 4),
+        ]
+        let polys: [[Int]] = [[0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [5, 8, 9, 6]]
+        let region = NavMeshWalkableRegion(vertices: vertices, polygonIndices: polys, floorElevations: [0])
+        let finder = NavMeshPathfinder(region: region)
+        let start = SIMD3<Float>(1, 0, 1), goal = SIMD3<Float>(5, 0, 1)
+        let s = try #require(region.nearestPoint(to: start, kinds: [.main], maxHorizontalDistance: 0.1, maxVerticalDistance: 0.1))
+        let g = try #require(region.nearestPoint(to: goal, kinds: [.main], maxHorizontalDistance: 0.1, maxVerticalDistance: 0.1))
+        let side = try #require(region.nearestPoint(to: SIMD3(3, 0, 3), kinds: [.main], maxHorizontalDistance: 0.1, maxVerticalDistance: 0.1))
+
+        let corridor = try #require(finder.polygonCorridor(from: s.polygon, startPoint: s.point, to: g.polygon, goalPoint: g.point))
+        #expect(corridor.polygons.count == 3 && corridor.polygons.first == s.polygon && corridor.polygons.last == g.polygon)
+        #expect(!corridor.polygons.contains(side.polygon))
+        #expect(corridor.portals.count == 2)
+        #expect(corridor.expandedPolygons == 2, "expanded \(corridor.expandedPolygons) polygons; only P0 and P1 are needed")
+    }
 }
 
 @Suite("Relocalization progress")
