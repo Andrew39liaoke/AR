@@ -22,6 +22,7 @@ enum NavMeshDebugExporter {
         let bakeMilliseconds: Double
         let floorElevations: [Float]
         let mainIslandID: Int?
+        let mainIslandIDs: [Int]
         let isMainSupportedByTrajectory: Bool
         /// Flattened x, y, z triples.
         let vertices: [Float]
@@ -164,6 +165,7 @@ enum NavMeshDebugExporter {
                 bakeMilliseconds: bakeMilliseconds,
                 floorElevations: floorElevations,
                 mainIslandID: region.mainIslandID,
+                mainIslandIDs: region.mainIslandIDs,
                 isMainSupportedByTrajectory: region.isMainSupportedByTrajectory,
                 vertices: region.vertices.flatMap { [$0.x, $0.y, $0.z] },
                 polygons: region.polygons.map(\.indices),

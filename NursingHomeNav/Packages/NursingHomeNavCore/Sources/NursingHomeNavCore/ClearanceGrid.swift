@@ -1,7 +1,11 @@
 import Foundation
 import simd
 
-/// 10 cm raster of the main NavMesh island with, per cell, the distance to the nearest non-walkable cell.
+/// 10 cm raster of one main NavMesh island with, per cell, the distance to the nearest non-walkable cell.
+///
+/// The raster is 2.5D (one floor height per XZ cell), so it must only ever cover one storey: stacking the
+/// 1st and 2nd floor into one raster would mark cells walkable on the 1st floor wherever the 2nd floor is
+/// open. `NavMeshPathfinder` therefore builds one grid per main island.
 ///
 /// Shortest paths on the NavMesh hug one side of every aisle and doorway (they touch polygon corners), so
 /// a small 1:1 alignment error already puts the guidance next to a desk or chair. Searching on this grid
@@ -23,8 +27,12 @@ public struct ClearanceGrid: Sendable {
     /// How strongly routes avoid the NavMesh edge (0 = plain shortest path).
     public var clearanceWeight: Float = 4.0
 
-    public init?(region: NavMeshWalkableRegion, cell: Float = 0.1) {
-        let mainPolys = region.polygons.filter { region.islands[$0.island].kind == .main }
+    /// - Parameter island: the main island to rasterise; `nil` rasterises all main islands together, which is
+    ///   only correct for single-floor maps.
+    public init?(region: NavMeshWalkableRegion, island: Int? = nil, cell: Float = 0.1) {
+        let mainPolys = region.polygons.filter {
+            region.islands[$0.island].kind == .main && (island == nil || $0.island == island)
+        }
         guard !mainPolys.isEmpty else { return nil }
         var minX = Float.greatestFiniteMagnitude, maxX = -Float.greatestFiniteMagnitude
         var minZ = Float.greatestFiniteMagnitude, maxZ = -Float.greatestFiniteMagnitude

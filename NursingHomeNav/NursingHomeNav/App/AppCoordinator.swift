@@ -1497,8 +1497,10 @@ final class AppCoordinator {
 
     /// Mapped floor height check (see `AnchorChainRelocalizer.verticalPlausibility`).
     private func verticalCheck(_ worldFromMap: simd_float4x4, headInWorld: SIMD3<Float>) -> AnchorChainRelocalizer.VerticalPlausibility {
-        let mapFloorY = activeManifest?.floors.first?.baseElevationY ?? -1.55
-        return AnchorChainRelocalizer.verticalPlausibility(worldFromMap: worldFromMap, headInWorld: headInWorld, mapFloorY: mapFloorY)
+        // All mapped floors: the session may have started on, or the user may now stand on, any of them.
+        let mapped = activeManifest?.floors.map(\.baseElevationY) ?? []
+        let mapFloorYs = mapped.isEmpty ? [-1.55] : mapped
+        return AnchorChainRelocalizer.verticalPlausibility(worldFromMap: worldFromMap, headInWorld: headInWorld, mapFloorYs: mapFloorYs)
     }
 
     private func implausibleAlignmentMessage(_ check: AnchorChainRelocalizer.VerticalPlausibility) -> String {

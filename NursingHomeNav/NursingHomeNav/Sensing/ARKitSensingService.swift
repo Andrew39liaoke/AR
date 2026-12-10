@@ -555,6 +555,10 @@ private enum MeshAnchorDecoder {
             var maxY: Float = -.greatestFiniteMagnitude
             var sumY: Float = 0
             var validCount = 0
+            // Real plane shape (X, Z per vertex, in the same order as the mesh) for `CapturedFloorPlane.meshXZ`.
+            var shapeXZ: [SIMD2<Float>] = []
+            shapeXZ.reserveCapacity(verticesSource.count)
+            var allVerticesFinite = true
 
             for i in 0..<verticesSource.count {
                 let ptr = vertexBase.advanced(by: verticesSource.offset + i * verticesSource.stride)
@@ -563,7 +567,11 @@ private enum MeshAnchorDecoder {
                 let lz = ptr.loadUnaligned(fromByteOffset: 8, as: Float.self)
                 let w = originFromAnchor * SIMD4(lx, ly, lz, 1)
                 let p = SIMD3(w.x, w.y, w.z)
-                guard p.isAllFinite else { continue }
+                guard p.isAllFinite else {
+                    allVerticesFinite = false
+                    continue
+                }
+                shapeXZ.append(SIMD2(p.x, p.z))
                 let u = simd_dot(p, uAxis)
                 let v = simd_dot(p, vAxis)
                 minU = min(minU, u)
@@ -591,13 +599,22 @@ private enum MeshAnchorDecoder {
                     uAxis * maxU + vAxis * maxV + yOffset,
                     uAxis * maxU + vAxis * minV + yOffset
                 ]
+                // Keep the real shape too (an L-shaped corridor is not its bounding rectangle). Only when every
+                // vertex was valid, so indices still line up with `shapeXZ`.
+                let shape = allVerticesFinite
+                    ? readPlaneTriangleIndices(anchor.geometry.meshFaces, vertexCount: shapeXZ.count)
+                        .flatMap { CapturedFloorPlane.shape(xz: shapeXZ, indices: $0) }
+                    : nil
                 return CapturedFloorPlane(
                     id: anchor.id,
                     worldCorners: worldCorners,
                     elevationY: avgY,
                     width: width,
                     depth: depth,
-                    isStairs: isStairs
+                    isStairs: isStairs,
+                    meshXZ: shape?.meshXZ,
+                    meshIndices: shape?.meshIndices,
+                    meshArea: shape?.meshArea
                 )
             }
         }
@@ -627,6 +644,26 @@ private enum MeshAnchorDecoder {
             depth: extent.height,
             isStairs: isStairs
         )
+    }
+
+    /// Triangle indices of a plane's `meshFaces`, `nil` when the element is not a readable triangle list.
+    private static func readPlaneTriangleIndices(_ faces: GeometryElement, vertexCount: Int) -> [UInt32]? {
+        guard faces.primitive == .triangle,
+              faces.buffer.storageMode != .private,
+              [2, 4].contains(faces.bytesPerIndex),
+              faces.count > 0,
+              faces.count <= faces.buffer.length / (3 * faces.bytesPerIndex) else {
+            return nil
+        }
+        let base = faces.buffer.contents()
+        var indices: [UInt32] = []
+        indices.reserveCapacity(faces.count * 3)
+        for k in 0..<(faces.count * 3) {
+            let index = readIndex(base: base, index: k, bytesPerIndex: faces.bytesPerIndex)
+            guard Int(index) < vertexCount else { return nil }
+            indices.append(index)
+        }
+        return indices
     }
 
     private static func readIndex(base: UnsafeMutableRawPointer, index: Int, bytesPerIndex: Int) -> UInt32 {

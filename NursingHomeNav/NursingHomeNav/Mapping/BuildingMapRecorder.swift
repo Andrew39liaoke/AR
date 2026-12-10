@@ -25,7 +25,6 @@ final class BuildingMapRecorder {
     private(set) var walkedTrajectory: [WalkedTrajectoryPoint] = []
     private(set) var pois: [NamedPOI] = []
     private(set) var ignoredRemovalCount: Int = 0
-    private(set) var estimatedFloorYInMap: Float = -1.55
 
     // Existing map metadata when resuming/expanding a previously saved map.
     private(set) var editingMapID: UUID?
@@ -74,7 +73,6 @@ final class BuildingMapRecorder {
         walkedTrajectory.removeAll()
         pois.removeAll()
         ignoredRemovalCount = 0
-        estimatedFloorYInMap = -1.55
         editingMapID = nil
         editingMapCreatedAt = nil
         editingMapDisplayName = nil
@@ -104,7 +102,6 @@ final class BuildingMapRecorder {
         anchorNodes = loaded.manifest.anchorNodes
         walkedTrajectory = loaded.manifest.walkedTrajectory
         pois = loaded.manifest.pois
-        estimatedFloorYInMap = loaded.manifest.floors.first?.baseElevationY ?? -1.55
         lastAnchorRoomID = walkedTrajectory.last?.roomID
     }
 
@@ -123,7 +120,6 @@ final class BuildingMapRecorder {
         mapOriginTransform = horizontalOrigin
         mapFromWorld = simd_inverse(horizontalOrigin)
         hasEstablishedOrigin = true
-        estimatedFloorYInMap = -1.55
         return true
     }
 
@@ -152,29 +148,8 @@ final class BuildingMapRecorder {
     func ingestPlane(id: UUID, worldPlane: CapturedFloorPlane?, isRemoval: Bool) {
         if isRemoval { return }
         guard let worldPlane else { return }
-        let mapCorners = worldPlane.worldCorners.map { worldToMapPosition($0) }
-        let mapY = mapCorners.reduce(Float(0)) { $0 + $1.y } / max(1, Float(mapCorners.count))
-        let mapPlane = CapturedFloorPlane(
-            id: worldPlane.id,
-            worldCorners: mapCorners,
-            elevationY: mapY,
-            width: worldPlane.width,
-            depth: worldPlane.depth,
-            isStairs: worldPlane.isStairs
-        )
-        floorPlanes[id] = mapPlane
-
-        // Refine floor elevation estimate from non-stair floor planes.
-        if !worldPlane.isStairs && worldPlane.area >= 0.4 {
-            let floorPlanesOnly = floorPlanes.values.filter { !$0.isStairs }
-            if !floorPlanesOnly.isEmpty {
-                let weightedSum = floorPlanesOnly.reduce(Float(0)) { $0 + $1.elevationY * $1.area }
-                let totalArea = floorPlanesOnly.reduce(Float(0)) { $0 + $1.area }
-                if totalArea > 0.1 {
-                    estimatedFloorYInMap = weightedSum / totalArea
-                }
-            }
-        }
+        // Corners and the real shape (if any) to map space.
+        floorPlanes[id] = worldPlane.transformed(by: mapFromWorld)
     }
 
     /// Splits retained chunks into those inherited from the saved map and those captured this session.
@@ -197,12 +172,11 @@ final class BuildingMapRecorder {
         }
     }
 
-    /// Estimates the user's current floor position in Map Space from their live world head pose.
+    /// Estimates the user's current floor position in Map Space from their live world head pose: floor planes
+    /// at eye height below the head (so other storeys are ignored), else 1.55 m below the head (stairs).
     func estimateFloorPositionInMap(from headPoseInWorld: simd_float4x4) -> SIMD3<Float> {
         let headInMap = worldToMapPosition(headPoseInWorld.translation)
-        // Use detected floor plane elevation if within plausible eye-height range [0.8m, 2.2m].
-        let drop = headInMap.y - estimatedFloorYInMap
-        let floorY: Float = (drop >= 0.8 && drop <= 2.2) ? estimatedFloorYInMap : (headInMap.y - 1.55)
+        let floorY = ScanFloorEstimator.floorY(headY: headInMap.y, planes: floorPlanes.values).floorY
         return SIMD3(headInMap.x, floorY, headInMap.z)
     }
 

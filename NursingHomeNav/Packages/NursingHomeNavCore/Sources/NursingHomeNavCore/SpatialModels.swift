@@ -389,6 +389,11 @@ public struct CapturedMeshChunk: Codable, Sendable, Equatable, Identifiable {
 }
 
 /// Horizontal plane patch captured from ARKit `PlaneDetectionProvider` in Map Space.
+///
+/// `worldCorners` / `width` / `depth` are the plane's bounding rectangle along its own horizontal axes (that
+/// is what all algorithms use today). visionOS merges connected floor at one height into one plane, so for an
+/// L- or U-shaped corridor that rectangle also covers the gaps between the wings; the real shape is kept in
+/// the optional `meshXZ` / `meshIndices` triangle mesh (schema 4+, `nil` in older maps).
 public struct CapturedFloorPlane: Codable, Sendable, Equatable, Identifiable {
     public let id: UUID
     public let worldCorners: [SIMD3<Float>]
@@ -396,6 +401,13 @@ public struct CapturedFloorPlane: Codable, Sendable, Equatable, Identifiable {
     public let width: Float
     public let depth: Float
     public let isStairs: Bool
+    /// Real plane shape: vertex X, Z pairs (`[x0, z0, x1, z1, ...]`, same space as `worldCorners`, mm-rounded);
+    /// the height of every vertex is `elevationY` (planes are flat to ≤ 0.2 m).
+    public let meshXZ: [Float]?
+    /// Triangle list into `meshXZ` vertices (3 indices per triangle).
+    public let meshIndices: [UInt32]?
+    /// Summed triangle area of the real shape in m² (`nil` without a mesh).
+    public let meshArea: Float?
 
     public init(
         id: UUID,
@@ -403,7 +415,10 @@ public struct CapturedFloorPlane: Codable, Sendable, Equatable, Identifiable {
         elevationY: Float,
         width: Float,
         depth: Float,
-        isStairs: Bool = false
+        isStairs: Bool = false,
+        meshXZ: [Float]? = nil,
+        meshIndices: [UInt32]? = nil,
+        meshArea: Float? = nil
     ) {
         self.id = id
         self.worldCorners = worldCorners
@@ -411,10 +426,76 @@ public struct CapturedFloorPlane: Codable, Sendable, Equatable, Identifiable {
         self.width = width
         self.depth = depth
         self.isStairs = isStairs
+        self.meshXZ = meshXZ
+        self.meshIndices = meshIndices
+        self.meshArea = meshArea
     }
 
+    /// Bounding-rectangle area (what the algorithms use today; larger than `meshArea` for non-rectangular floor).
     public var area: Float {
         max(0, width * depth)
+    }
+
+    /// True when the real shape is stored.
+    public var hasMesh: Bool {
+        guard let meshXZ, let meshIndices else { return false }
+        return meshXZ.count >= 6 && meshIndices.count >= 3
+    }
+
+    /// Builds the shape fields from vertex X, Z pairs and triangle indices: X/Z rounded to millimetres
+    /// (smaller JSON, far below LiDAR noise), triangles with out-of-range indices dropped, area summed.
+    public static func shape(xz: [SIMD2<Float>], indices: [UInt32]) -> (meshXZ: [Float], meshIndices: [UInt32], meshArea: Float)? {
+        guard xz.count >= 3, indices.count >= 3 else { return nil }
+        var flat: [Float] = []
+        flat.reserveCapacity(xz.count * 2)
+        for p in xz {
+            flat.append((p.x * 1000).rounded() / 1000)
+            flat.append((p.y * 1000).rounded() / 1000)
+        }
+        var kept: [UInt32] = []
+        kept.reserveCapacity(indices.count)
+        var area: Float = 0
+        var t = 0
+        while t + 2 < indices.count {
+            let a = Int(indices[t]), b = Int(indices[t + 1]), c = Int(indices[t + 2])
+            t += 3
+            guard a < xz.count, b < xz.count, c < xz.count else { continue }
+            let ab = xz[b] - xz[a], ac = xz[c] - xz[a]
+            area += abs(ab.x * ac.y - ab.y * ac.x) * 0.5
+            kept.append(contentsOf: [UInt32(a), UInt32(b), UInt32(c)])
+        }
+        guard !kept.isEmpty else { return nil }
+        return (flat, kept, area)
+    }
+
+    /// Same plane expressed in another frame (e.g. world → map). `transform` must be rigid with a vertical
+    /// rotation axis (true for `mapFromWorld`), so the plane stays horizontal and its area is unchanged.
+    public func transformed(by transform: simd_float4x4) -> CapturedFloorPlane {
+        func apply(_ p: SIMD3<Float>) -> SIMD3<Float> {
+            let q = transform * SIMD4(p, 1)
+            return SIMD3(q.x, q.y, q.z)
+        }
+        let corners = worldCorners.map(apply)
+        let y = corners.isEmpty
+            ? apply(SIMD3(0, elevationY, 0)).y
+            : corners.reduce(Float(0)) { $0 + $1.y } / Float(corners.count)
+        var mesh: [Float]?
+        if let meshXZ {
+            var out: [Float] = []
+            out.reserveCapacity(meshXZ.count)
+            var i = 0
+            while i + 1 < meshXZ.count {
+                let p = apply(SIMD3(meshXZ[i], elevationY, meshXZ[i + 1]))
+                out.append((p.x * 1000).rounded() / 1000)
+                out.append((p.z * 1000).rounded() / 1000)
+                i += 2
+            }
+            mesh = out
+        }
+        return CapturedFloorPlane(
+            id: id, worldCorners: corners, elevationY: y, width: width, depth: depth, isStairs: isStairs,
+            meshXZ: mesh, meshIndices: meshIndices, meshArea: meshArea
+        )
     }
 }
 
@@ -621,7 +702,8 @@ public struct BuildingMapManifest: Codable, Sendable, Identifiable, Equatable {
     public var chunkTable: [MeshChunkRecord]
 
     public init(
-        schemaVersion: Int = 3,
+        // 4: planes.json may carry the real plane shape (`CapturedFloorPlane.meshXZ` / `meshIndices`).
+        schemaVersion: Int = 4,
         mapID: UUID = UUID(),
         displayName: String,
         createdAt: Date = Date(),

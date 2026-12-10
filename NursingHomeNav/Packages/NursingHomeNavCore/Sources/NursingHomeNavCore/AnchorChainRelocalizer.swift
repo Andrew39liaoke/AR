@@ -172,20 +172,18 @@ public struct AnchorChainRelocalizer: Sendable {
 
     /// Height sanity check of an alignment against the user's head.
     public struct VerticalPlausibility: Sendable, Equatable {
-        /// World height of the mapped floor under the head (visionOS puts the world origin on the floor, so ≈ 0).
+        /// World height of the mapped floor that lands closest to the world floor (visionOS puts the world
+        /// origin on the floor the session started on, so ≈ 0 when the alignment is right). Its distance from
+        /// the world floor is the alignment's vertical error.
         public let floorHeightInWorld: Float
-        /// Head height above the mapped floor.
+        /// Head height above the mapped floor the user is standing on.
         public let headAboveFloor: Float
+        /// Index into the given `mapFloorYs` of the floor the user is standing on.
+        public let headFloorIndex: Int
         public let isPlausible: Bool
     }
 
-    /// Checks that `worldFromMap` puts the mapped floor where the real floor is.
-    ///
-    /// Right after launch visionOS can report restored WorldAnchors in a frame that is rigidly wrong as a
-    /// whole (seen on device: all anchors agreed with each other to 2 cm, but the floor came out 0.6 m low
-    /// and the overlay sat across the corridor, until ARKit corrected itself ~35 s later). Such a frame passes
-    /// every anchor-consistency test, so it is caught by height instead: the mapped floor must be within
-    /// `floorTolerance` of the world floor and the head at a human height above it.
+    /// Single-floor convenience for `verticalPlausibility(worldFromMap:headInWorld:mapFloorYs:...)`.
     public static func verticalPlausibility(
         worldFromMap: simd_float4x4,
         headInWorld: SIMD3<Float>,
@@ -194,12 +192,66 @@ public struct AnchorChainRelocalizer: Sendable {
         floorTolerance: Float = 0.35,
         headHeightRange: ClosedRange<Float> = 0.5...2.1
     ) -> VerticalPlausibility {
+        verticalPlausibility(
+            worldFromMap: worldFromMap,
+            headInWorld: headInWorld,
+            mapFloorYs: [mapFloorY],
+            worldFloorY: worldFloorY,
+            floorTolerance: floorTolerance,
+            headHeightRange: headHeightRange
+        )
+    }
+
+    /// Checks that `worldFromMap` puts the mapped floors where the real floors are.
+    ///
+    /// Right after launch visionOS can report restored WorldAnchors in a frame that is rigidly wrong as a
+    /// whole (seen on device: all anchors agreed with each other to 2 cm, but the floor came out 0.6 m low
+    /// and the overlay sat across the corridor, until ARKit corrected itself ~35 s later). Such a frame passes
+    /// every anchor-consistency test, so it is caught by height instead.
+    ///
+    /// Multi-floor maps: the world floor (`worldFloorY`, y = 0) is the floor the session started on, which can
+    /// be any mapped floor, and the user may have walked to another floor since. So the check asks two things:
+    /// - some mapped floor lands within `floorTolerance` of the world floor (the session's start floor), and
+    /// - the head is at a human height above one of the mapped floors (the floor the user is on now).
+    /// With a single floor both refer to the same floor and this is the original single-floor check.
+    /// A frame that is wrong by exactly one storey height cannot be caught by height alone.
+    public static func verticalPlausibility(
+        worldFromMap: simd_float4x4,
+        headInWorld: SIMD3<Float>,
+        mapFloorYs: [Float],
+        worldFloorY: Float = 0,
+        floorTolerance: Float = 0.35,
+        headHeightRange: ClosedRange<Float> = 0.5...2.1,
+        typicalHeadHeight: Float = 1.55
+    ) -> VerticalPlausibility {
+        let floors = mapFloorYs.filter(\.isFinite)
+        guard !floors.isEmpty else {
+            return VerticalPlausibility(floorHeightInWorld: .nan, headAboveFloor: .nan, headFloorIndex: 0, isPlausible: false)
+        }
         let headInMap = worldFromMap.inverse * SIMD4(headInWorld, 1)
-        let floorUnderHead = worldFromMap * SIMD4(headInMap.x, mapFloorY, headInMap.z, 1)
-        let floorHeight = floorUnderHead.y
-        let headAbove = headInWorld.y - floorHeight
+        // World height of each mapped floor below the head's horizontal position.
+        let worldYs = floors.map { (worldFromMap * SIMD4(headInMap.x, $0, headInMap.z, 1)).y }
+
+        let startFloor = worldYs.indices.min { abs(worldYs[$0] - worldFloorY) < abs(worldYs[$1] - worldFloorY) }!
+        let floorHeight = worldYs[startFloor]
+
+        // Floor under the head: prefer floors with the head in the human range, then the most typical height.
+        let headFloor = worldYs.indices.min { a, b in
+            let ha = headInWorld.y - worldYs[a], hb = headInWorld.y - worldYs[b]
+            let inA = headHeightRange.contains(ha), inB = headHeightRange.contains(hb)
+            if inA != inB { return inA }
+            return abs(ha - typicalHeadHeight) < abs(hb - typicalHeadHeight)
+        }!
+        let headAbove = headInWorld.y - worldYs[headFloor]
+
         let ok = abs(floorHeight - worldFloorY) <= floorTolerance && headHeightRange.contains(headAbove)
-        return VerticalPlausibility(floorHeightInWorld: floorHeight, headAboveFloor: headAbove, isPlausible: ok)
+        let originalIndex = mapFloorYs.firstIndex(of: floors[headFloor]) ?? headFloor
+        return VerticalPlausibility(
+            floorHeightInWorld: floorHeight,
+            headAboveFloor: headAbove,
+            headFloorIndex: originalIndex,
+            isPlausible: ok
+        )
     }
 
     /// Extracts a gravity-aligned horizontal (yaw-only) origin transform from any headset pose.

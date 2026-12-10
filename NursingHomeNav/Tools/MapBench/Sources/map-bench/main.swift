@@ -279,6 +279,15 @@ let metrics: [String: Any] = [
     "resumeDedup": dedupSummary,
     "rawTriangles": rawTriangles,
     "planes": loaded.planes.count,
+    // Real plane shapes (schema 4+): how many planes carry one, their size, and rectangle vs real area.
+    "planeShapes": [
+        "withMesh": loaded.planes.filter(\.hasMesh).count,
+        "meshVertices": loaded.planes.reduce(0) { $0 + ($1.meshXZ?.count ?? 0) / 2 },
+        "meshTriangles": loaded.planes.reduce(0) { $0 + ($1.meshIndices?.count ?? 0) / 3 },
+        "rectangleArea": loaded.planes.filter(\.hasMesh).reduce(Float(0)) { $0 + $1.area },
+        "meshArea": loaded.planes.reduce(Float(0)) { $0 + ($1.meshArea ?? 0) },
+        "planesJsonKB": ((try? FileManager.default.attributesOfItem(atPath: mapDir.appendingPathComponent("planes.json").path)[.size] as? Int) ?? 0) / 1024
+    ] as [String: Any],
     "trajectoryPoints": trajectory.count,
     "cleanMs": Int(cleanMs),
     "floors": cleaned.floors.map { ["label": $0.label, "baseY": $0.baseElevationY, "area": $0.estimatedArea] },

@@ -9,7 +9,10 @@ import simd
 /// become islands that are not connected to the floor. Without filtering, a POI tagged next to a bench
 /// or a user standing beside one can be snapped onto the bench top, and no route is found.
 ///
-/// - `.main`: the floor island the walked trajectory supports most (fallback: largest floor island).
+/// - `.main`: per mapped floor, the island the walked trajectory on that floor supports most (fallback when
+///   nothing was walked: the largest floor island). A single-floor map has exactly one; on a multi-floor map
+///   each storey keeps its walked area even when the stairs are not connected inside the NavMesh (they are
+///   bridged by off-mesh links instead), so one floor's island never makes another storey disappear.
 /// - `.disconnectedFloor`: other islands at floor height — usually rooms cut off by an unscanned or
 ///   pinched doorway. Shown in the preview so the user knows where to rescan.
 /// - `.elevated`: islands clearly above the floor (furniture tops). Never used for navigation.
@@ -49,7 +52,10 @@ public struct NavMeshWalkableRegion: Sendable {
     public let vertices: [SIMD3<Float>]
     public let polygons: [Polygon]
     public let islands: [Island]
+    /// The primary main island: the one with the most walked trajectory on it (floor-agnostic).
     public let mainIslandID: Int?
+    /// Every `.main` island (one per walked floor, fewer when the NavMesh already joins floors), primary first.
+    public let mainIslandIDs: [Int]
     /// True when the main island was chosen because the walked trajectory lies on it.
     public let isMainSupportedByTrajectory: Bool
 
@@ -165,9 +171,14 @@ public struct NavMeshWalkableRegion: Sendable {
         }
         self.grid = grid
 
-        // 4. Trajectory support: walked floor points lying on an island.
+        // 4. Trajectory support: walked floor points lying on an island, also counted per mapped floor
+        //    (nearest floor elevation to the walked point; one bucket when no floors are given).
         let islandCount = islandArea.count
         var support = [Int](repeating: 0, count: islandCount)
+        var supportByFloor: [Int: [Int: Int]] = [:]
+        func floorIndex(forY y: Float) -> Int {
+            floorElevations.indices.min { abs(floorElevations[$0] - y) < abs(floorElevations[$1] - y) } ?? 0
+        }
         for p in trajectory where p.isAllFinite {
             let key = GridKey(x: Int32((p.x / gridCell).rounded(.down)), z: Int32((p.z / gridCell).rounded(.down)))
             var best: (island: Int, dy: Float)?
@@ -177,7 +188,10 @@ public struct NavMeshWalkableRegion: Sendable {
                     best = (polys[pi].island, dy)
                 }
             }
-            if let best { support[best.island] += 1 }
+            if let best {
+                support[best.island] += 1
+                supportByFloor[floorIndex(forY: p.y), default: [:]][best.island, default: 0] += 1
+            }
         }
 
         // 5. Classify.
@@ -199,16 +213,27 @@ public struct NavMeshWalkableRegion: Sendable {
         }
 
         let floorIslands = (0..<islandCount).filter { !elevated[$0] }
-        let supported = floorIslands.filter { support[$0] > 0 }
-        let main: Int?
-        if let best = supported.max(by: { support[$0] != support[$1] ? support[$0] < support[$1] : islandArea[$0] < islandArea[$1] }) {
-            main = best
-            isMainSupportedByTrajectory = true
-        } else {
-            main = floorIslands.max { islandArea[$0] < islandArea[$1] }
-            isMainSupportedByTrajectory = false
+        // One main island per floor the trajectory walked on: the floor-level island with the most walked
+        // points of that floor (tie: larger area).
+        var mains: [Int] = []
+        for floor in supportByFloor.keys.sorted() {
+            let counts = supportByFloor[floor] ?? [:]
+            let best = counts.keys.filter { !elevated[$0] }.max { a, b in
+                counts[a]! != counts[b]! ? counts[a]! < counts[b]! : islandArea[a] < islandArea[b]
+            }
+            if let best, !mains.contains(best) { mains.append(best) }
         }
-        mainIslandID = main
+        // Primary first: most walked overall.
+        mains.sort { support[$0] != support[$1] ? support[$0] > support[$1] : islandArea[$0] > islandArea[$1] }
+        if mains.isEmpty, let largest = floorIslands.max(by: { islandArea[$0] < islandArea[$1] }) {
+            mains = [largest]
+            isMainSupportedByTrajectory = false
+        } else {
+            isMainSupportedByTrajectory = !mains.isEmpty
+        }
+        mainIslandIDs = mains
+        mainIslandID = mains.first
+        let mainSet = Set(mains)
 
         islands = (0..<islandCount).map { i in
             Island(
@@ -217,7 +242,7 @@ public struct NavMeshWalkableRegion: Sendable {
                 meanY: meanY[i],
                 heightAboveFloor: heightAbove[i],
                 trajectorySupport: support[i],
-                kind: elevated[i] ? .elevated : (i == main ? .main : .disconnectedFloor)
+                kind: elevated[i] ? .elevated : (mainSet.contains(i) ? .main : .disconnectedFloor)
             )
         }
     }
@@ -228,11 +253,12 @@ public struct NavMeshWalkableRegion: Sendable {
         islands.filter { $0.kind != .elevated }.reduce(0) { $0 + $1.area }
     }
 
+    /// Area of all main islands (every walked floor).
     public var mainArea: Float {
-        mainIslandID.map { islands[$0].area } ?? 0
+        mainIslandIDs.reduce(0) { $0 + islands[$1].area }
     }
 
-    /// Main island share of all floor-level NavMesh area (furniture tops excluded).
+    /// Main islands' share of all floor-level NavMesh area (furniture tops excluded).
     public var mainCoverageRatio: Float {
         let total = floorArea
         return total > 1e-4 ? mainArea / total : 0

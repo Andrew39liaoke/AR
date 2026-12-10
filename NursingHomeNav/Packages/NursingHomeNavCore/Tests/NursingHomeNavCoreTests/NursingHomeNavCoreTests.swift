@@ -1054,6 +1054,54 @@ struct NavMeshWalkableRegionTests {
         return NavMeshWalkableRegion(vertices: vertices, polygonIndices: polys, floorElevations: [0], trajectory: trajectory)
     }
 
+    /// Two 6×6 m storeys 3.2 m apart, not joined inside the NavMesh (stairs left out). The 1st floor has a
+    /// 2×4 m wall block in the middle (x 2–4, z 1–5) where the 2nd floor is open; both floors were walked.
+    private static func makeTwoFloorScene() -> NavMeshWalkableRegion {
+        var vertices: [SIMD3<Float>] = []
+        var polys: [[Int]] = []
+        gridPolys(x0: 0, x1: 6, z0: 0, z1: 6, y: 0, hole: (2.0, 4.0, 1.0, 5.0), vertices: &vertices, polys: &polys)
+        gridPolys(x0: 0, x1: 6, z0: 0, z1: 6, y: 3.2, vertices: &vertices, polys: &polys)
+        let first = stride(from: Float(0.3), through: 5.7, by: 0.35).map { SIMD3<Float>($0, 0, 0.5) }
+        let second = stride(from: Float(0.3), through: 5.7, by: 0.35).map { SIMD3<Float>($0, 3.2, 3.0) }
+        return NavMeshWalkableRegion(vertices: vertices, polygonIndices: polys, floorElevations: [0, 3.2], trajectory: first + second)
+    }
+
+    @Test("Multi-floor: every walked storey keeps a main island, navigation endpoints snap on both")
+    func keepsMainIslandPerFloor() throws {
+        let region = Self.makeTwoFloorScene()
+        #expect(region.mainIslandIDs.count == 2)
+        #expect(region.islands.filter { $0.kind == .main }.count == 2)
+        #expect(region.isMainSupportedByTrajectory)
+        #expect(abs(region.mainArea - (36 - 8 + 36)) < 0.01)
+        let upstairs = try #require(region.snapForNavigation(SIMD3(3, 3.2, 3)))
+        #expect(abs(upstairs.y - 3.2) < 0.01)
+        let downstairs = try #require(region.snapForNavigation(SIMD3(1, 0, 3)))
+        #expect(abs(downstairs.y) < 0.01)
+    }
+
+    @Test("Multi-floor: routes stay on their storey and never cut through a 1st-floor wall that is open upstairs")
+    func routesPerFloorClearance() throws {
+        let region = Self.makeTwoFloorScene()
+        let finder = NavMeshPathfinder(region: region)
+        #expect(finder.clearanceGrids.count == 2)
+        // 1st floor, west to east side of the wall block: must go around it (via z < 1 or z > 5).
+        let down = try #require(finder.findPath(from: SIMD3(1, 0, 3), to: SIMD3(5, 0, 3)))
+        #expect(down.allSatisfy { abs($0.y) < 0.05 })
+        for (a, b) in zip(down, down.dropFirst()) {
+            for k in 0...20 {
+                let p = a + (b - a) * (Float(k) / 20)
+                #expect(!(p.x > 2.05 && p.x < 3.95 && p.z > 1.05 && p.z < 4.95), "route crosses the 1st-floor wall at \(p)")
+            }
+        }
+        // 2nd floor, same XZ: straight across.
+        let up = try #require(finder.findPath(from: SIMD3(1, 3.2, 3), to: SIMD3(5, 3.2, 3)))
+        #expect(up.allSatisfy { abs($0.y - 3.2) < 0.05 })
+        let upLength = zip(up, up.dropFirst()).reduce(Float(0)) { $0 + simd_distance($1.0, $1.1) }
+        #expect(upLength < 4.6)
+        // Storeys are not joined yet (no stair link): no route between them.
+        #expect(finder.findPath(from: SIMD3(1, 0, 3), to: SIMD3(5, 3.2, 3)) == nil)
+    }
+
     @Test("Classifies main floor, cut-off room and bench-top islands; preview and coverage ignore the bench")
     func classifiesIslands() {
         let region = Self.makeScene()
@@ -1740,5 +1788,137 @@ struct MultiAnchorAlignmentTests {
         #expect(AnchorChainRelocalizer.verticalPlausibility(
             worldFromMap: good, headInWorld: SIMD3(0.05, 1.19, 0.15), mapFloorY: mapFloorY
         ).isPlausible)
+    }
+
+    @Test("Two-floor map: accepts starting on either floor and walking upstairs, still rejects the 0.6 m-low frame")
+    func verticalPlausibilityMultiFloor() {
+        let floors: [Float] = [-1.6, 1.6]   // storeys 3.2 m apart in map space
+        // Session started on the 1st floor: map floor 1 lands on world y = 0.
+        let fromFirst = Self.transform(yawDegrees: 30, translation: SIMD3(2, 1.6, -1))
+        let onFirst = AnchorChainRelocalizer.verticalPlausibility(worldFromMap: fromFirst, headInWorld: SIMD3(0, 1.55, 0), mapFloorYs: floors)
+        #expect(onFirst.isPlausible)
+        #expect(onFirst.headFloorIndex == 0)
+        // Same session, user walked up to the 2nd floor (head 3.2 m higher in world).
+        let walkedUp = AnchorChainRelocalizer.verticalPlausibility(worldFromMap: fromFirst, headInWorld: SIMD3(4, 4.75, 3), mapFloorYs: floors)
+        #expect(walkedUp.isPlausible)
+        #expect(walkedUp.headFloorIndex == 1)
+        #expect(abs(walkedUp.headAboveFloor - 1.55) < 1e-3)
+        #expect(abs(walkedUp.floorHeightInWorld) < 1e-3)
+
+        // Session started on the 2nd floor: map floor 2 lands on world y = 0.
+        let fromSecond = Self.transform(yawDegrees: -60, translation: SIMD3(0, -1.6, 0))
+        let onSecond = AnchorChainRelocalizer.verticalPlausibility(worldFromMap: fromSecond, headInWorld: SIMD3(1, 1.6, 1), mapFloorYs: floors)
+        #expect(onSecond.isPlausible)
+        #expect(onSecond.headFloorIndex == 1)
+        // The old single-floor check (first floor only) rejected this frame.
+        #expect(!AnchorChainRelocalizer.verticalPlausibility(worldFromMap: fromSecond, headInWorld: SIMD3(1, 1.6, 1), mapFloorY: floors[0]).isPlausible)
+
+        // Rigidly wrong frame, floor 0.6 m low: no mapped floor lands on the world floor.
+        let low = Self.transform(yawDegrees: 30, translation: SIMD3(2, 1.0, -1))
+        let lowCheck = AnchorChainRelocalizer.verticalPlausibility(worldFromMap: low, headInWorld: SIMD3(0, 1.55, 0), mapFloorYs: floors)
+        #expect(!lowCheck.isPlausible)
+        #expect(abs(lowCheck.floorHeightInWorld + 0.6) < 1e-3)
+    }
+}
+
+@Suite("Scan floor estimator")
+struct ScanFloorEstimatorTests {
+    private static func plane(_ y: Float, _ w: Float, _ d: Float, stairs: Bool = false) -> CapturedFloorPlane {
+        CapturedFloorPlane(id: UUID(), worldCorners: [], elevationY: y, width: w, depth: d, isStairs: stairs)
+    }
+
+    @Test("Single floor: same area-weighted average as before, stairs planes ignored")
+    func singleFloorUnchanged() {
+        let planes = [Self.plane(-1.55, 10, 10), Self.plane(-1.72, 5, 4), Self.plane(-1.2, 1, 1, stairs: true)]
+        let e = ScanFloorEstimator.floorY(headY: 0, planes: planes)
+        #expect(e.fromPlanes)
+        #expect(abs(e.floorY - (-1.55 * 100 - 1.72 * 20) / 120) < 1e-4)
+    }
+
+    @Test("Two floors: each storey uses only its own planes; stairs fall back to eye height")
+    func twoFloors() {
+        // The old all-planes average is (0·100 + 3.2·20) / 120 ≈ 0.53, which looks like a plausible 1.07 m
+        // eye height on the 1st floor (head at 1.6), so 1st-floor points were put 0.53 m too high.
+        let planes = [Self.plane(0, 10, 10), Self.plane(3.2, 4, 5)]
+        let first = ScanFloorEstimator.floorY(headY: 1.6, planes: planes)
+        #expect(first.fromPlanes && abs(first.floorY) < 1e-4)
+        let second = ScanFloorEstimator.floorY(headY: 4.75, planes: planes)
+        #expect(second.fromPlanes && abs(second.floorY - 3.2) < 1e-4)
+        // Halfway up the stairs: no floor plane at eye height.
+        let stairs = ScanFloorEstimator.floorY(headY: 1.6 + 1.5, planes: planes)
+        #expect(!stairs.fromPlanes)
+        #expect(abs(stairs.floorY - (3.1 - 1.55)) < 1e-4)
+    }
+}
+
+@Suite("Floor plane real shape")
+struct FloorPlaneShapeTests {
+    /// L-shaped floor 10 m × 10 m with a 8 × 8 m notch (real area 36 m², bounding rectangle 100 m²).
+    private static func lShape() -> (xz: [SIMD2<Float>], indices: [UInt32]) {
+        let xz: [SIMD2<Float>] = [
+            SIMD2(0, 0), SIMD2(10, 0), SIMD2(10, 2), SIMD2(2, 2), SIMD2(2, 10), SIMD2(0, 10)
+        ]
+        // Fan-free triangulation of the L: (0,1,2), (0,2,3), (0,3,4), (0,4,5).
+        return (xz, [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5])
+    }
+
+    @Test("Shape keeps the real area, rounds to mm and drops triangles with bad indices")
+    func buildsShape() throws {
+        var (xz, indices) = Self.lShape()
+        xz[1] = SIMD2(10.00049, 0.0004)
+        indices += [0, 1, 99]
+        let shape = try #require(CapturedFloorPlane.shape(xz: xz, indices: indices))
+        #expect(abs(shape.meshArea - 36) < 0.01)
+        #expect(shape.meshIndices.count == 12)
+        #expect(shape.meshXZ[2] == 10.0 && shape.meshXZ[3] == 0.0)
+        #expect(CapturedFloorPlane.shape(xz: xz, indices: [0, 1]) == nil)
+    }
+
+    @Test("Round-trips through JSON; old planes.json without shape fields still decodes")
+    func codableCompatibility() throws {
+        let (xz, indices) = Self.lShape()
+        let shape = try #require(CapturedFloorPlane.shape(xz: xz, indices: indices))
+        let plane = CapturedFloorPlane(
+            id: UUID(),
+            worldCorners: [SIMD3(0, -1.6, 0), SIMD3(0, -1.6, 10), SIMD3(10, -1.6, 10), SIMD3(10, -1.6, 0)],
+            elevationY: -1.6, width: 10, depth: 10,
+            meshXZ: shape.meshXZ, meshIndices: shape.meshIndices, meshArea: shape.meshArea
+        )
+        let decoded = try JSONDecoder().decode([CapturedFloorPlane].self, from: JSONEncoder().encode([plane]))
+        #expect(decoded == [plane])
+        #expect(decoded[0].hasMesh)
+
+        // Pre-schema-4 record (as in Data/2026-12-07_rescan3/planes.json).
+        let old = #"[{"id":"\#(UUID().uuidString)","worldCorners":[[0,-1.6,0],[0,-1.6,1],[1,-1.6,1],[1,-1.6,0]],"elevationY":-1.6,"width":1,"depth":1,"isStairs":false}]"#
+        let oldPlanes = try JSONDecoder().decode([CapturedFloorPlane].self, from: Data(old.utf8))
+        #expect(oldPlanes.count == 1)
+        #expect(!oldPlanes[0].hasMesh && oldPlanes[0].meshArea == nil)
+        #expect(abs(oldPlanes[0].area - 1) < 1e-6)
+    }
+
+    @Test("World → map transform moves corners and shape together and keeps the area")
+    func transformsToMap() throws {
+        let (xz, indices) = Self.lShape()
+        let shape = try #require(CapturedFloorPlane.shape(xz: xz, indices: indices))
+        let plane = CapturedFloorPlane(
+            id: UUID(),
+            worldCorners: [SIMD3(0, 0.1, 0), SIMD3(0, 0.1, 10), SIMD3(10, 0.1, 10), SIMD3(10, 0.1, 0)],
+            elevationY: 0.1, width: 10, depth: 10,
+            meshXZ: shape.meshXZ, meshIndices: shape.meshIndices, meshArea: shape.meshArea
+        )
+        // Yaw 90° and a shift, like a horizontal map origin.
+        var m = simd_matrix4x4(simd_quatf(angle: .pi / 2, axis: SIMD3(0, 1, 0)))
+        m.columns.3 = SIMD4(1, -1.7, 2, 1)
+        let mapped = plane.transformed(by: m)
+        #expect(abs(mapped.elevationY - (-1.6)) < 1e-5)
+        let meshXZ = try #require(mapped.meshXZ)
+        // Vertex 1 (10, 0) → rotate +90° about Y: (x, z) → (z, -x) → (0, -10), then shift → (1, -8).
+        #expect(abs(meshXZ[2] - 1) < 1e-3 && abs(meshXZ[3] - (-8)) < 1e-3)
+        // Corner 0 and mesh vertex 0 stay the same point.
+        #expect(abs(mapped.worldCorners[0].x - meshXZ[0]) < 1e-3 && abs(mapped.worldCorners[0].z - meshXZ[1]) < 1e-3)
+        let mappedIndices = try #require(mapped.meshIndices)
+        let mappedXZ = stride(from: 0, to: meshXZ.count, by: 2).map { SIMD2(meshXZ[$0], meshXZ[$0 + 1]) }
+        let remapped = try #require(CapturedFloorPlane.shape(xz: mappedXZ, indices: mappedIndices))
+        #expect(abs(remapped.meshArea - 36) < 0.01)
     }
 }

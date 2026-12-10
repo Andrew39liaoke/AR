@@ -23,15 +23,21 @@ public struct NavMeshPathfinder: Sendable {
     /// so interior polygon seams in open areas do not bend straight routes.
     let boundaryVertices: Set<SIMD3<Int32>>
     let edgeQuantizeScale: Float
-    /// Clearance raster of the main island; when present, routes are searched on it so they stay in the
-    /// middle of aisles and doorways (the polygon funnel below is the fallback).
-    public let clearanceGrid: ClearanceGrid?
+    /// Clearance raster per main island (one per storey); when present, routes are searched on it so they
+    /// stay in the middle of aisles and doorways (the polygon funnel below is the fallback).
+    public let clearanceGrids: [Int: ClearanceGrid]
+    /// Clearance raster of the primary main island.
+    public var clearanceGrid: ClearanceGrid? { region.mainIslandID.flatMap { clearanceGrids[$0] } }
 
     public init(region: NavMeshWalkableRegion, cornerClearance: Float = 0.20, edgeQuantizeScale: Float = 25) {
         self.region = region
         self.cornerClearance = cornerClearance
         self.edgeQuantizeScale = edgeQuantizeScale
-        self.clearanceGrid = ClearanceGrid(region: region)
+        var grids: [Int: ClearanceGrid] = [:]
+        for island in region.mainIslandIDs {
+            grids[island] = ClearanceGrid(region: region, island: island)
+        }
+        self.clearanceGrids = grids
 
         func quant(_ p: SIMD3<Float>) -> SIMD3<Int32> {
             SIMD3(Int32((p.x * edgeQuantizeScale).rounded()), Int32((p.y * edgeQuantizeScale).rounded()), Int32((p.z * edgeQuantizeScale).rounded()))
@@ -78,7 +84,10 @@ public struct NavMeshPathfinder: Sendable {
         guard let s = region.nearestPoint(to: start, kinds: [.main], maxHorizontalDistance: startSnapHorizontal, maxVerticalDistance: startSnapVertical),
               let g = region.nearestPoint(to: goal, kinds: [.main], maxHorizontalDistance: goalSnapHorizontal, maxVerticalDistance: goalSnapVertical)
         else { return nil }
-        if let grid = clearanceGrid, let path = grid.findPath(from: s.point, to: g.point), path.count >= 2 {
+        // Different main islands (e.g. two storeys whose stairs are not joined in the NavMesh): no route
+        // until an off-mesh stair link connects them.
+        guard s.island == g.island else { return nil }
+        if let grid = clearanceGrids[s.island], let path = grid.findPath(from: s.point, to: g.point), path.count >= 2 {
             return path
         }
         if s.polygon == g.polygon { return [s.point, g.point] }
