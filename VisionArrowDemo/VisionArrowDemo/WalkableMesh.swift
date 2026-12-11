@@ -375,7 +375,8 @@ extension RouteLayout {
                     placed.append((distance, ArrowPlacement(id: "\(scope.startID)-\(scope.endID)-step-\(id)",
                         segment: scope.index, position: [point.x, height + clearance, point.z],
                         direction: direction, isActive: active,
-                        ground: GroundMatch(height: height, source: source), scale: scale)))
+                        ground: GroundMatch(height: height, source: source), scale: scale,
+                        style: isStep ? .stairs : .straight)))
                     if isStep && (source == .mesh || source == .stairPlane) { stats.stepArrows += 1 }
                     if source == .stairPlane { stats.stairPlaneArrows += 1 }
                 }
@@ -408,7 +409,7 @@ extension RouteLayout {
                         segment: scope.index, position: [point.x, surface.height + clearance, point.z],
                         direction: tangent, isActive: active,
                         ground: GroundMatch(height: surface.height, source: .mesh),
-                        scale: 0.85, surfaceNormal: surface.normal)))
+                        scale: 0.85, surfaceNormal: surface.normal, style: .stairs)))
                     stats.slopeArrows += 1
                     observed.append(max(lower, distance - 0.25)...min(upper, distance + 0.25))
                 }

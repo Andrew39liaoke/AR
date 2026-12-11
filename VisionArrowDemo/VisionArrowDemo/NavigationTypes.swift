@@ -134,6 +134,11 @@ struct NavigationConfiguration {
     var stairLookAhead: Float = 4.5
     var arrowSpacing: Float = 0.65
     var arrowOffset: Float = 0.325
+    /// 相邻两段水平夹角达到该值才在拐点放转弯箭头（弧度，默认 30°）。
+    var turnMinimumAngle: Float = .pi / 6
+    /// 走过拐点后，转弯箭头继续保留的距离（米）：目标在离拐点 0.75 m 时就会切到下一段，
+    /// 保留到新路段上约 0.8 m（一两步），让人转身过程中还能看到，转过去之后就淡出。
+    var turnCueKeepDistance: Float = 0.8
     func arrowDistance(_ index: Int) -> Float { arrowOffset + Float(index) * arrowSpacing }
     func lastArrowIndex(length: Float) -> Int {
         let index = Int(floor((length - arrowOffset) / arrowSpacing))
@@ -208,6 +213,21 @@ struct FallbackFloorReference {
     }
 }
 
+/// 箭头外观：直行、转弯（拐点前最后一支）、楼梯 V 形。
+enum ArrowStyle: String {
+    case straight, turnLeft, turnRight, stairs
+
+    /// 两段路水平方向夹角达到 `minimumAngle` 时返回左转或右转；折返（约 180°）按左转处理。
+    static func turn(from a: SegmentScope, to b: SegmentScope, minimumAngle: Float) -> ArrowStyle? {
+        let d1 = SIMD2(a.b.x - a.a.x, a.b.z - a.a.z), d2 = SIMD2(b.b.x - b.a.x, b.b.z - b.a.z)
+        guard simd_length(d1) > 0.01, simd_length(d2) > 0.01 else { return nil }
+        let u = simd_normalize(d1), v = simd_normalize(d2)
+        guard acos(min(max(simd_dot(u, v), -1), 1)) >= minimumAngle else { return nil }
+        // 俯视（Y 轴朝上）时，叉积 y 分量为正表示逆时针，即向左转。
+        return u.y * v.x - u.x * v.y >= 0 ? .turnLeft : .turnRight
+    }
+}
+
 struct ArrowPlacement: Identifiable {
     let id: String
     let segment: Int
@@ -217,6 +237,19 @@ struct ArrowPlacement: Identifiable {
     let ground: GroundMatch
     var scale: Float = 1
     var surfaceNormal: SIMD3<Float>? = nil
+    var style: ArrowStyle = .straight
+}
+
+/// 拐点处的转弯提示，挂在拐点那个路点的地标上方显示（地面高度与可见性跟随地标）。
+/// 独立于普通箭头，不计入覆盖率统计。
+struct TurnCue: Identifiable {
+    /// 拐点路点（进入段的终点）。
+    let waypointID: UUID
+    /// 进入拐点时的水平行进方向。
+    let direction: SIMD3<Float>
+    let style: ArrowStyle
+    let isActive: Bool
+    var id: UUID { waypointID }
 }
 
 struct LayoutStatistics: Equatable, Codable {
@@ -233,11 +266,22 @@ struct LayoutStatistics: Equatable, Codable {
 
 struct NavigationLayout {
     var placements: [ArrowPlacement] = []
+    var turnCues: [TurnCue] = []
     var statistics = LayoutStatistics()
     var stairDiagnostics = StairDiagnostics()
     var currentCoverage: String?
     var previewUnavailable = false
     var groundBySegment: [Int: SegmentGround] = [:]
+}
+
+extension NavigationLayout {
+    /// 楼梯段上的箭头统一用 V 形（包括模拟器替换出的逐级箭头）。转弯由 `turnCues` 单独提示。
+    mutating func applyArrowStyles(current: SegmentScope, next: SegmentScope?) {
+        let stairSegments = Set([current, next].compactMap { $0 }.filter { $0.kind.isStairs }.map(\.index))
+        for index in placements.indices where stairSegments.contains(placements[index].segment) {
+            placements[index].style = .stairs
+        }
+    }
 }
 
 struct DirectionTarget {
@@ -465,7 +509,7 @@ enum RouteLayout {
     static func make(current: SegmentScope, next: SegmentScope?, device: SIMD3<Float>, floors: [FloorSurface],
                      fallback: FallbackFloorReference?, clearance: Float, navigating: Bool,
                      configuration: NavigationConfiguration, rejoinDistance: Float? = nil,
-                     mesh: WalkableMeshIndex = WalkableMeshIndex()) -> NavigationLayout {
+                     mesh: WalkableMeshIndex = WalkableMeshIndex(), previous: SegmentScope? = nil) -> NavigationLayout {
         var result = NavigationLayout()
         for scope in [current, next].compactMap({ $0 }) {
             result.groundBySegment[scope.index] = SegmentGround(scope: scope, device: device, floors: floors,
@@ -551,6 +595,20 @@ enum RouteLayout {
         result.statistics.placed = result.placements.count
         result.statistics.visible = result.placements.count
         result.statistics.coverage = coverage(candidate: result.statistics.candidate, placed: result.statistics.placed)
+        if rejoinDistance == nil {
+            // 即将到达的拐点（current → next）在可视距离内就提示；刚走过的拐点（previous → current）再保留一段距离。
+            var corners: [(incoming: SegmentScope, outgoing: SegmentScope)] = []
+            if let previous, s <= configuration.turnCueKeepDistance { corners.append((previous, current)) }
+            if let next, current.length - s <= activeLookAhead { corners.append((current, next)) }
+            for corner in corners {
+                guard let style = ArrowStyle.turn(from: corner.incoming, to: corner.outgoing,
+                                                  minimumAngle: configuration.turnMinimumAngle) else { continue }
+                let incoming = corner.incoming.b - corner.incoming.a
+                result.turnCues.append(TurnCue(waypointID: corner.incoming.endID,
+                    direction: simd_normalize(SIMD3<Float>(incoming.x, 0, incoming.z)),
+                    style: style, isActive: navigating))
+            }
+        }
         return result
     }
 

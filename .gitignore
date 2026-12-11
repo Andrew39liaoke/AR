@@ -12,3 +12,6 @@ build/
 # Presentation files kept out of this repository
 /第五次.pptx
 /VisionPro_世界固定箭头导航_实机展示.pptx
+
+# Real-device scan data kept local (large binaries)
+/NursingHomeNav/Data/

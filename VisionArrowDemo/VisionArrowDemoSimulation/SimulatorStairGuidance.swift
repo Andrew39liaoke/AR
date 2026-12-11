@@ -45,7 +45,8 @@ extension SimulatorTrackingService {
                 let match = GroundMatch(height: tread.y, source: .detected)
                 result.placements.append(ArrowPlacement(id: "\(segment.startID)-\(segment.endID)-tread-\(step)",
                     segment: segment.index, position: tread + [0, clearance, 0], direction: direction,
-                    isActive: navigating && current.index == segment.index, ground: match, scale: 0.72))
+                    isActive: navigating && current.index == segment.index, ground: match, scale: 0.72,
+                    style: .stairs))
             }
         }
         guard changed else { return flat }

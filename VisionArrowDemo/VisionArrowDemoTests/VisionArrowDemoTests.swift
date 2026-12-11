@@ -1,4 +1,5 @@
 import XCTest
+import RealityKit
 import simd
 @testable import VisionArrowDemo
 
@@ -1427,5 +1428,162 @@ final class VisionArrowDemoTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(f.model.layout.stairDiagnostics.stepArrows, 8)
         XCTAssertNil(f.model.directionTarget)
         await f.model.stopTracking()
+    }
+
+    // MARK: - 箭头外观类型与拐点转弯提示
+
+    func testTurnStyleDetectsLeftRightAndIgnoresGentleBends() {
+        let east = scope(1, a: [0, 1.6, 0], b: [4, 1.6, 0])
+        let angle: Float = .pi / 6
+        XCTAssertNil(ArrowStyle.turn(from: east, to: scope(2, a: [4, 1.6, 0], b: [8, 1.6, 1]), minimumAngle: angle))
+        XCTAssertEqual(ArrowStyle.turn(from: east, to: scope(2, a: [4, 1.6, 0], b: [4, 1.6, -3]), minimumAngle: angle), .turnLeft)
+        XCTAssertEqual(ArrowStyle.turn(from: east, to: scope(2, a: [4, 1.6, 0], b: [4, 1.6, 3]), minimumAngle: angle), .turnRight)
+        XCTAssertEqual(ArrowStyle.turn(from: east, to: scope(2, a: [4, 1.6, 0], b: [0, 1.6, 0]), minimumAngle: angle), .turnLeft)
+    }
+
+    func testUpcomingCornerGetsTurnCueForCornerWaypoint() throws {
+        let current = scope(1, a: [0, 1.6, 0], b: [8, 1.6, 0])
+        let next = scope(2, a: [8, 1.6, 0], b: [8, 1.6, -5])
+        let layout = RouteLayout.make(current: current, next: next, device: current.a, floors: [floor()],
+                                      fallback: nil, clearance: 0.01, navigating: true, configuration: .init())
+        let cue = try XCTUnwrap(layout.turnCues.first)
+        XCTAssertEqual(layout.turnCues.count, 1)
+        XCTAssertEqual(cue.style, .turnLeft)
+        XCTAssertEqual(cue.waypointID, current.endID)
+        XCTAssertEqual(cue.direction, [1, 0, 0])
+        XCTAssertTrue(layout.placements.allSatisfy { $0.style == .straight })
+
+        let gentle = RouteLayout.make(current: current, next: scope(2, a: [8, 1.6, 0], b: [12, 1.6, 1]), device: current.a,
+                                      floors: [floor()], fallback: nil, clearance: 0.01, navigating: true, configuration: .init())
+        XCTAssertTrue(gentle.turnCues.isEmpty)
+        let rejoining = RouteLayout.make(current: current, next: next, device: [3, 1.6, 1.2], floors: [floor()], fallback: nil,
+                                         clearance: 0.01, navigating: true, configuration: .init(), rejoinDistance: 3)
+        XCTAssertTrue(rejoining.turnCues.isEmpty)
+        let distant = RouteLayout.make(current: scope(1, a: [0, 1.6, 0], b: [20, 1.6, 0]), next: scope(2, a: [20, 1.6, 0], b: [20, 1.6, -5]),
+                                       device: [0, 1.6, 0], floors: [floor()], fallback: nil, clearance: 0.01, navigating: true,
+                                       configuration: .init())
+        XCTAssertTrue(distant.turnCues.isEmpty, "拐点超出可视距离时不提示")
+    }
+
+    func testPassedCornerKeepsTurnCueUntilKeepDistance() {
+        let previous = scope(1, a: [0, 1.6, 0], b: [8, 1.6, 0])
+        let current = scope(2, a: [8, 1.6, 0], b: [8, 1.6, 6])
+        let near = RouteLayout.make(current: current, next: nil, device: [8, 1.6, 0.5], floors: [floor()], fallback: nil,
+                                    clearance: 0.01, navigating: true, configuration: .init(), previous: previous)
+        XCTAssertEqual(near.turnCues.map(\.style), [.turnRight])
+        XCTAssertEqual(near.turnCues.first?.waypointID, previous.endID)
+        let far = RouteLayout.make(current: current, next: nil, device: [8, 1.6, 1.2], floors: [floor()], fallback: nil,
+                                   clearance: 0.01, navigating: true, configuration: .init(), previous: previous)
+        XCTAssertTrue(far.turnCues.isEmpty)
+    }
+
+    func testRendererHangsTurnCueOnCornerMarker() async throws {
+        let f = Fixture()
+        await f.start(); await f.model.chooseMode(.custom); await f.model.beginMarking(); await f.model.recordStart()
+        f.move(3); await f.model.addTurn()
+        f.move(3, -3); await f.model.recordEnd()
+        f.move(0)
+        let value = floor()
+        f.model.apply(.floor(value.id, value))
+        await f.model.startNavigation()
+        f.move(1)
+        let cue = try XCTUnwrap(f.model.layout.turnCues.first)
+        XCTAssertEqual(cue.style, .turnLeft)
+        XCTAssertEqual(cue.waypointID, f.model.waypoints[1].id)
+        let renderer = RouteRenderer()
+        renderer.sync(with: f.model)
+        XCTAssertEqual(renderer.visibleTurnCueCount, 1)
+        await f.model.stopTracking()
+    }
+
+    func testStairSegmentArrowsUseStairStyle() {
+        let current = scope(1, a: [0, 1.6, 0], b: [8, 1.6, 0])
+        let stairs = scope(2, a: [8, 1.6, 0], b: [10.8, 3.2, 0])
+        let ground = GroundMatch(height: 0, source: .detected)
+        var layout = NavigationLayout(placements: [
+            ArrowPlacement(id: "a", segment: 1, position: [7.6, 0.01, 0], direction: [1, 0, 0], isActive: true, ground: ground),
+            ArrowPlacement(id: "b", segment: 2, position: [9, 0.6, 0], direction: [1, 0, 0], isActive: false, ground: ground)])
+        layout.applyArrowStyles(current: current, next: stairs)
+        XCTAssertEqual(layout.placements.map(\.style), [.straight, .stairs])
+    }
+
+    func testCoreBreathingMatchesBlenderKeyframes() {
+        // Blender 关键帧（24 fps，从第 1 帧开始）：1→0.85, 15→1.298, 30→0.897, 45→0.402，导出时基准强度 1.295。
+        for (frame, strength) in [(1.0, 0.85), (15.0, 1.298), (30.0, 0.897), (45.0, 0.402)] {
+            let time = (frame - 1) / 24
+            XCTAssertEqual(Double(CoreBreathingSystem.intensity(at: time)) * 1.295, strength, accuracy: 0.03)
+        }
+    }
+
+    func testMarkerChevronAssetIsUprightWithBakedAnimation() async throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "MarkerChevron", withExtension: "usdz"))
+        let loaded = try await Entity(contentsOf: url)
+        let bounds = loaded.visualBounds(relativeTo: nil)
+        XCTAssertEqual(bounds.min.y, 0, accuracy: 0.05, "标记底部应贴地（upAxis 已改成 Y）")
+        XCTAssertEqual(bounds.extents.y, 1.18, accuracy: 0.1, "正立，高约 1.18 m")
+        for name in ["MARKER_Chevron_1_Bob", "MARKER_Chevron_2_Bob", "MARKER_Chevron_3_Bob", "MARKER_RingPulse",
+                     "MARKER_Ring_Contrast", "MARKER_Ring_Shell", "MARKER_Ring_Core", "MARKER_Chevron_Halo_Plane"] {
+            XCTAssertNotNil(loaded.findEntity(named: name), name)
+        }
+        func animated(_ entity: Entity) -> Bool { !entity.availableAnimations.isEmpty || entity.children.contains(where: animated) }
+        XCTAssertTrue(animated(loaded), "设计稿烘焙的浮动和脉冲动画应能播放")
+    }
+
+    func testTurnMorphBendsOnceAndStaysBent() {
+        XCTAssertEqual(TurnMorphSystem.bend(at: 0), 0)
+        XCTAssertEqual(TurnMorphSystem.bend(at: 0.4), 0, "出现后前 12 帧保持直")
+        XCTAssertEqual(TurnMorphSystem.bend(at: 1.0), 0.5, accuracy: 0.05, "12→38 帧中点弯一半")
+        XCTAssertEqual(TurnMorphSystem.bend(at: 1.6), 1)
+        XCTAssertEqual(TurnMorphSystem.bend(at: 4), 1, "弯过去之后不再回直")
+        XCTAssertEqual(TurnMorphSystem.bend(at: 60), 1)
+    }
+
+    func testMarkerPlanesAreUnlitAndDrawnBottomUp() async throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "MarkerChevron", withExtension: "usdz"))
+        let loaded = try await Entity(contentsOf: url)
+        await WaypointMarkerSetup.prepare(loaded)
+        func models(_ entity: Entity) -> [ModelEntity] {
+            ((entity as? ModelEntity).map { [$0] } ?? []) + entity.children.flatMap(models)
+        }
+        var orders: [Int32] = []
+        for name in WaypointMarkerSetup.planeLayers {
+            let parts = models(try XCTUnwrap(loaded.findEntity(named: name), name))
+            let materials = parts.flatMap { $0.model?.materials ?? [] }
+            XCTAssertFalse(materials.isEmpty, name)
+            XCTAssertTrue(materials.allSatisfy { $0 is UnlitMaterial }, "\(name) 应为不受光照的材质，避免透明处反光显出方板")
+            XCTAssertTrue(materials.allSatisfy { ($0 as? UnlitMaterial)?.faceCulling == UnlitMaterial.FaceCulling.none },
+                          "\(name) 正面朝下，必须两面都画，否则从上往下看不见")
+            orders.append(try XCTUnwrap(parts.first?.components[ModelSortGroupComponent.self], name).order)
+        }
+        XCTAssertEqual(orders, orders.sorted(), "面片固定自下而上绘制")
+        XCTAssertEqual(Set(orders).count, orders.count)
+        // 青色外壳的颜色来自材质底色（贴图只管透明度），转成 Unlit 后不能变成白色。
+        let shell = try XCTUnwrap(models(try XCTUnwrap(loaded.findEntity(named: "MARKER_Ring_Shell"))).first?.model?.materials.first as? UnlitMaterial)
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        shell.color.tint.getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        XCTAssertLessThan(red, 0.3)
+        XCTAssertGreaterThan(blue, 0.8)
+    }
+
+    func testTurnArrowAssetsHaveBendShapeOnEveryLayer() async throws {
+        func models(_ entity: Entity) -> [ModelEntity] {
+            ((entity as? ModelEntity).map { [$0] } ?? []) + entity.children.flatMap(models)
+        }
+        for name in ["ArrowTurnLeft", "ArrowTurnRight"] {
+            let url = try XCTUnwrap(Bundle.main.url(forResource: name, withExtension: "usdz"))
+            let loaded = try await Entity(contentsOf: url)
+            let parts = models(loaded)
+            XCTAssertEqual(parts.count, 4, "\(name)：主箭头 + 3 层柔光")
+            for part in parts {
+                let mesh = try XCTUnwrap(part.model?.mesh)
+                let weights = part.components[BlendShapeWeightsComponent.self]
+                    ?? BlendShapeWeightsComponent(weightsMapping: BlendShapeWeightsMapping(meshResource: mesh))
+                XCTAssertTrue(weights.weightSet.contains { $0.weightNames.contains { $0.contains(TurnMorphSystem.shapeName) } },
+                              "\(part.name) 应带 Bend 形态")
+            }
+            let bounds = loaded.visualBounds(relativeTo: nil)
+            XCTAssertLessThan(bounds.extents.y, 0.05, "\(name) 应平躺")
+            XCTAssertGreaterThan(bounds.extents.z, bounds.extents.x, "\(name) 静止时是直的，沿 -Z 伸长")
+        }
     }
 }

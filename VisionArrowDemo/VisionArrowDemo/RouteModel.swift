@@ -1121,10 +1121,12 @@ final class RouteModel: ObservableObject {
             let rejoinDistance = isOffRoute ? s : nil
             var nextLayout = RouteLayout.make(current: current, next: next, device: position,
                 floors: Array(floorSurfaces.values), fallback: fallbackReference, clearance: clearance,
-                navigating: navigating, configuration: configuration, rejoinDistance: rejoinDistance, mesh: mesh)
+                navigating: navigating, configuration: configuration, rejoinDistance: rejoinDistance, mesh: mesh,
+                previous: segment(at: activeTarget - 1))
             if let adjustLayout {
                 nextLayout = adjustLayout(nextLayout, current, next, position, clearance, navigating, rejoinDistance)
             }
+            nextLayout.applyArrowStyles(current: current, next: next)
             nextLayout.previewUnavailable = !isOffRoute && activeTarget + 1 < waypoints.count && next == nil
             layout = nextLayout
             if navigating {
