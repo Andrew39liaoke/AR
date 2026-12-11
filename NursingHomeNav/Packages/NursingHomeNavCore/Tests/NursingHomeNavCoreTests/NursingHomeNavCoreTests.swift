@@ -1102,6 +1102,83 @@ struct NavMeshWalkableRegionTests {
         #expect(finder.findPath(from: SIMD3(1, 0, 3), to: SIMD3(5, 3.2, 3)) == nil)
     }
 
+    /// Stairs between the two storeys of `makeTwoFloorScene`: up -Z from (0.5, 0, 5.5) to a landing at 1.6 m,
+    /// right turn (+X), up to (4.5, 3.2, 1.0).
+    private static func sceneStairs() -> FloorConnection {
+        var path: [SIMD3<Float>] = []
+        func add(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ n: Int) {
+            for k in 0..<n { path.append(simd_mix(a, b, SIMD3(repeating: Float(k) / Float(n)))) }
+        }
+        add(SIMD3(0.5, 0, 5.5), SIMD3(0.5, 1.6, 2.5), 8)
+        add(SIMD3(0.5, 1.6, 2.5), SIMD3(0.5, 1.6, 1.0), 4)
+        add(SIMD3(0.5, 1.6, 1.0), SIMD3(1.0, 1.6, 1.0), 2)
+        add(SIMD3(1.0, 1.6, 1.0), SIMD3(4.5, 3.2, 1.0), 8)
+        path.append(SIMD3(4.5, 3.2, 1.0))
+        return FloorConnection(lowerFloorID: 1, upperFloorID: 2, bottom: path.first!, top: path.last!, path: path,
+                               landings: [SIMD3(0.6, 1.6, 1.6)], turnsAtLandings: [90], traversalCount: 2)
+    }
+
+    @Test("Multi-floor: routes between storeys go via the stairs, with one stairs prompt and the landing turn")
+    func routesAcrossFloorsViaStairs() throws {
+        let region = Self.makeTwoFloorScene()
+        let stairs = Self.sceneStairs()
+        let finder = NavMeshPathfinder(region: region, connections: [stairs])
+        #expect(finder.bridgeCount == 1)
+
+        let up = try #require(finder.findRoute(from: SIMD3(1, 0, 3), to: SIMD3(5, 3.2, 3)))
+        #expect(up.floorChanges.count == 1)
+        let change = try #require(up.floorChanges.first)
+        #expect(change.isUp && change.fromFloorID == 1 && change.toFloorID == 2 && change.connectionID == stairs.id)
+        #expect(abs(up.points[change.startIndex].y) < 0.05 && abs(up.points[change.endIndex].y - 3.2) < 0.05)
+        #expect(abs(up.points.first!.y) < 0.05 && abs(up.points.last!.y - 3.2) < 0.05)
+        // Height never goes back down on the way up (no dip where the floor leg meets the stairs).
+        for (a, b) in zip(up.points, up.points.dropFirst()) { #expect(b.y >= a.y - 0.05, "dip \(a) → \(b)") }
+        #expect(finder.findPath(from: SIMD3(1, 0, 3), to: SIMD3(5, 3.2, 3)) == up.points)
+
+        let upManeuvers = RouteManeuverBuilder().maneuvers(for: PathPostProcessor().process(rawPoints: up.points))
+        #expect(upManeuvers.filter { $0.kind == .stairsUp }.count == 1)
+        #expect(!upManeuvers.contains { $0.kind == .stepUp || $0.kind == .stepDown || $0.kind == .stairsDown })
+        let stairsAt = try #require(upManeuvers.first { $0.kind == .stairsUp }).distanceFromStart
+        #expect(upManeuvers.contains { $0.kind == .turnRight && $0.distanceFromStart > stairsAt }, "\(upManeuvers.map(\.kind))")
+        // The landing turn is reported on the landing and worded for it.
+        let landing = try #require(upManeuvers.first { $0.kind == .turnRight && $0.distanceFromStart > stairsAt })
+        #expect(landing.onLanding && abs(landing.position.y - 1.6) < 0.05, "\(landing)")
+        #expect(!upManeuvers.contains { $0.onLanding && !$0.kind.isTurn })
+        let upRoute = PathPostProcessor().process(rawPoints: up.points)
+        var session = NavigationSession(targetID: UUID(), targetName: "楼上", route: upRoute, maneuvers: upManeuvers, now: 0)
+        let nearLanding = try #require(upRoute.point(atDistance: landing.distanceFromStart - 1.4))
+        let update = session.update(userFloorPosition: nearLanding, userForward: SIMD3(0, 0, -1), now: 1)
+        #expect(update.announcements.contains(.landingTurn(.turnRight)), "\(update.announcements)")
+        #expect(update.instruction == "到平台后右转", "\(update.instruction)")
+        let onLanding = try #require(upRoute.point(atDistance: landing.distanceFromStart - 0.3))
+        // Facing where the route goes next (already turning), so no "请向右转身" hint takes over.
+        let heading = upRoute.horizontalDirection(atDistance: landing.distanceFromStart + 0.5) ?? SIMD3(0, 0, -1)
+        let there = session.update(userFloorPosition: onLanding, userForward: heading, now: 2)
+        #expect(there.instruction == "在平台上右转", "\(there.instruction)")
+        #expect(session.spokenText(for: .landingTurn(.turnRight)) == "到平台后右转")
+
+        let down = try #require(finder.findRoute(from: SIMD3(5, 3.2, 3), to: SIMD3(1, 0, 3)))
+        #expect(down.floorChanges.first.map { !$0.isUp } == true)
+        let downManeuvers = RouteManeuverBuilder().maneuvers(for: PathPostProcessor().process(rawPoints: down.points))
+        #expect(downManeuvers.filter { $0.kind == .stairsDown }.count == 1)
+        #expect(downManeuvers.contains { $0.kind == .turnLeft }, "\(downManeuvers.map(\.kind))")
+
+        // Same storey: no stairs even though they exist.
+        let flat = try #require(finder.findRoute(from: SIMD3(1, 3.2, 3), to: SIMD3(5, 3.2, 3)))
+        #expect(flat.floorChanges.isEmpty)
+
+        // Health report: a 2nd-floor POI counts as reachable once the stairs join the floors.
+        let pois = [NamedPOI(name: "楼下", category: .custom, positionInMap: SIMD3(1, 0, 3)),
+                    NamedPOI(name: "楼上", category: .custom, positionInMap: SIMD3(5, 3.2, 3))]
+        #expect(NavMeshConnectivityAnalyzer().analyze(region: region, pois: pois).unreachablePOINames.count == 1)
+        #expect(NavMeshConnectivityAnalyzer().analyze(region: region, pois: pois, connections: [stairs]).unreachablePOINames.isEmpty)
+
+        // On the stairs (no NavMesh): the foot follows the head down onto the stairs line.
+        let foot = try #require(FloorTopology.footOnConnection(headInMap: SIMD3(0.6, 0.8 + 1.55, 4.0), connections: [stairs]))
+        #expect(abs(foot.y - 0.8) < 0.1)
+        #expect(FloorTopology.footOnConnection(headInMap: SIMD3(5, 1.55, 5), connections: [stairs]) == nil)
+    }
+
     @Test("Classifies main floor, cut-off room and bench-top islands; preview and coverage ignore the bench")
     func classifiesIslands() {
         let region = Self.makeScene()
@@ -1950,5 +2027,264 @@ struct FloorPlaneShapeTests {
         let mappedXZ = stride(from: 0, to: meshXZ.count, by: 2).map { SIMD2(meshXZ[$0], meshXZ[$0 + 1]) }
         let remapped = try #require(CapturedFloorPlane.shape(xz: mappedXZ, indices: mappedIndices))
         #expect(abs(remapped.meshArea - 36) < 0.01)
+    }
+}
+
+@Suite("Vertical plausibility on stairs (device log 2026-12-10)")
+struct StairsVerticalPlausibilityTests {
+    /// Walking line of the stairs of map C8549D53 (route points 12…21 of the 12-10 navigation).
+    static let stairs = FloorConnection(
+        lowerFloorID: 1, upperFloorID: 2,
+        bottom: SIMD3(-2.373, -1.565, -6.169), top: SIMD3(3.290, 2.575, -5.338),
+        path: [SIMD3(-2.373, -1.565, -6.169), SIMD3(-2.375, -0.754, -7.464), SIMD3(-2.040, -0.418, -8.590),
+               SIMD3(-1.685, -0.386, -9.047), SIMD3(-0.776, -0.315, -9.130), SIMD3(2.246, 1.184, -8.466),
+               SIMD3(3.268, 1.404, -8.042), SIMD3(3.499, 1.579, -6.918), SIMD3(3.389, 2.110, -5.766),
+               SIMD3(3.290, 2.575, -5.338)],
+        landings: [], turnsAtLandings: [], traversalCount: 4
+    )
+    static let floors: [Float] = [-1.5645624, 2.5745032]
+    /// Alignment in use at 62 s (all snapshots agree to < 1 cm).
+    static let worldFromMap = simd_float4x4(
+        SIMD4(-0.060452, 0, 0.998171, 0), SIMD4(0, 1, 0, 0), SIMD4(-0.998171, 0, -0.060452, 0),
+        SIMD4(-10.800151, 1.575735, -13.402412, 1)
+    )
+    /// Head positions (world) at 58, 62, 65, 68, 71, 74, 77, 80, 83, 85, 93 s: stairs foot, flights, lower landing.
+    static let heads: [SIMD3<Float>] = [
+        SIMD3(-4.5805, 1.6275, -15.4186), SIMD3(-2.7143, 2.4832, -15.1830), SIMD3(-2.2272, 2.6166, -14.9568),
+        SIMD3(-2.1152, 2.6930, -15.1185), SIMD3(-2.4431, 2.6721, -15.2561), SIMD3(-1.7617, 2.7893, -13.8588),
+        SIMD3(-2.1019, 3.5560, -11.8325), SIMD3(-2.0894, 3.7701, -11.7969), SIMD3(-1.9996, 2.6118, -14.3925),
+        SIMD3(-3.8162, 2.0496, -15.3714), SIMD3(-2.5258, 2.5969, -14.9693),
+    ]
+
+    @Test("Every snapshot on the stairs passes once the stairs are known; without them they fail on head height only")
+    func replay() {
+        var failedWithoutStairs = 0
+        for head in Self.heads {
+            let check = AnchorChainRelocalizer.verticalPlausibility(
+                worldFromMap: Self.worldFromMap, headInWorld: head, mapFloorYs: Self.floors, connections: [Self.stairs])
+            #expect(check.isPlausible, "head \(head)")
+            #expect(abs(check.floorHeightInWorld) < 0.05)
+            let old = AnchorChainRelocalizer.verticalPlausibility(worldFromMap: Self.worldFromMap, headInWorld: head, mapFloorYs: Self.floors)
+            if !old.isPlausible {
+                failedWithoutStairs += 1
+                #expect(old.isFloorAligned && !old.isHeadPlausible && old.failedCheck == "head")
+            }
+        }
+        #expect(failedWithoutStairs == 9)   // what the device did: dropped / rejected from 62 s on, and at 93 s
+    }
+
+    @Test("An alignment 0.6 m too low is still rejected on the stairs")
+    func wrongAlignmentStillRejected() {
+        var low = Self.worldFromMap
+        low.columns.3.y -= 0.6
+        for head in Self.heads {
+            let check = AnchorChainRelocalizer.verticalPlausibility(
+                worldFromMap: low, headInWorld: head, mapFloorYs: Self.floors, connections: [Self.stairs])
+            #expect(!check.isPlausible && !check.isFloorAligned && check.failedCheck == "floor")
+        }
+    }
+}
+
+@Suite("Stair guide planner")
+struct StairGuidePlannerTests {
+    /// Two straight flights up -Z (risers 0.16 m, goings 0.28 m, 1.2 m wide) with a 1.5 m landing at 1.6 m;
+    /// tread 5 of the first flight was not detected.
+    static func scene() -> (route: ProcessedRoute, planes: [CapturedFloorPlane]) {
+        func rect(_ z0: Float, _ z1: Float, _ y: Float, stairs: Bool) -> CapturedFloorPlane {
+            CapturedFloorPlane(id: UUID(), worldCorners: [SIMD3(-0.6, y, z0), SIMD3(0.6, y, z0), SIMD3(0.6, y, z1), SIMD3(-0.6, y, z1)],
+                               elevationY: y, width: 1.2, depth: abs(z1 - z0), isStairs: stairs)
+        }
+        var planes: [CapturedFloorPlane] = []
+        for k in 1...9 where k != 5 {
+            planes.append(rect(-Float(k) * 0.28, -Float(k + 1) * 0.28, Float(k) * 0.16, stairs: true))
+        }
+        planes.append(rect(-2.8, -4.3, 1.6, stairs: false))
+        for k in 1...9 {
+            planes.append(rect(-4.3 - Float(k) * 0.28, -4.3 - Float(k + 1) * 0.28, 1.6 + Float(k) * 0.16, stairs: true))
+        }
+        let points: [SIMD3<Float>] = [SIMD3(0, 0, 1.5), SIMD3(0, 0, 0), SIMD3(0, 1.6, -2.8), SIMD3(0, 1.6, -4.3),
+                                      SIMD3(0, 3.2, -7.1), SIMD3(0, 3.2, -8.5)]
+        return (PathPostProcessor().process(rawPoints: points), planes)
+    }
+
+    @Test("One chevron flat on every tread (a missed tread filled in), evenly on the landing; beacons left out")
+    func treadsAndLanding() throws {
+        let (route, planes) = Self.scene()
+        let plan = StairGuidePlanner().plan(route: route, planes: planes)
+        #expect(plan.stretches.count == 1)
+        #expect(!plan.covers(0.5))
+        #expect(plan.covers(4.0) && plan.covers(9.0))
+        let treads = plan.chevrons.filter(\.onTread)
+        #expect(treads.count == 18, "\(plan.chevrons.map(\.position.y))")
+        let heights = (1...9).map { Float($0) * 0.16 } + (1...9).map { 1.6 + Float($0) * 0.16 }
+        for c in treads {
+            #expect(heights.contains { abs($0 - c.position.y) < 0.02 }, "\(c.position.y)")
+            #expect(abs(c.direction.z + 1) < 0.01 && abs(c.direction.y) < 1e-4)
+        }
+        #expect(treads.contains { abs($0.position.y - 0.80) < 0.02 })   // tread 5, not detected
+        #expect(plan.chevrons.filter { !$0.onTread && abs($0.position.y - 1.6) < 1e-3 }.count == 2)
+        // The landing is known with its height (beacons of landing turns stand on it); treads are not landings.
+        let landingMiddle = try #require(plan.chevrons.first { $0.kind == .landing }).distanceFromStart
+        #expect(plan.landing(at: landingMiddle).map { abs($0.y - 1.6) < 1e-3 } == true)
+        let treadAt = try #require(plan.chevrons.first { $0.kind == .tread && abs($0.position.y - 0.48) < 0.02 }).distanceFromStart
+        #expect(plan.landing(at: treadAt) == nil)
+        // Waypoint beacons of the route are dropped on the stairs.
+        let maneuvers = RouteManeuverBuilder().maneuvers(for: route)
+        let kept = RouteWaypointPlanner().markers(for: route, maneuvers: maneuvers).filter { !plan.covers($0.distanceFromStart) }
+        #expect(kept.allSatisfy { !plan.covers($0.distanceFromStart) })
+    }
+
+    @Test("Without planes (old map) chevrons follow the route height")
+    func noPlanes() {
+        let (route, _) = Self.scene()
+        let plan = StairGuidePlanner().plan(route: route, planes: [])
+        #expect(!plan.chevrons.isEmpty)
+        #expect(plan.chevrons.allSatisfy { !$0.onTread })
+        for c in plan.chevrons {
+            #expect(abs((route.point(atDistance: c.distanceFromStart)?.y ?? 0) - c.position.y) < 1e-3)
+        }
+    }
+
+    @Test("Real-shape plane test: inside the L, not in its notch")
+    func containsRealShape() {
+        let xz: [SIMD2<Float>] = [SIMD2(0, 0), SIMD2(10, 0), SIMD2(10, 2), SIMD2(2, 2), SIMD2(2, 10), SIMD2(0, 10)]
+        let shape = CapturedFloorPlane.shape(xz: xz, indices: [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5])!
+        let plane = CapturedFloorPlane(id: UUID(), worldCorners: [SIMD3(0, 0, 0), SIMD3(10, 0, 0), SIMD3(10, 0, 10), SIMD3(0, 0, 10)],
+                                       elevationY: 0, width: 10, depth: 10, meshXZ: shape.meshXZ, meshIndices: shape.meshIndices, meshArea: shape.meshArea)
+        #expect(plane.containsXZ(SIMD2(1, 9)) && plane.containsXZ(SIMD2(9, 1)))
+        #expect(!plane.containsXZ(SIMD2(6, 6)))
+    }
+}
+
+@Suite("Floor topology")
+struct FloorTopologyTests {
+    static let floors = [
+        FloorCluster(id: 1, label: "1楼", baseElevationY: 0, minY: -0.5, maxY: 1.5, estimatedArea: 100),
+        FloorCluster(id: 2, label: "2楼", baseElevationY: 3.0, minY: 2.5, maxY: 4.5, estimatedArea: 60)
+    ]
+    static let eye: Float = 1.5
+
+    /// Samples every 0.4 m along `waypoints` (foot positions), head = foot + eye; the scan-time floor estimate
+    /// (`positionInMap.y`) is deliberately wrong on the stairs (snapped to the landing), as on the device.
+    static func walk(_ waypoints: [SIMD3<Float>], startTime: TimeInterval, landingY: Float = 1.5) -> [WalkedTrajectoryPoint] {
+        var out: [WalkedTrajectoryPoint] = []
+        var t = startTime
+        for (a, b) in zip(waypoints, waypoints.dropFirst()) {
+            let n = max(1, Int((simd_distance(a, b) / 0.4).rounded()))
+            for k in 0..<n {
+                let p = simd_mix(a, b, SIMD3(repeating: Float(k) / Float(n)))
+                let onFloor = floors.contains { abs($0.baseElevationY - p.y) < 0.05 }
+                out.append(WalkedTrajectoryPoint(
+                    positionInMap: SIMD3(p.x, onFloor ? p.y : landingY, p.z),
+                    headYInMap: p.y + eye,
+                    capturedAt: t
+                ))
+                t += 0.4
+            }
+        }
+        return out
+    }
+
+    /// Floor 1 corridor → stairs up -Z to a landing at 1.5 → right turn (+X) → up to floor 2, and back down
+    /// 0.6 m to the side; a crouch on floor 1 in between.
+    static func twoTraversals() -> [WalkedTrajectoryPoint] {
+        let up: [SIMD3<Float>] = [
+            SIMD3(0, 0, 4), SIMD3(0, 0, 0),                 // corridor, bottom of the stairs at (0, 0)
+            SIMD3(0, 1.5, -3), SIMD3(0, 1.5, -4.2),        // flight 1 (-Z), landing
+            SIMD3(1.2, 1.5, -4.2), SIMD3(4.2, 3.0, -4.2),  // landing, flight 2 (+X)
+            SIMD3(7, 3.0, -4.2)                             // floor 2
+        ]
+        let down: [SIMD3<Float>] = [
+            SIMD3(7, 3.0, -3.6), SIMD3(4.2, 3.0, -3.6), SIMD3(1.2, 1.5, -3.6),
+            SIMD3(0.6, 1.5, -3.6), SIMD3(0.6, 1.5, -3), SIMD3(0.6, 0, 0), SIMD3(0.6, 0, 4)
+        ]
+        var points = walk(up, startTime: 0)
+        points += walk(down, startTime: 100)
+        // Crouch on floor 1: head drops 0.7 m for a few samples, then back up.
+        let crouch = (0..<4).map { k in
+            WalkedTrajectoryPoint(positionInMap: SIMD3(0.6, 0, 5), headYInMap: k == 0 || k == 3 ? eye : eye - 0.7, capturedAt: 200 + Double(k) * 0.4)
+        }
+        return points + crouch
+    }
+
+    @Test("Finds one stair connection walked twice, with its landing and right turn; floors and stairs per sample")
+    func extractsStairs() throws {
+        let trajectory = Self.twoTraversals()
+        let result = FloorTopology.analyze(trajectory: trajectory, floors: Self.floors)
+        #expect(abs(result.eyeHeight - Self.eye) < 0.01)
+        #expect(result.connections.count == 1)
+        let c = try #require(result.connections.first)
+        #expect(c.lowerFloorID == 1 && c.upperFloorID == 2 && c.traversalCount == 2)
+        #expect(abs(c.bottom.y) < 1e-4 && abs(c.top.y - 3) < 1e-4)
+        #expect(simd_distance(SIMD2(c.bottom.x, c.bottom.z), SIMD2(0.3, 0)) < 0.6)
+        #expect(simd_distance(SIMD2(c.top.x, c.top.z), SIMD2(4.5, -3.9)) < 0.7)
+        #expect(c.landings.count == 1)
+        #expect(abs((c.landings.first?.y ?? 0) - 1.5) < 0.1)
+        #expect(c.turnsAtLandings.count == 1)
+        #expect((c.turnsAtLandings.first ?? 0) > 60 && (c.turnsAtLandings.first ?? 0) < 120, "turn \(c.turnsAtLandings)")
+        #expect(abs(c.rise - 3) < 1e-4)
+
+        let onStairs = result.trajectory.filter { $0.isOnStairs == true }
+        #expect(!onStairs.isEmpty)
+        #expect(onStairs.allSatisfy { $0.headYInMap! - Self.eye > 0.3 && $0.headYInMap! - Self.eye < 2.7 })
+        let floor2 = result.trajectory.filter { $0.isOnStairs == false && $0.floorID == 2 }
+        #expect(!floor2.isEmpty && floor2.allSatisfy { $0.headYInMap! > 4 })
+        // The crouch is on floor 1, not stairs.
+        #expect(result.trajectory.suffix(4).allSatisfy { $0.floorID == 1 && $0.isOnStairs == false })
+    }
+
+    @Test("A resume gap between floors is not a stair traversal")
+    func gapIsNotStairs() {
+        let floor1 = Self.walk([SIMD3(0, 0, 0), SIMD3(0, 0, 3)], startTime: 0)
+        let floor2 = Self.walk([SIMD3(0, 3, 3), SIMD3(0, 3, 0)], startTime: 600)
+        let result = FloorTopology.analyze(trajectory: floor1 + floor2, floors: Self.floors)
+        #expect(result.connections.isEmpty)
+        #expect(result.trajectory.filter { $0.floorID == 2 }.count == floor2.count)
+    }
+
+    @Test("Manifest annotation sets anchor and POI floors; old manifests are analysed on load, single floor gives []")
+    func annotatesManifest() throws {
+        let anchors = [
+            AnchorNode(worldAnchorID: UUID(), matrix: simd_float4x4(translation: SIMD3(0, 1.5, 0))),
+            AnchorNode(worldAnchorID: UUID(), matrix: simd_float4x4(translation: SIMD3(5, 4.5, -4))),
+            AnchorNode(worldAnchorID: UUID(), matrix: simd_float4x4(translation: SIMD3(0.5, 3.4, -4))) // landing
+        ]
+        let pois = [
+            NamedPOI(name: "A", category: .custom, positionInMap: SIMD3(0, 0, 3)),
+            NamedPOI(name: "B", category: .custom, positionInMap: SIMD3(6, 3, -4))
+        ]
+        let manifest = BuildingMapManifest(
+            schemaVersion: 4, displayName: "t", estimatedFloorArea: 160, maxSpanMeters: 10,
+            boundsMin: .zero, boundsMax: .zero, floors: Self.floors, rooms: [],
+            anchorNodes: anchors, pois: pois, walkedTrajectory: Self.twoTraversals()
+        )
+        let annotated = FloorTopology.annotate(manifest)
+        #expect(annotated.anchorNodes.map(\.floorID) == [1, 2, 2])
+        #expect(annotated.pois.map(\.floorID) == [1, 2])
+        #expect(annotated.floorConnections?.count == 1)
+
+        // Pre-v5 manifest on disk: no floorConnections → analysed when decoded.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let encoded = try encoder.encode(manifest)
+        let decoded = try BuildingMapStore.decodeManifest(encoded)
+        #expect(decoded.floorConnections?.count == 1)
+        #expect(decoded.pois.map(\.floorID) == [1, 2])
+
+        let single = BuildingMapManifest(
+            displayName: "s", estimatedFloorArea: 100, maxSpanMeters: 10, boundsMin: .zero, boundsMax: .zero,
+            floors: [Self.floors[0]], rooms: [], anchorNodes: [anchors[0]], pois: [pois[0]],
+            walkedTrajectory: Self.walk([SIMD3(0, 0, 0), SIMD3(0, 0, 5)], startTime: 0)
+        )
+        let s = FloorTopology.annotate(single)
+        #expect(s.floorConnections == [])
+        #expect(s.walkedTrajectory.allSatisfy { $0.floorID == 1 && $0.isOnStairs == false })
+    }
+}
+
+private extension simd_float4x4 {
+    init(translation t: SIMD3<Float>) {
+        self = matrix_identity_float4x4
+        columns.3 = SIMD4(t, 1)
     }
 }

@@ -48,13 +48,18 @@ public enum RouteManeuverKind: String, Sendable, Equatable {
     case uTurn
     case stepUp
     case stepDown
+    /// A staircase (≥ 1 m rise, landings included) starts here; turns on its landings stay turn maneuvers.
+    case stairsUp
+    case stairsDown
 
     public var isTurn: Bool {
         switch self {
-        case .stepUp, .stepDown: return false
+        case .stepUp, .stepDown, .stairsUp, .stairsDown: return false
         default: return true
         }
     }
+
+    public var isStairs: Bool { self == .stairsUp || self == .stairsDown }
 
     public var isStep: Bool { !isTurn }
 
@@ -68,6 +73,8 @@ public enum RouteManeuverKind: String, Sendable, Equatable {
         case .uTurn: return "掉头"
         case .stepUp: return "上台阶"
         case .stepDown: return "下台阶"
+        case .stairsUp: return "上楼梯"
+        case .stairsDown: return "下楼梯"
         }
     }
 }
@@ -78,12 +85,16 @@ public struct RouteManeuver: Sendable, Equatable {
     public let distanceFromStart: Float
     /// Horizontal travel direction after the maneuver (used to orient the turn marker).
     public let outgoingDirection: SIMD3<Float>
+    /// A turn on a stairs landing (announced as "到平台后右转", shortly before the landing).
+    public var onLanding: Bool
 
-    public init(kind: RouteManeuverKind, position: SIMD3<Float>, distanceFromStart: Float, outgoingDirection: SIMD3<Float>) {
+    public init(kind: RouteManeuverKind, position: SIMD3<Float>, distanceFromStart: Float, outgoingDirection: SIMD3<Float>,
+                onLanding: Bool = false) {
         self.kind = kind
         self.position = position
         self.distanceFromStart = distanceFromStart
         self.outgoingDirection = outgoingDirection
+        self.onLanding = onLanding
     }
 }
 
@@ -125,12 +136,73 @@ public struct RouteManeuverBuilder: Sendable {
     ) -> [RouteManeuver] {
         let points = route.rawPoints
         guard points.count >= 2 else { return [] }
-        var result = turns(points)
-        result += steps(route, floorHeight: floorHeight)
+        let flights = staircases(points)
+        var result = turns(points, staircases: flights.map { ($0.start, $0.end) }).map { turn in
+            var t = turn
+            t.onLanding = flights.contains { turn.distanceFromStart >= $0.start && turn.distanceFromStart <= $0.end }
+            return t
+        }
+        // One stairs maneuver per staircase instead of a step prompt every couple of metres along it.
+        result += steps(route, floorHeight: floorHeight).filter { step in
+            !flights.contains { step.distanceFromStart >= $0.start - 1.0 && step.distanceFromStart <= $0.end + 0.5 }
+        }
+        result += flights.map { f in
+            RouteManeuver(
+                kind: f.up ? .stairsUp : .stairsDown,
+                position: f.position,
+                distanceFromStart: f.start,
+                outgoingDirection: f.direction
+            )
+        }
         return result.sorted { $0.distanceFromStart < $1.distanceFromStart }
     }
 
-    private func turns(_ points: [SIMD3<Float>]) -> [RouteManeuver] {
+    /// Staircases along the route: runs of steep segments (slope ≥ `stairSlope`) in one direction, joined
+    /// across flat landings shorter than `maxLandingLength`, rising or falling at least `minStaircaseRise`.
+    public var stairSlope: Float = 0.22
+    public var maxLandingLength: Float = 3.0
+    public var minStaircaseRise: Float = 1.0
+
+    public func staircases(_ points: [SIMD3<Float>]) -> [(start: Float, end: Float, up: Bool, position: SIMD3<Float>, direction: SIMD3<Float>)] {
+        var result: [(start: Float, end: Float, up: Bool, position: SIMD3<Float>, direction: SIMD3<Float>)] = []
+        var cumulative: Float = 0
+        var current: (start: Float, end: Float, rise: Float, startIndex: Int)?
+        for i in 0..<(points.count - 1) {
+            let a = points[i], b = points[i + 1]
+            let length = simd_distance(a, b)
+            let horizontal = simd_distance(SIMD2(a.x, a.z), SIMD2(b.x, b.z))
+            let dy = b.y - a.y
+            let steep = abs(dy) >= 0.1 && (horizontal < 0.05 || abs(dy) / horizontal >= stairSlope)
+            if steep {
+                if var c = current, (c.rise >= 0) == (dy >= 0), cumulative - c.end <= maxLandingLength {
+                    c.end = cumulative + length
+                    c.rise += dy
+                    current = c
+                } else {
+                    if let c = current { result += finished(c) }
+                    current = (cumulative, cumulative + length, dy, i)
+                }
+            }
+            cumulative += length
+        }
+        if let c = current { result += finished(c) }
+        return result
+
+        func finished(_ c: (start: Float, end: Float, rise: Float, startIndex: Int)) -> [(start: Float, end: Float, up: Bool, position: SIMD3<Float>, direction: SIMD3<Float>)] {
+            guard abs(c.rise) >= minStaircaseRise else { return [] }
+            let a = points[c.startIndex], b = points[c.startIndex + 1]
+            var d = SIMD3<Float>(b.x - a.x, 0, b.z - a.z)
+            let l = simd_length(d)
+            d = l > 1e-3 ? d / l : SIMD3(0, 0, -1)
+            return [(c.start, c.end, c.rise > 0, a, d)]
+        }
+    }
+
+    /// Landing turns on stairs are gradual (the walked centreline rounds them off), so inside a staircase
+    /// corners up to this far apart count as one turn.
+    public var landingMergeDistance: Float = 2.5
+
+    private func turns(_ points: [SIMD3<Float>], staircases: [(start: Float, end: Float)] = []) -> [RouteManeuver] {
         // Cumulative distances and horizontal directions of every segment.
         var cumulative: [Float] = [0]
         for i in 1..<points.count {
@@ -142,7 +214,8 @@ public struct RouteManeuverBuilder: Sendable {
             return l > 0.05 ? d / l : nil
         }
 
-        struct Corner { var index: Int; var angle: Float; var outDir: SIMD3<Float> }
+        /// `at`: the point the merged turn is reported at (on stairs: the flattest corner, i.e. the landing).
+        struct Corner { var index: Int; var angle: Float; var outDir: SIMD3<Float>; var at: Int }
         var corners: [Corner] = []
         guard points.count >= 3 else { return [] }
         for i in 1..<(points.count - 1) {
@@ -152,17 +225,19 @@ public struct RouteManeuverBuilder: Sendable {
             let cross = inDir.z * outDir.x - inDir.x * outDir.z
             let dot = simd_clamp(simd_dot(inDir, outDir), -1, 1)
             let angle = atan2(cross, dot) * 180 / .pi
-            if abs(angle) >= 8 { corners.append(Corner(index: i, angle: angle, outDir: outDir)) }
+            if abs(angle) >= 8 { corners.append(Corner(index: i, angle: angle, outDir: outDir, at: i)) }
         }
 
         // Merge corners that are close together (one physical turn split into several path nodes).
         var merged: [Corner] = []
         for corner in corners {
+            let onStairs = staircases.contains { cumulative[corner.index] >= $0.start - 0.5 && cumulative[corner.index] <= $0.end + 0.5 }
             if var last = merged.last,
-               cumulative[corner.index] - cumulative[last.index] <= mergeDistance,
+               cumulative[corner.index] - cumulative[last.index] <= (onStairs ? landingMergeDistance : mergeDistance),
                (last.angle >= 0) == (corner.angle >= 0) {
                 last.angle += corner.angle
                 last.outDir = corner.outDir
+                if onStairs, slope(around: corner.index) < slope(around: last.at) { last.at = corner.index }
                 merged[merged.count - 1] = last
             } else {
                 merged.append(corner)
@@ -183,10 +258,20 @@ public struct RouteManeuverBuilder: Sendable {
             }
             return RouteManeuver(
                 kind: kind,
-                position: points[corner.index],
-                distanceFromStart: cumulative[corner.index],
+                position: points[corner.at],
+                distanceFromStart: cumulative[corner.at],
                 outgoingDirection: corner.outDir
             )
+        }
+
+        /// Mean steepness of the two segments meeting at point `i`.
+        func slope(around i: Int) -> Float {
+            var total: Float = 0
+            for (a, b) in [(i - 1, i), (i, i + 1)] where a >= 0 && b < points.count {
+                let h = simd_distance(SIMD2(points[a].x, points[a].z), SIMD2(points[b].x, points[b].z))
+                total += abs(points[b].y - points[a].y) / max(h, 0.05)
+            }
+            return total
         }
     }
 
@@ -240,6 +325,8 @@ public struct RouteManeuverBuilder: Sendable {
 /// One-shot event for voice prompts. Each is emitted once per route (re-armed after a reroute).
 public enum NavigationAnnouncement: Sendable, Equatable {
     case maneuver(RouteManeuverKind)
+    /// A turn on a stairs landing, said shortly before reaching the landing.
+    case landingTurn(RouteManeuverKind)
     case approaching
     /// Entered the last couple of meters; carries where the destination is relative to the user ("右前方").
     case finalApproach(String)
@@ -302,6 +389,8 @@ public struct NavigationSession: Sendable {
         public var finalApproachDistance: Float = 2.0
         public var turnAnnounceDistance: Float = 4.0
         public var stepAnnounceDistance: Float = 3.0
+        /// Landing turns: said shortly before the landing (earlier would be mid-flight, too soon to act on).
+        public var landingTurnAnnounceDistance: Float = 1.5
         public var turnAroundStartDegrees: Float = 70
         public var turnAroundStopDegrees: Float = 45
 
@@ -447,10 +536,11 @@ public struct NavigationSession: Sendable {
         let distanceToNext = next.map { max(0, $0.distanceFromStart - along) }
         if let next, let d = distanceToNext {
             let key = Int((next.distanceFromStart * 10).rounded())
-            let limit = next.kind.isStep ? config.stepAnnounceDistance : config.turnAnnounceDistance
+            let limit = next.onLanding ? config.landingTurnAnnounceDistance
+                : (next.kind.isStep ? config.stepAnnounceDistance : config.turnAnnounceDistance)
             if d <= limit, !announcedManeuverDistances.contains(key) {
                 announcedManeuverDistances.insert(key)
-                announcements.append(.maneuver(next.kind))
+                announcements.append(next.onLanding ? .landingTurn(next.kind) : .maneuver(next.kind))
             }
         }
 
@@ -522,7 +612,17 @@ public struct NavigationSession: Sendable {
         if turnAroundHint != 0 { return turnAroundHint < 0 ? "请向左转身" : "请向右转身" }
         if let next, let d = distanceToNext {
             if next.kind.isStep, d <= configuration.stepAnnounceDistance {
-                return next.kind == .stepUp ? "前方台阶向上，请小心" : "前方台阶向下，请小心"
+                switch next.kind {
+                case .stairsUp: return "前方上楼梯，请扶好扶手"
+                case .stairsDown: return "前方下楼梯，请扶好扶手"
+                case .stepUp: return "前方台阶向上，请小心"
+                default: return "前方台阶向下，请小心"
+                }
+            }
+            if next.onLanding, next.kind.isTurn, d <= 4 {
+                // Already on the landing (or about to step onto it): "在平台上右转".
+                let place = d <= 1.0 ? "在平台上" : "到平台后"
+                return next.kind == .uTurn ? "\(place)转身，继续走楼梯" : "\(place)\(next.kind.actionText)"
             }
             if next.kind.isTurn, d < remaining - 0.5 {
                 if d < 1.0 { return "现在\(next.kind.actionText)" }
@@ -544,8 +644,12 @@ public struct NavigationSession: Sendable {
             switch kind {
             case .stepUp: return "前方有台阶向上，请小心"
             case .stepDown: return "前方有台阶向下，请小心"
+            case .stairsUp: return "前方要上楼梯，请扶好扶手，慢慢走"
+            case .stairsDown: return "前方要下楼梯，请扶好扶手，慢慢走"
             default: return "前方\(kind.actionText)"
             }
+        case .landingTurn(let kind):
+            return kind == .uTurn ? "到平台后转身，继续走楼梯" : "到平台后\(kind.actionText)"
         case .approaching: return "目的地就在前方"
         case .finalApproach(let direction):
             return direction == "身后" ? "目的地在您身后，请转身" : "目的地在\(direction)，还有两米，请慢慢走"

@@ -292,7 +292,9 @@ final class BuildingMapRecorder {
         cleaned: CleanedBuildingGeometry,
         rooms: [SavedRoomSummary]
     ) -> BuildingMapManifest {
-        BuildingMapManifest(
+        // Floors are only known after cleaning: assign them to the trajectory / anchors / POIs (recorded with
+        // floor 1 while scanning) and extract the stairs walked between them.
+        FloorTopology.annotate(BuildingMapManifest(
             mapID: editingMapID ?? UUID(),
             displayName: editingMapDisplayName ?? displayName,
             createdAt: editingMapCreatedAt ?? Date(),
@@ -306,7 +308,7 @@ final class BuildingMapRecorder {
             anchorNodes: anchorNodes,
             pois: pois,
             walkedTrajectory: walkedTrajectory
-        )
+        ))
     }
 
     private func transformChunkToMap(_ worldChunk: CapturedMeshChunk) -> CapturedMeshChunk {

@@ -139,7 +139,7 @@ public struct BuildingMapStore: Sendable {
         }
 
         let decoder = makeDecoder()
-        let manifest = try decoder.decode(BuildingMapManifest.self, from: Data(contentsOf: manifestURL))
+        let manifest = try decodeManifest(Data(contentsOf: manifestURL))
         let planes = (try? decoder.decode([CapturedFloorPlane].self, from: Data(contentsOf: planesURL))) ?? []
         let binaryData = try Data(contentsOf: geometryURL)
 
@@ -200,12 +200,26 @@ public struct BuildingMapStore: Sendable {
 
     /// Manifest only (POIs, anchors, trajectory) — no geometry decode. Used by navigation together with
     /// the NavMesh cache, so starting navigation does not re-clean and re-bake the whole map.
+    /// Just the captured floor / stairs planes (`planes.json`, small) — e.g. tread heights for stairs guidance
+    /// without loading the mesh. Empty when missing.
+    public func loadPlanes(mapID: UUID) -> [CapturedFloorPlane] {
+        let url = mapDirectory(for: mapID).appendingPathComponent("planes.json")
+        return (try? Self.makeDecoder().decode([CapturedFloorPlane].self, from: Data(contentsOf: url))) ?? []
+    }
+
     public func loadManifest(mapID: UUID) throws -> BuildingMapManifest {
         let manifestURL = mapDirectory(for: mapID).appendingPathComponent("manifest.json")
         guard FileManager.default.fileExists(atPath: manifestURL.path) else {
             throw StoreError.mapNotFound(mapID)
         }
-        return try Self.makeDecoder().decode(BuildingMapManifest.self, from: Data(contentsOf: manifestURL))
+        return try Self.decodeManifest(Data(contentsOf: manifestURL))
+    }
+
+    /// Decodes `manifest.json`; maps saved before floor analysis (schema < 5) get it on the fly, so their
+    /// trajectory / anchors / POIs carry real floor IDs too. It is written back on the next manifest update.
+    public static func decodeManifest(_ data: Data) throws -> BuildingMapManifest {
+        let manifest = try makeDecoder().decode(BuildingMapManifest.self, from: data)
+        return manifest.floorConnections == nil ? FloorTopology.annotate(manifest) : manifest
     }
 
     /// Identifies the geometry a NavMesh was baked from: changes when the map is (re)scanned or the
@@ -241,7 +255,7 @@ public struct BuildingMapStore: Sendable {
         guard FileManager.default.fileExists(atPath: manifestURL.path) else {
             throw StoreError.mapNotFound(mapID)
         }
-        var manifest = try Self.makeDecoder().decode(BuildingMapManifest.self, from: Data(contentsOf: manifestURL))
+        var manifest = try Self.decodeManifest(Data(contentsOf: manifestURL))
         mutate(&manifest)
         manifest.updatedAt = Date()
         try Self.makeEncoder().encode(manifest).write(to: manifestURL, options: .atomic)

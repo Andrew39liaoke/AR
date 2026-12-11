@@ -71,7 +71,10 @@ public struct RelocalizationProgress: Sendable, Equatable {
             stage: .converging, trackedAnchors: trackedAnchors, totalAnchors: totalAnchors, floorOffset: offset,
             elapsed: elapsed, fraction: 0.4 + 0.55 * closeness,
             title: "已认出 \(trackedAnchors) 个锚点，正在校准",
-            hint: String(format: "高度偏差 %.1f 米（降到 0.35 米以内即可）：请沿走廊慢慢走几步，系统会自动校准。", offset),
+            hint: offset <= floorTolerance
+                // The floor lines up but the head is at no known height (e.g. on stairs the map has no record of).
+                ? "地面已对上，但当前位置的高度和地图里的楼层对不上：请走到平地上，系统会自动校准。"
+                : String(format: "高度偏差 %.1f 米（降到 0.35 米以内即可）：请沿走廊慢慢走几步，系统会自动校准。", offset),
             voiceKey: "converging"
         )
     }

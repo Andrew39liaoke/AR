@@ -54,6 +54,10 @@ final class NavigationCompanion {
 
     private var route: ProcessedRoute?
     private var maneuvers: [RouteManeuver] = []
+    /// Route stretches over stairs: the robot does not walk there (it would stand on the treads and hide the
+    /// chevrons); it waits at the foot, then reappears just past the top once the user has climbed them.
+    private var stairStretches: [ClosedRange<Float>] = []
+    private var hiddenForStairs = false
     private var floorHeight: ((SIMD3<Float>) -> Float?)?
     private var targetName = ""
     private var passing: [PassingPOI] = []
@@ -169,9 +173,13 @@ final class NavigationCompanion {
             switch kind {
             case .stepUp: return "前面有台阶向上，慢一点，小心脚下"
             case .stepDown: return "前面有台阶向下，慢一点，小心脚下"
+            case .stairsUp: return "前面要上楼梯了，扶好扶手，我们慢慢走"
+            case .stairsDown: return "前面要下楼梯了，扶好扶手，我们慢慢走"
             case .uTurn: return "我们要掉头了，跟着我"
             default: return "前面\(kind.actionText)，跟着我走"
             }
+        case .landingTurn(let kind):
+            return kind == .uTurn ? "到平台后转过身，扶好扶手继续走" : "到平台后\(kind.actionText)，扶好扶手"
         case .approaching: return "快到了，就在前面"
         case .finalApproach: return nil
         case .arrived: return "到啦，这里就是\(targetName)"
@@ -204,8 +212,32 @@ final class NavigationCompanion {
         let userS = update.distanceAlongRoute
         let total = route.totalLength
 
-        // Where the robot wants to be along the route.
+        // Stairs: hide while the user is on them and wait just past the far end.
+        if let stretch = stairStretches.first(where: { userS < $0.upperBound - 0.3 && min(total, userS + lead) > $0.lowerBound - 0.6 }) {
+            if userS >= stretch.lowerBound - 1.5 {
+                if !hiddenForStairs {
+                    hiddenForStairs = true
+                    robot.isEnabled = false
+                }
+                s = min(total, stretch.upperBound + 0.6)
+                return
+            }
+        } else if hiddenForStairs {
+            hiddenForStairs = false
+            let back = position(at: s)
+            robot.position = back
+            if var motion = robot.components[CompanionMotionComponent.self] {
+                motion.targetPosition = back
+                robot.components.set(motion)
+            }
+            robot.isEnabled = true
+        }
+
+        // Where the robot wants to be along the route (not onto stairs ahead: it waits at their foot).
         var desired = min(total, userS + lead)
+        if let stretch = stairStretches.first(where: { userS < $0.lowerBound && desired > $0.lowerBound - 0.6 }) {
+            desired = min(desired, max(s, stretch.lowerBound - 0.6))
+        }
         var heldCorner: RouteManeuver?
         if let corner = maneuvers.first(where: { $0.distanceFromStart > s - 0.05 && $0.distanceFromStart < desired }),
            userS < corner.distanceFromStart - cornerRelease {
@@ -326,6 +358,11 @@ final class NavigationCompanion {
     private func setRoute(_ route: ProcessedRoute, maneuvers: [RouteManeuver]) {
         self.route = route
         self.maneuvers = maneuvers
+        stairStretches = RouteManeuverBuilder().staircases(route.rawPoints).map { max(0, $0.start - 0.4)...($0.end + 0.4) }
+        if hiddenForStairs {
+            hiddenForStairs = false
+            robot?.isEnabled = true
+        }
         lastTick = nil
     }
 
@@ -480,7 +517,7 @@ private extension RouteManeuverKind {
         switch self {
         case .slightLeft, .turnLeft, .uTurn: return -1
         case .slightRight, .turnRight: return 1
-        case .stepUp, .stepDown: return 0
+        case .stepUp, .stepDown, .stairsUp, .stairsDown: return 0
         }
     }
 }

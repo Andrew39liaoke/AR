@@ -307,19 +307,24 @@ public struct WalkedTrajectoryPoint: Codable, Sendable, Equatable {
     public let headYInMap: Float?
     /// Capture time (seconds since 1970). `nil` for older maps. Used to diagnose trajectory jumps.
     public let capturedAt: TimeInterval?
+    /// Walked on stairs between two floors (set by `FloorTopology`; `nil` for maps saved before schema v5).
+    /// `floorID` of such a sample is the floor nearest to the foot.
+    public let isOnStairs: Bool?
 
     public init(
         positionInMap: SIMD3<Float>,
         floorID: Int = 1,
         roomID: UUID? = nil,
         headYInMap: Float? = nil,
-        capturedAt: TimeInterval? = nil
+        capturedAt: TimeInterval? = nil,
+        isOnStairs: Bool? = nil
     ) {
         self.positionInMap = positionInMap
         self.floorID = floorID
         self.roomID = roomID
         self.headYInMap = headYInMap
         self.capturedAt = capturedAt
+        self.isOnStairs = isOnStairs
     }
 }
 
@@ -700,10 +705,14 @@ public struct BuildingMapManifest: Codable, Sendable, Identifiable, Equatable {
     public var pois: [NamedPOI]
     public var walkedTrajectory: [WalkedTrajectoryPoint]
     public var chunkTable: [MeshChunkRecord]
+    /// Stairs (later elevators) between floors, from `FloorTopology`. `nil` = not analysed yet (maps saved
+    /// before schema v5); `[]` = analysed, none walked.
+    public var floorConnections: [FloorConnection]?
 
     public init(
         // 4: planes.json may carry the real plane shape (`CapturedFloorPlane.meshXZ` / `meshIndices`).
-        schemaVersion: Int = 4,
+        // 5: floors assigned to trajectory / anchors / POIs, `floorConnections`.
+        schemaVersion: Int = 5,
         mapID: UUID = UUID(),
         displayName: String,
         createdAt: Date = Date(),
@@ -717,7 +726,8 @@ public struct BuildingMapManifest: Codable, Sendable, Identifiable, Equatable {
         anchorNodes: [AnchorNode],
         pois: [NamedPOI],
         walkedTrajectory: [WalkedTrajectoryPoint],
-        chunkTable: [MeshChunkRecord] = []
+        chunkTable: [MeshChunkRecord] = [],
+        floorConnections: [FloorConnection]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.mapID = mapID
@@ -734,6 +744,7 @@ public struct BuildingMapManifest: Codable, Sendable, Identifiable, Equatable {
         self.pois = pois
         self.walkedTrajectory = walkedTrajectory
         self.chunkTable = chunkTable
+        self.floorConnections = floorConnections
     }
 }
 

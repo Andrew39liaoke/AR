@@ -14,6 +14,8 @@ import UIKit
 ///   on every corner, ~2.5 m before / ~1.5 m after it, before steps and every ≤ 6 m on long straights;
 ///   always turned toward the user. The corner marker carries an upright turn arrow (Arrow6) hovering above it
 ///   like a junction sign: each time it fades in it starts straight and then bends toward the turn,
+/// - on staircases (as in VisionArrowDemo's stair layout) no floor arrows and no beacons: one stair chevron
+///   lying flat on every tread and evenly spaced ones on landings (`StairGuidePlanner`),
 /// - a destination badge with the destination name,
 /// - a calm arrival sequence (two ripples, badge sinks, "已到达" label).
 @MainActor
@@ -28,15 +30,20 @@ final class NavigationGuideRenderer {
     private let behindKeep: Float = 0.3
     private let waypointPlanner = RouteWaypointPlanner()
     private let heightStep: Float = 0.1
+    /// Stair chevrons: scale like VisionArrowDemo (≈ 0.22 m, shorter than a tread's depth), shown this far ahead
+    /// (dense: about one per 0.3 m, so two flights in view would crowd).
+    private let stairChevronScale: Float = 0.72
+    private let stairLookAhead: Float = 4
 
     private static let goal = UIColor(red: 0.30, green: 0.95, blue: 0.62, alpha: 1)
     private static var registeredSystems = false
 
-    private struct ArrowItem { let entity: Entity; let distance: Float }
+    private struct ArrowItem { let entity: Entity; let distance: Float; var onStairs = false }
     private struct MarkerItem { let entity: Entity; let distance: Float; let visibleUntil: Float; let turnCue: Entity?; let position: SIMD3<Float> }
 
     private var route: ProcessedRoute?
     private var maneuvers: [RouteManeuver] = []
+    private var stairPlan: StairGuidePlanner.Plan?
     private var floorHeight: ((SIMD3<Float>) -> Float?)?
     private var heights: [Float] = []
     private var arrows: [ArrowItem] = []
@@ -73,7 +80,8 @@ final class NavigationGuideRenderer {
         // Models load asynchronously once; rebuild the current route with them when they arrive.
         WayfindingModels.prepare { [weak self] in
             guard let self, let route = self.route else { return }
-            self.show(route: route, maneuvers: self.maneuvers, targetName: self.targetName, floorHeight: self.floorHeight)
+            self.show(route: route, maneuvers: self.maneuvers, targetName: self.targetName, floorHeight: self.floorHeight,
+                      stairPlan: self.stairPlan)
         }
     }
 
@@ -87,7 +95,8 @@ final class NavigationGuideRenderer {
         route: ProcessedRoute,
         maneuvers: [RouteManeuver],
         targetName: String,
-        floorHeight: ((SIMD3<Float>) -> Float?)?
+        floorHeight: ((SIMD3<Float>) -> Float?)?,
+        stairPlan: StairGuidePlanner.Plan? = nil
     ) {
         clearRouteEntities()
         cancelArrival()
@@ -95,6 +104,7 @@ final class NavigationGuideRenderer {
         guard route.rawPoints.count >= 2, let end = route.destination else { return }
         self.route = route
         self.maneuvers = maneuvers
+        self.stairPlan = stairPlan
         self.floorHeight = floorHeight
         self.targetName = targetName
         along = 0
@@ -202,7 +212,7 @@ final class NavigationGuideRenderer {
             segmentStart += simd_distance(a, b)
         }
 
-        for placement in placements {
+        for placement in placements where !(stairPlan?.covers(placement.distance) ?? false) {
             let asset: WayfindingAsset = steps.contains(where: { abs($0 - placement.distance) < 0.8 }) ? .stairs : .straight
             let entity = Entity()
             entity.name = "NavArrow"
@@ -215,13 +225,32 @@ final class NavigationGuideRenderer {
             root.addChild(entity)
             arrows.append(ArrowItem(entity: entity, distance: placement.distance))
         }
+
+        // Staircases: a chevron flat on each tread / evenly on landings, at the surface's own height.
+        for chevron in stairPlan?.chevrons ?? [] {
+            let entity = Entity()
+            entity.name = "NavStairChevron"
+            let model = WayfindingModels.instance(.stairs) ?? Self.fallbackArrow(.stairs)
+            model.scale *= SIMD3(repeating: stairChevronScale)
+            entity.addChild(model)
+            entity.position = chevron.position + SIMD3(0, arrowLift, 0)
+            entity.orientation = simd_quatf(angle: atan2(-chevron.direction.x, -chevron.direction.z), axis: [0, 1, 0])
+            entity.components.set(OpacityComponent(opacity: 0))
+            entity.isEnabled = false
+            root.addChild(entity)
+            arrows.append(ArrowItem(entity: entity, distance: chevron.distanceFromStart, onStairs: true))
+        }
     }
 
     /// Waypoint beacons from `RouteWaypointPlanner`: before every turn (with the upright turn sign), after every
     /// turn, before steps, and evenly on long straight stretches.
     private func buildMarkers(route: ProcessedRoute) {
+        // On stairs only a turn on a landing keeps its beacon (and turn sign), standing on the landing itself;
+        // no beacons on the treads (the chevrons there show the way).
         for marker in waypointPlanner.markers(for: route, maneuvers: maneuvers) {
-            let y = height(at: marker.distanceFromStart)
+            let landing = marker.turnKind == nil ? nil : stairPlan?.landing(at: marker.distanceFromStart)
+            if stairPlan?.covers(marker.distanceFromStart) == true && landing == nil { continue }
+            let y = landing?.y ?? height(at: marker.distanceFromStart)
             let position = SIMD3(marker.position.x, y, marker.position.z)
             let entity = Entity()
             entity.name = "NavWaypoint"
@@ -267,11 +296,12 @@ final class NavigationGuideRenderer {
         let start = along + behindKeep
         let end = min(route.totalLength, along + lookAhead)
         for arrow in arrows {
-            let visible = arrow.distance >= start && arrow.distance <= end
+            let arrowEnd = arrow.onStairs ? min(end, along + stairLookAhead) : end
+            let visible = arrow.distance >= start && arrow.distance <= arrowEnd
             arrow.entity.isEnabled = visible
             if visible {
                 let fadeIn = simd_clamp((arrow.distance - start) / 0.6, 0, 1)
-                let fadeOut = route.totalLength - arrow.distance < 0.5 ? 1 : simd_clamp((end - arrow.distance) / fadeLength, 0, 1)
+                let fadeOut = route.totalLength - arrow.distance < 0.5 ? 1 : simd_clamp((arrowEnd - arrow.distance) / fadeLength, 0, 1)
                 arrow.entity.components.set(OpacityComponent(opacity: max(0.15, min(fadeIn, fadeOut)) * guideFade))
             }
         }

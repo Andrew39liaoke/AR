@@ -29,10 +29,35 @@ public struct NavMeshPathfinder: Sendable {
     /// Clearance raster of the primary main island.
     public var clearanceGrid: ClearanceGrid? { region.mainIslandID.flatMap { clearanceGrids[$0] } }
 
-    public init(region: NavMeshWalkableRegion, cornerClearance: Float = 0.20, edgeQuantizeScale: Float = 25) {
+    /// A floor connection whose two ends snapped onto two different main islands (one per storey).
+    struct Bridge: Sendable {
+        let connection: FloorConnection
+        let lower: NavMeshWalkableRegion.Snap
+        let upper: NavMeshWalkableRegion.Snap
+        /// Walking line bottom → top, simplified so landings become clear corners for turn prompts.
+        let path: [SIMD3<Float>]
+    }
+    /// Stairs (later elevators) that join main islands; routes between storeys go through them.
+    let bridges: [Bridge]
+    /// Floor connections usable for routing (both ends on different main islands).
+    public var bridgeCount: Int { bridges.count }
+    /// Cost of walking a metre of stairs relative to a metre of flat floor: routes avoid stairs unless they
+    /// save this much distance (elderly users; an elevator, once mapped, will be preferred).
+    public var stairsCostFactor: Float = 3
+
+    public init(
+        region: NavMeshWalkableRegion,
+        connections: [FloorConnection] = [],
+        cornerClearance: Float = 0.20,
+        edgeQuantizeScale: Float = 25
+    ) {
         self.region = region
         self.cornerClearance = cornerClearance
         self.edgeQuantizeScale = edgeQuantizeScale
+        self.bridges = connections.compactMap { c in
+            guard let (lower, upper) = region.bridgeEnds(of: c) else { return nil }
+            return Bridge(connection: c, lower: lower, upper: upper, path: Self.simplify(c.path, tolerance: 0.15))
+        }
         var grids: [Int: ClearanceGrid] = [:]
         for island in region.mainIslandIDs {
             grids[island] = ClearanceGrid(region: region, island: island)
@@ -84,15 +109,177 @@ public struct NavMeshPathfinder: Sendable {
         guard let s = region.nearestPoint(to: start, kinds: [.main], maxHorizontalDistance: startSnapHorizontal, maxVerticalDistance: startSnapVertical),
               let g = region.nearestPoint(to: goal, kinds: [.main], maxHorizontalDistance: goalSnapHorizontal, maxVerticalDistance: goalSnapVertical)
         else { return nil }
-        // Different main islands (e.g. two storeys whose stairs are not joined in the NavMesh): no route
-        // until an off-mesh stair link connects them.
-        guard s.island == g.island else { return nil }
+        if s.island == g.island { return pathOnIsland(from: s, to: g) }
+        // Different main islands (two storeys whose stairs are not joined in the NavMesh): go via stairs.
+        return routeAcrossFloors(from: s, to: g)?.points
+    }
+
+    /// One floor change on a route.
+    public struct FloorChange: Sendable, Equatable {
+        public let connectionID: UUID
+        public let kind: FloorConnection.Kind
+        public let fromFloorID: Int
+        public let toFloorID: Int
+        /// The stairs run from `points[startIndex]` to `points[endIndex]` of the route.
+        public let startIndex: Int
+        public let endIndex: Int
+        public var isUp: Bool { toFloorID > fromFloorID }
+    }
+
+    public struct Route: Sendable {
+        public let points: [SIMD3<Float>]
+        public let floorChanges: [FloorChange]
+    }
+
+    /// Like `findPath`, also telling where the route changes floor.
+    public func findRoute(
+        from start: SIMD3<Float>,
+        to goal: SIMD3<Float>,
+        startSnapHorizontal: Float = 2.0,
+        startSnapVertical: Float = 1.0,
+        goalSnapHorizontal: Float = 1.6,
+        goalSnapVertical: Float = 0.85
+    ) -> Route? {
+        guard let s = region.nearestPoint(to: start, kinds: [.main], maxHorizontalDistance: startSnapHorizontal, maxVerticalDistance: startSnapVertical),
+              let g = region.nearestPoint(to: goal, kinds: [.main], maxHorizontalDistance: goalSnapHorizontal, maxVerticalDistance: goalSnapVertical)
+        else { return nil }
+        if s.island == g.island { return pathOnIsland(from: s, to: g).map { Route(points: $0, floorChanges: []) } }
+        return routeAcrossFloors(from: s, to: g)
+    }
+
+    /// Route between two snapped points of the same main island.
+    func pathOnIsland(from s: NavMeshWalkableRegion.Snap, to g: NavMeshWalkableRegion.Snap) -> [SIMD3<Float>]? {
         if let grid = clearanceGrids[s.island], let path = grid.findPath(from: s.point, to: g.point), path.count >= 2 {
             return path
         }
         if s.polygon == g.polygon { return [s.point, g.point] }
         guard let corridor = polygonCorridor(from: s.polygon, startPoint: s.point, to: g.polygon, goalPoint: g.point) else { return nil }
         return shortcut(stringPull(corridor: corridor, start: s.point, goal: g.point))
+    }
+
+    // MARK: - Floor connections
+
+    /// Dijkstra over {start, goal, both ends of every bridge}: legs on one island are routed with
+    /// `pathOnIsland` (lazily, memoised), bridges cost their walking length × `stairsCostFactor`.
+    func routeAcrossFloors(from s: NavMeshWalkableRegion.Snap, to g: NavMeshWalkableRegion.Snap) -> Route? {
+        guard !bridges.isEmpty else { return nil }
+        // Node 0 = start, 1 = goal, 2 + 2k = bridge k lower end, 3 + 2k = upper end.
+        var nodes = [s, g]
+        for b in bridges { nodes += [b.lower, b.upper] }
+        var legCache: [Int: [SIMD3<Float>]?] = [:]
+        func leg(_ a: Int, _ b: Int) -> [SIMD3<Float>]? {
+            let key = a * nodes.count + b
+            if let cached = legCache[key] { return cached }
+            let path = pathOnIsland(from: nodes[a], to: nodes[b])
+            legCache[key] = .some(path)
+            return path
+        }
+        func length(_ p: [SIMD3<Float>]) -> Float { zip(p, p.dropFirst()).reduce(0) { $0 + simd_distance($1.0, $1.1) } }
+
+        enum Edge { case walk, bridge(Int, up: Bool) }
+        var dist = [Float](repeating: .greatestFiniteMagnitude, count: nodes.count)
+        var previous = [(node: Int, edge: Edge)?](repeating: nil, count: nodes.count)
+        var done = Set<Int>()
+        dist[0] = 0
+        while let u = (0..<nodes.count).filter({ !done.contains($0) && dist[$0] < .greatestFiniteMagnitude }).min(by: { dist[$0] < dist[$1] }) {
+            if u == 1 { break }
+            done.insert(u)
+            var edges: [(Int, Float, Edge)] = []
+            for v in 0..<nodes.count where v != u && v != 0 && !done.contains(v) && nodes[v].island == nodes[u].island {
+                if let p = leg(u, v) { edges.append((v, length(p), .walk)) }
+            }
+            if u >= 2 {
+                let k = (u - 2) / 2
+                let isLower = (u - 2) % 2 == 0
+                let other = isLower ? u + 1 : u - 1
+                edges.append((other, bridges[k].connection.length * stairsCostFactor, .bridge(k, up: isLower)))
+            }
+            for (v, cost, edge) in edges where dist[u] + cost < dist[v] {
+                dist[v] = dist[u] + cost
+                previous[v] = (u, edge)
+            }
+        }
+        guard dist[1] < .greatestFiniteMagnitude else { return nil }
+
+        var hops: [(from: Int, to: Int, edge: Edge)] = []
+        var v = 1
+        while let p = previous[v] {
+            hops.insert((p.node, v, p.edge), at: 0)
+            v = p.node
+        }
+        var points: [SIMD3<Float>] = []
+        var changes: [FloorChange] = []
+        func append(_ segment: [SIMD3<Float>]) {
+            for q in segment {
+                if let last = points.last, simd_distance(last, q) < 0.05 { continue }
+                points.append(q)
+            }
+        }
+        /// At a walk ↔ stairs junction the NavMesh snap and the stairs end are two takes on the same spot
+        /// (the snap may sit on the lowest steps): keep only the stairs' own point.
+        func joinStairs(_ stairsEnd: SIMD3<Float>) {
+            if let last = points.last,
+               simd_distance(SIMD2(last.x, last.z), SIMD2(stairsEnd.x, stairsEnd.z)) < 0.8,
+               abs(last.y - stairsEnd.y) < 0.5 {
+                points.removeLast()
+            }
+        }
+        var afterStairs = false
+        for hop in hops {
+            switch hop.edge {
+            case .walk:
+                guard var p = leg(hop.from, hop.to) else { return nil }
+                if afterStairs, let last = points.last, let first = p.first,
+                   simd_distance(SIMD2(last.x, last.z), SIMD2(first.x, first.z)) < 0.8, abs(last.y - first.y) < 0.5 {
+                    p.removeFirst()
+                }
+                append(p)
+                afterStairs = false
+            case .bridge(let k, let up):
+                let b = bridges[k]
+                let line = up ? b.path : Array(b.path.reversed())
+                joinStairs(line[0])
+                let before = points.count
+                let startIndex = before > 0 && simd_distance(points[before - 1], line[0]) < 0.05 ? before - 1 : before
+                append(line)
+                afterStairs = true
+                changes.append(FloorChange(
+                    connectionID: b.connection.id,
+                    kind: b.connection.kind,
+                    fromFloorID: up ? b.connection.lowerFloorID : b.connection.upperFloorID,
+                    toFloorID: up ? b.connection.upperFloorID : b.connection.lowerFloorID,
+                    startIndex: startIndex,
+                    endIndex: points.count - 1
+                ))
+            }
+        }
+        return points.count >= 2 ? Route(points: points, floorChanges: changes) : nil
+    }
+
+    /// Douglas–Peucker in 3D.
+    static func simplify(_ points: [SIMD3<Float>], tolerance: Float) -> [SIMD3<Float>] {
+        guard points.count > 2 else { return points }
+        var keep = [Bool](repeating: false, count: points.count)
+        keep[0] = true
+        keep[points.count - 1] = true
+        var stack = [(0, points.count - 1)]
+        while let (a, b) = stack.popLast() {
+            guard b > a + 1 else { continue }
+            let ab = points[b] - points[a]
+            let lenSq = max(simd_length_squared(ab), 1e-8)
+            var worst = a, worstDistance: Float = 0
+            for i in (a + 1)..<b {
+                let t = simd_clamp(simd_dot(points[i] - points[a], ab) / lenSq, 0, 1)
+                let d = simd_distance(points[i], points[a] + ab * t)
+                if d > worstDistance { worstDistance = d; worst = i }
+            }
+            if worstDistance > tolerance {
+                keep[worst] = true
+                stack.append((a, worst))
+                stack.append((worst, b))
+            }
+        }
+        return points.indices.filter { keep[$0] }.map { points[$0] }
     }
 
     // MARK: - Shortcut smoothing
@@ -315,5 +502,29 @@ private struct MinHeap {
             }
         }
         return top
+    }
+}
+
+public extension NavMeshWalkableRegion {
+    /// Both ends of a floor connection snapped onto main islands, when they land on two different ones
+    /// (stairs that the NavMesh itself already joins need no bridge).
+    func bridgeEnds(of connection: FloorConnection) -> (lower: Snap, upper: Snap)? {
+        guard let lower = nearestPoint(to: connection.bottom, kinds: [.main], maxHorizontalDistance: 1.5, maxVerticalDistance: 0.6),
+              let upper = nearestPoint(to: connection.top, kinds: [.main], maxHorizontalDistance: 1.5, maxVerticalDistance: 0.6),
+              lower.island != upper.island else { return nil }
+        return (lower, upper)
+    }
+
+    /// Main islands reachable from `island` on foot, crossing floors over `connections`.
+    func islandsReachable(from island: Int, via connections: [FloorConnection]) -> Set<Int> {
+        let pairs = connections.compactMap { bridgeEnds(of: $0).map { ($0.lower.island, $0.upper.island) } }
+        var reached: Set<Int> = [island]
+        var frontier = [island]
+        while let i = frontier.popLast() {
+            for (a, b) in pairs {
+                for (from, to) in [(a, b), (b, a)] where from == i && reached.insert(to).inserted { frontier.append(to) }
+            }
+        }
+        return reached
     }
 }

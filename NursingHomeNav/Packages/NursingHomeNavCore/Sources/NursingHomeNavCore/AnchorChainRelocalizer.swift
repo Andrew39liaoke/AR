@@ -181,6 +181,27 @@ public struct AnchorChainRelocalizer: Sendable {
         /// Index into the given `mapFloorYs` of the floor the user is standing on.
         public let headFloorIndex: Int
         public let isPlausible: Bool
+        /// The alignment itself is right: a mapped floor lands on the world floor.
+        public var isFloorAligned: Bool = true
+        /// The head is at a human height above a mapped floor or staircase (where the user is, not whether
+        /// the alignment is right).
+        public var isHeadPlausible: Bool = true
+        /// Head is over a staircase's walking line rather than a storey floor.
+        public var isOnStairs: Bool = false
+
+        public init(floorHeightInWorld: Float, headAboveFloor: Float, headFloorIndex: Int, isPlausible: Bool,
+                    isFloorAligned: Bool = true, isHeadPlausible: Bool = true, isOnStairs: Bool = false) {
+            self.floorHeightInWorld = floorHeightInWorld
+            self.headAboveFloor = headAboveFloor
+            self.headFloorIndex = headFloorIndex
+            self.isPlausible = isPlausible
+            self.isFloorAligned = isFloorAligned
+            self.isHeadPlausible = isHeadPlausible
+            self.isOnStairs = isOnStairs
+        }
+
+        /// "floor" (alignment wrong), "head" (user at an unknown height), or "none".
+        public var failedCheck: String { !isFloorAligned ? "floor" : (!isHeadPlausible ? "head" : "none") }
     }
 
     /// Single-floor convenience for `verticalPlausibility(worldFromMap:headInWorld:mapFloorYs:...)`.
@@ -214,6 +235,8 @@ public struct AnchorChainRelocalizer: Sendable {
     /// - some mapped floor lands within `floorTolerance` of the world floor (the session's start floor), and
     /// - the head is at a human height above one of the mapped floors (the floor the user is on now).
     /// With a single floor both refer to the same floor and this is the original single-floor check.
+    /// On stairs and landings the head is at no human height above any storey floor: with `connections`
+    /// given, a head at a human height above a staircase's walking line passes as well.
     /// A frame that is wrong by exactly one storey height cannot be caught by height alone.
     public static func verticalPlausibility(
         worldFromMap: simd_float4x4,
@@ -222,11 +245,13 @@ public struct AnchorChainRelocalizer: Sendable {
         worldFloorY: Float = 0,
         floorTolerance: Float = 0.35,
         headHeightRange: ClosedRange<Float> = 0.5...2.1,
-        typicalHeadHeight: Float = 1.55
+        typicalHeadHeight: Float = 1.55,
+        connections: [FloorConnection] = []
     ) -> VerticalPlausibility {
         let floors = mapFloorYs.filter(\.isFinite)
         guard !floors.isEmpty else {
-            return VerticalPlausibility(floorHeightInWorld: .nan, headAboveFloor: .nan, headFloorIndex: 0, isPlausible: false)
+            return VerticalPlausibility(floorHeightInWorld: .nan, headAboveFloor: .nan, headFloorIndex: 0, isPlausible: false,
+                                        isFloorAligned: false, isHeadPlausible: false)
         }
         let headInMap = worldFromMap.inverse * SIMD4(headInWorld, 1)
         // World height of each mapped floor below the head's horizontal position.
@@ -244,13 +269,32 @@ public struct AnchorChainRelocalizer: Sendable {
         }!
         let headAbove = headInWorld.y - worldYs[headFloor]
 
-        let ok = abs(floorHeight - worldFloorY) <= floorTolerance && headHeightRange.contains(headAbove)
+        let floorOK = abs(floorHeight - worldFloorY) <= floorTolerance
         let originalIndex = mapFloorYs.firstIndex(of: floors[headFloor]) ?? headFloor
+        if !headHeightRange.contains(headAbove),
+           let foot = FloorTopology.footOnConnection(
+               headInMap: SIMD3(headInMap.x, headInMap.y, headInMap.z), connections: connections, eyeHeight: typicalHeadHeight
+           ) {
+            // On the stairs: head height above the stairs under it; the storey is the nearest one.
+            let nearest = mapFloorYs.indices.min { abs(mapFloorYs[$0] - foot.y) < abs(mapFloorYs[$1] - foot.y) } ?? originalIndex
+            return VerticalPlausibility(
+                floorHeightInWorld: floorHeight,
+                headAboveFloor: headInMap.y - foot.y,
+                headFloorIndex: nearest,
+                isPlausible: floorOK,
+                isFloorAligned: floorOK,
+                isHeadPlausible: true,
+                isOnStairs: true
+            )
+        }
+        let headOK = headHeightRange.contains(headAbove)
         return VerticalPlausibility(
             floorHeightInWorld: floorHeight,
             headAboveFloor: headAbove,
             headFloorIndex: originalIndex,
-            isPlausible: ok
+            isPlausible: floorOK && headOK,
+            isFloorAligned: floorOK,
+            isHeadPlausible: headOK
         )
     }
 

@@ -24,37 +24,74 @@ struct GridKey: Hashable {
 }
 
 // Offline route check on a NavMesh exported from the device (Documents/NavMeshDebug/<mapID>.json):
-//   map-bench --route <navdbg.json> <out.json> <x,z> <x,z> [<x,z> ...]
+//   map-bench --route <navdbg.json> <out.json> [--manifest <manifest.json>] <x,z | x,y,z> <x,z | x,y,z> [...]
 // Routes from the first point to each of the others with NavMeshPathfinder and writes them as JSON.
+// `--manifest` adds the map's walked trajectory (one main island per floor) and its floor connections
+// (stairs); points given as x,z sit on the first floor.
 if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
-    let args = Array(CommandLine.arguments.dropFirst(2))
+    var args = Array(CommandLine.arguments.dropFirst(2))
+    var routeManifest: BuildingMapManifest?
+    var routePlanes: [CapturedFloorPlane] = []
+    if let i = args.firstIndex(of: "--manifest"), i + 1 < args.count {
+        let manifestURL = URL(fileURLWithPath: args[i + 1])
+        routeManifest = try BuildingMapStore.decodeManifest(Data(contentsOf: manifestURL))
+        let planesURL = manifestURL.deletingLastPathComponent().appendingPathComponent("planes.json")
+        let planeDecoder = JSONDecoder()
+        planeDecoder.dateDecodingStrategy = .iso8601
+        routePlanes = (try? planeDecoder.decode([CapturedFloorPlane].self, from: Data(contentsOf: planesURL))) ?? []
+        args.removeSubrange(i...(i + 1))
+    }
     let json = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[0]))) as! [String: Any]
     let flat = (json["vertices"] as! [NSNumber]).map(\.floatValue)
     let vertices = stride(from: 0, to: flat.count, by: 3).map { SIMD3(flat[$0], flat[$0 + 1], flat[$0 + 2]) }
     let polygons = (json["polygons"] as! [[NSNumber]]).map { $0.map(\.intValue) }
     let floors = (json["floorElevations"] as? [NSNumber])?.map(\.floatValue) ?? []
-    let region = NavMeshWalkableRegion(vertices: vertices, polygonIndices: polygons, floorElevations: floors)
+    let region = NavMeshWalkableRegion(
+        vertices: vertices, polygonIndices: polygons, floorElevations: floors,
+        trajectory: routeManifest?.walkedTrajectory.map(\.positionInMap) ?? []
+    )
     let floorY = floors.first ?? 0
     let points = args.dropFirst(2).map { s -> SIMD3<Float> in
         let c = s.split(separator: ",").compactMap { Float($0) }
-        return SIMD3(c[0], floorY, c[1])
+        return c.count >= 3 ? SIMD3(c[0], c[1], c[2]) : SIMD3(c[0], floorY, c[1])
     }
-    let finder = NavMeshPathfinder(region: region)
+    let finder = NavMeshPathfinder(region: region, connections: routeManifest?.floorConnections ?? [])
+    print("main islands \(region.mainIslandIDs), floor connections \(routeManifest?.floorConnections?.count ?? 0) (bridging \(finder.bridgeCount))")
     var routes: [[String: Any]] = []
     for goal in points.dropFirst() {
         let start = points[0]
         let t0 = Date()
-        let path = finder.findPath(from: start, to: goal)
+        let planned = finder.findRoute(from: start, to: goal)
+        let path = planned?.points
         let ms = Date().timeIntervalSince(t0) * 1000
         let length = path.map { p in zip(p, p.dropFirst()).reduce(Float(0)) { $0 + simd_distance($1.0, $1.1) } } ?? 0
-        print(String(format: "(%.1f, %.1f) -> (%.1f, %.1f): %@  %.1f m, %d pts, %.1f ms", start.x, start.z, goal.x, goal.z,
+        print(String(format: "(%.1f, %.1f, %.1f) -> (%.1f, %.1f, %.1f): %@  %.1f m, %d pts, %.1f ms", start.x, start.y, start.z, goal.x, goal.y, goal.z,
                      path == nil ? "NO PATH" : "ok", length, path?.count ?? 0, ms))
+        for change in planned?.floorChanges ?? [] {
+            print("   floor \(change.fromFloorID) → \(change.toFloorID) by \(change.kind.rawValue), route points \(change.startIndex)…\(change.endIndex)")
+        }
         var markerRows: [[String: Any]] = []
         if let path {
             let route = PathPostProcessor().process(rawPoints: path)
             let maneuvers = RouteManeuverBuilder().maneuvers(for: route)
-            let markers = RouteWaypointPlanner().markers(for: route, maneuvers: maneuvers)
-            print("   turns: " + maneuvers.map { String(format: "%@@%.1f", $0.kind.rawValue, $0.distanceFromStart) }.joined(separator: " "))
+            let stairPlan = StairGuidePlanner().plan(route: route, planes: routePlanes)
+            // Same rule as NavigationGuideRenderer: on stairs only landing turns keep their beacon.
+            let markers = RouteWaypointPlanner().markers(for: route, maneuvers: maneuvers).filter {
+                !stairPlan.covers($0.distanceFromStart) || ($0.turnKind != nil && stairPlan.landing(at: $0.distanceFromStart) != nil)
+            }
+            for m in markers {
+                if let landing = stairPlan.landing(at: m.distanceFromStart), stairPlan.covers(m.distanceFromStart) {
+                    print(String(format: "   landing beacon %@ @%.1f m on landing y %.2f (%.1f…%.1f m)", m.turnKind?.rawValue ?? "", m.distanceFromStart,
+                                 landing.y, landing.range.lowerBound, landing.range.upperBound))
+                }
+            }
+            for stretch in stairPlan.stretches {
+                let on = stairPlan.chevrons.filter { stretch.contains($0.distanceFromStart) }
+                print(String(format: "   stairs %.1f…%.1f m: %d chevrons (%d on treads, %d landing / floor / fallback)", stretch.lowerBound, stretch.upperBound,
+                             on.count, on.filter(\.onTread).count, on.filter { !$0.onTread }.count))
+                print("     " + on.map { String(format: "%@%.2f", $0.onTread ? ($0.kind == .filledTread ? "+" : "") : "*", $0.position.y) }.joined(separator: " "))
+            }
+            print("   turns: " + maneuvers.map { String(format: "%@%@@%.1f(y %.2f)", $0.onLanding ? "landing:" : "", $0.kind.rawValue, $0.distanceFromStart, $0.position.y) }.joined(separator: " "))
             print("   markers: " + markers.map { m -> String in
                 let tag = m.turnKind.map { "T(\($0.rawValue))" } ?? (m.role == .afterTurn ? "after" : (m.role == .beforeTurn ? "before" : (m.role == .straight ? "S" : "step")))
                 return String(format: "%@@%.1f", tag, m.distanceFromStart)
@@ -198,8 +235,16 @@ if let dumpNavPath {
     try data.write(to: URL(fileURLWithPath: dumpNavPath))
     print("nav input dumped -> \(dumpNavPath)")
 }
+// Stairs between floors (schema 5+ / analysed on load): not "outside the scanned floor", report them apart.
+let connections = manifest.floorConnections ?? []
+func isOnStairs(_ p: SIMD3<Float>) -> Bool {
+    connections.contains { c in
+        c.path.contains { q in simd_distance(SIMD2(p.x, p.z), SIMD2(q.x, q.z)) <= 1.0 && abs(p.y - q.y) <= 0.5 }
+    }
+}
 var navUpwardArea: Float = 0
 var navOutsideArea: Float = 0
+var navStairsArea: Float = 0
 for t in 0..<nav.triangleCount {
     let a = nav.vertices[Int(nav.triangleIndices[t * 3])]
     let b = nav.vertices[Int(nav.triangleIndices[t * 3 + 1])]
@@ -210,7 +255,7 @@ for t in 0..<nav.triangleCount {
     let area = len * 0.5
     navUpwardArea += area
     if !footprint.contains(GridKey((a + b + c) / 3, cell: cell)) {
-        navOutsideArea += area
+        if isOnStairs((a + b + c) / 3) { navStairsArea += area } else { navOutsideArea += area }
     }
 }
 
@@ -254,7 +299,14 @@ let headYs = trajectory.compactMap(\.headYInMap)
     }
     return false
 }
-let trajNoScan = trajectory.filter { !hasScannedFloorNear($0.positionInMap) }.count
+let trajNoScan = trajectory.filter { $0.isOnStairs != true && !hasScannedFloorNear($0.positionInMap) }.count
+let trajOnStairs = trajectory.filter { $0.isOnStairs == true }.count
+let trajByFloor = Dictionary(grouping: trajectory.filter { $0.isOnStairs != true }, by: \.floorID).mapValues(\.count)
+let anchorsByFloor = Dictionary(grouping: manifest.anchorNodes, by: \.floorID).mapValues(\.count)
+let poisByFloor = Dictionary(grouping: manifest.pois, by: \.floorID).mapValues(\.count)
+func turnText(_ d: Float) -> String {
+    abs(d) < 30 ? "直行" : abs(d) > 150 ? (d > 0 ? "右后转" : "左后转") : (d > 0 ? "右转" : "左转")
+}
 
 // Export.
 let stem = manifest.mapID.uuidString
@@ -298,6 +350,24 @@ let metrics: [String: Any] = [
     "navTriangles": nav.triangleCount,
     "navUpwardArea": navUpwardArea,
     "navUpwardAreaOutsideScannedFootprint": navOutsideArea,
+    "navUpwardAreaOnStairs": navStairsArea,
+    "floorConnections": connections.map { c -> [String: Any] in
+        [
+            "kind": c.kind.rawValue,
+            "floors": [c.lowerFloorID, c.upperFloorID],
+            "bottom": [c.bottom.x, c.bottom.y, c.bottom.z],
+            "top": [c.top.x, c.top.y, c.top.z],
+            "length": c.length,
+            "rise": c.rise,
+            "landings": c.landings.map { [$0.x, $0.y, $0.z] },
+            "turnsAtLandings": c.turnsAtLandings,
+            "traversals": c.traversalCount
+        ]
+    },
+    "trajectoryOnStairs": trajOnStairs,
+    "trajectoryByFloor": Dictionary(uniqueKeysWithValues: trajByFloor.map { ("\($0.key)", $0.value) }),
+    "anchorsByFloor": Dictionary(uniqueKeysWithValues: anchorsByFloor.map { ("\($0.key)", $0.value) }),
+    "poisByFloor": Dictionary(uniqueKeysWithValues: poisByFloor.map { ("\($0.key)", $0.value) }),
     "visualTriangles": cleaned.optimizedVisualTriangleCount,
     "visualLayerTriangles": layerStats,
     "visualFloorSteepTriangles": steepFloorTris,
@@ -320,7 +390,14 @@ print("floors: " + cleaned.floors.map { String(format: "%@ y=%.3f area=%.0fm²",
       + "  (rejected spurious clusters: \(cleaned.rejectedFloorClusters))")
 print("widened doorway segments: \(cleaned.widenedDoorwaySegments)")
 print(String(format: "plane hole fill: %.1f m²   unused plane-rectangle area: %.0f m²", cleaned.planeHoleFillArea, cleaned.discardedPlaneOverreachArea))
-print(String(format: "nav: %d tris, upward %.0f m², upward OUTSIDE scanned footprint %.1f m²", nav.triangleCount, navUpwardArea, navOutsideArea))
+print(String(format: "nav: %d tris, upward %.0f m², upward OUTSIDE scanned footprint %.1f m² (+ %.1f m² on stairs)", nav.triangleCount, navUpwardArea, navOutsideArea, navStairsArea))
+for c in connections {
+    print(String(format: "stairs %d→%d: bottom (%.2f, %.2f) top (%.2f, %.2f), length %.1f m, rise %.2f m, %d landing(s) at y %@, turns %@, walked %d×",
+                 c.lowerFloorID, c.upperFloorID, c.bottom.x, c.bottom.z, c.top.x, c.top.z, c.length, c.rise, c.landings.count,
+                 c.landings.map { String(format: "%.2f", $0.y) }.joined(separator: "/"),
+                 c.turnsAtLandings.map { String(format: "%@ %.0f°", turnText($0), $0) }.joined(separator: ", "), c.traversalCount))
+}
+print("per floor — trajectory \(trajByFloor.sorted { $0.key < $1.key }) (+\(trajOnStairs) on stairs), anchors \(anchorsByFloor.sorted { $0.key < $1.key }), POIs \(poisByFloor.sorted { $0.key < $1.key })")
 print("visual: \(cleaned.optimizedVisualTriangleCount) tris \(layerStats); steep floor tris: \(steepFloorTris)/\(visualFloorTris)")
 print(String(format: "walkable samples: %d (outside footprint: %d), y range [%.3f, %.3f]", cleaned.walkableSamples.count, samplesOutside, sampleYs.min() ?? 0, sampleYs.max() ?? 0))
 print("trajectory: \(trajNoScan) pts without scanned floor within 0.5m; jumps: \(jumps.isEmpty ? "none" : jumps.joined(separator: "; ")); head height recorded: \(!headYs.isEmpty)")

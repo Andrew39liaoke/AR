@@ -320,7 +320,8 @@ public struct MeshCleaner: Sendable {
                 floorID: point.floorID,
                 roomID: point.roomID,
                 headYInMap: point.headYInMap,
-                capturedAt: point.capturedAt
+                capturedAt: point.capturedAt,
+                isOnStairs: point.isOnStairs
             )
         }
 

@@ -85,6 +85,11 @@ enum NavMeshDebugExporter {
         let worldFromDevice: [Float]?
         /// Mapped floor height in world under the head (≈ 0 when the alignment is right).
         let floorHeightInWorld: Float?
+        /// Head height above the floor / stairs under it, and which height check failed
+        /// ("floor": alignment wrong, "head": user at a height the map does not know, "none").
+        let headAboveFloor: Float?
+        let failedCheck: String?
+        let onStairs: Bool?
         let worldFromMapInUse: [Float]
         let fittedWorldFromMap: [Float]?
         let nearestAnchorID: String?

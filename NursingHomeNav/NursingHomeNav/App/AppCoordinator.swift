@@ -66,7 +66,14 @@ final class AppCoordinator {
     private let voice = NavigationVoice()
 
     // Observable UI state
-    private(set) var phase: Phase = .library
+    private(set) var phase: Phase = .library {
+        didSet {
+            // During a walk: log when guidance goes away (relocalizing) and comes back.
+            if phase != oldValue, runRecorder != nil {
+                runRecorder?.recordPhase(t: ProcessInfo.processInfo.systemUptime - runStartUptime, phase: "\(phase)")
+            }
+        }
+    }
     private(set) var mode: Mode = .mapping
 
     /// Phase title as shown to the user, worded for the current function.
@@ -466,7 +473,9 @@ final class AppCoordinator {
             let mapFromWorld = simd_inverse(currentWorldFromMap)
             let headInMap4 = mapFromWorld * SIMD4(pose.translation, 1)
             let headInMap = SIMD3(headInMap4.x, headInMap4.y, headInMap4.z)
-            let floorY = activeCleanedGeometry?.floors.first?.baseElevationY ?? (headInMap.y - 1.55)
+            let floors = activeCleanedGeometry?.floors ?? manifest.floors
+            let floor = FloorTopology.nearestFloor(toY: headInMap.y - 1.55, floors: floors)
+            let floorY = floor?.baseElevationY ?? (headInMap.y - 1.55)
             let trimmed = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             var number = manifest.pois.filter { $0.category == category }.count + 1
             while isPOINameTaken("\(category.displayTitle) \(number)", excluding: nil) { number += 1 }
@@ -479,7 +488,7 @@ final class AppCoordinator {
             let newPOI = NamedPOI(
                 name: resolvedName,
                 category: category,
-                floorID: 1,
+                floorID: floor?.id ?? 1,
                 roomID: sensing.currentRoomID,
                 positionInMap: SIMD3(headInMap.x, floorY, headInMap.z)
             )
@@ -702,7 +711,7 @@ final class AppCoordinator {
                 floorElevations: cache.floorElevations,
                 trajectory: manifest.walkedTrajectory.map(\.positionInMap)
             )
-            return (manifest, region, NavMeshPathfinder(region: region))
+            return (manifest, region, NavMeshPathfinder(region: region, connections: manifest.floorConnections ?? []))
         }.value
     }
 
@@ -962,7 +971,8 @@ final class AppCoordinator {
             maneuvers: maneuvers,
             now: ProcessInfo.processInfo.systemUptime
         )
-        guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler())
+        guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler(),
+                           stairPlan: stairGuidePlan(for: route))
         companion.start(
             route: route,
             maneuvers: maneuvers,
@@ -1031,13 +1041,13 @@ final class AppCoordinator {
         let headInMap = SIMD3(head4.x, head4.y, head4.z)
         let forwardWorld = -SIMD3(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z)
         let forward4 = mapFromWorld * SIMD4(forwardWorld, 0)
-        guard let feet = navMeshRegion?.userFloorPosition(headInMap: headInMap) ?? lastUserFloorPosition else { return }
+        guard let feet = userFeet(headInMap: headInMap) ?? lastUserFloorPosition else { return }
         lastUserFloorPosition = feet
 
         let now = ProcessInfo.processInfo.systemUptime
         let update = session.update(userFloorPosition: feet, userForward: SIMD3(forward4.x, forward4.y, forward4.z), now: now)
         navigationSession = session
-        runRecorder?.recordSample(t: now - runStartUptime, position: feet, lateral: update.lateralDistanceFromRoute)
+        runRecorder?.recordSample(t: now - runStartUptime, position: feet, lateral: update.lateralDistanceFromRoute, along: update.distanceAlongRoute)
         navigationInstruction = update.instruction
         navigationRemainingMeters = update.remainingDistance
         navigationFinalApproach = update.finalApproach
@@ -1083,7 +1093,8 @@ final class AppCoordinator {
         let (route, maneuvers) = built
         navigationSession?.replaceRoute(route, maneuvers: maneuvers, now: now)
         runRecorder?.recordReroute(t: now - runStartUptime, position: feet, newRouteLength: route.totalLength)
-        guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler())
+        guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler(),
+                           stairPlan: stairGuidePlan(for: route))
         if companion.isActive {
             companion.replaceRoute(route, maneuvers: maneuvers)
             companion.say("我们换条路走，跟我来")
@@ -1098,16 +1109,43 @@ final class AppCoordinator {
         return (route, maneuverBuilder.maneuvers(for: route, floorHeight: floorHeightSampler()))
     }
 
+    /// Captured floor / stairs planes of the active map (tread heights for stairs guidance), read once per map.
+    private var stairPlanesCache: (mapID: UUID, planes: [CapturedFloorPlane])?
+
+    /// Stair chevrons for `route` (nil when the route has no staircase).
+    private func stairGuidePlan(for route: ProcessedRoute) -> StairGuidePlanner.Plan? {
+        guard let mapID = activeManifest?.mapID else { return nil }
+        if stairPlanesCache?.mapID != mapID {
+            stairPlanesCache = (mapID, mapStore.loadPlanes(mapID: mapID))
+        }
+        let plan = StairGuidePlanner().plan(route: route, planes: stairPlanesCache?.planes ?? [])
+        return plan.stretches.isEmpty ? nil : plan
+    }
+
     private func floorHeightSampler() -> ((SIMD3<Float>) -> Float?)? {
         guard let region = navMeshRegion else { return nil }
         return { region.mainFloorHeight(at: $0) }
+    }
+
+    /// Floor point under the head: the NavMesh, or on stairs (no NavMesh there) the stairs' walking line.
+    /// The stairs win when the NavMesh snap is at another height (it can grab the floor below a flight).
+    private func userFeet(headInMap: SIMD3<Float>, region: NavMeshWalkableRegion? = nil) -> SIMD3<Float>? {
+        let onMesh = (region ?? navMeshRegion)?.userFloorPosition(headInMap: headInMap)
+        guard let onStairs = FloorTopology.footOnConnection(headInMap: headInMap, connections: activeManifest?.floorConnections ?? []) else {
+            return onMesh
+        }
+        if let onMesh, abs(onMesh.y - onStairs.y) < 0.3 { return onMesh }
+        return onStairs
     }
 
     private func currentUserFloorPosition() -> SIMD3<Float>? {
         let sample = sensing.sampleDevicePose()
         guard sample.isTracked, let pose = sample.pose, let region = navMeshRegion else { return lastUserFloorPosition }
         let head4 = simd_inverse(currentWorldFromMap) * SIMD4(pose.translation, 1)
-        let feet = region.userFloorPosition(headInMap: SIMD3(head4.x, head4.y, head4.z))
+        let headInMap = SIMD3(head4.x, head4.y, head4.z)
+        // On stairs there is no NavMesh under the user: follow the head down to foot height so progress along
+        // the stairs keeps updating (and the user is not taken to be off the route).
+        let feet = userFeet(headInMap: headInMap, region: region)
         if let feet { lastUserFloorPosition = feet }
         return feet ?? lastUserFloorPosition
     }
@@ -1236,7 +1274,11 @@ final class AppCoordinator {
             statusMessage = "请先切到 1:1 实景并完成对齐，再站到地点上移动标注。"
             return
         }
-        mutatePOI(id, message: "已把“\(poi.name)”移动到当前位置。") { $0.positionInMap = head }
+        let floorID = FloorTopology.nearestFloor(toY: head.y, floors: activeManifest?.floors ?? [])?.id ?? poi.floorID
+        mutatePOI(id, message: "已把“\(poi.name)”移动到当前位置。") {
+            $0.positionInMap = head
+            $0.floorID = floorID
+        }
     }
 
     // MARK: - Model Export (.usdz / .obj)
@@ -1342,7 +1384,7 @@ final class AppCoordinator {
                             // Same multi-anchor fit + floor check as 1:1 inspection, so newly scanned geometry
                             // far from the nearest anchor is not registered with that one anchor's rotation error.
                             let target = self.fittedWorldFromMap(match: match, headInWorld: pose.translation, nodes: savedNodes)
-                            if self.verticalCheck(target, headInWorld: pose.translation).isPlausible {
+                            if self.verticalCheck(target, headInWorld: pose.translation).isFloorAligned {
                                 self.matchedRelocalizeAnchorID = match.anchorID
                                 self.nearestRelocalizeAnchorDistance = match.distanceToHead
                                 let blended = self.relocalizer.blendTransform(
@@ -1397,7 +1439,12 @@ final class AppCoordinator {
                         ) {
                             let target = self.fittedWorldFromMap(match: match, headInWorld: pose.translation, nodes: manifest.anchorNodes)
                             let check = self.verticalCheck(target, headInWorld: pose.translation)
-                            if !check.isPlausible {
+                            if !check.isHeadPlausible && check.isFloorAligned {
+                                // The alignment is right (floor in place); only the user is at a height the map
+                                // does not know (stairs without a connection, sitting down…): keep guiding.
+                                self.recordAlignmentSnapshot(reason: "headHeightUnknown")
+                            }
+                            if !check.isFloorAligned {
                                 let now = ProcessInfo.processInfo.systemUptime
                                 let since = self.implausibleAlignmentSince ?? now
                                 self.implausibleAlignmentSince = since
@@ -1481,6 +1528,8 @@ final class AppCoordinator {
         let devicePose = sensing.sampleDevicePose().pose
         let head = devicePose?.translation ?? .zero
         let fitted = relocalizer.fitWorldFromMap(headPositionInWorld: head, liveTrackedAnchors: live, savedNodes: manifest.anchorNodes)
+        // The check of the alignment being tried when there is one (relocalizing), else of the one in use.
+        let checked = devicePose == nil ? nil : verticalCheck(fitted ?? currentWorldFromMap, headInWorld: head)
         let snapshot = NavMeshDebugExporter.AlignmentSnapshot(
             exportedAt: Date(),
             reason: reason,
@@ -1489,6 +1538,9 @@ final class AppCoordinator {
             headInWorld: [head.x, head.y, head.z],
             worldFromDevice: devicePose?.flatColumnMajorArray,
             floorHeightInWorld: devicePose == nil ? nil : verticalCheck(currentWorldFromMap, headInWorld: head).floorHeightInWorld,
+            headAboveFloor: checked?.headAboveFloor,
+            failedCheck: checked?.failedCheck,
+            onStairs: checked?.isOnStairs,
             worldFromMapInUse: currentWorldFromMap.flatColumnMajorArray,
             fittedWorldFromMap: fitted?.flatColumnMajorArray,
             nearestAnchorID: matchedRelocalizeAnchorID?.uuidString,
@@ -1545,11 +1597,17 @@ final class AppCoordinator {
         // All mapped floors: the session may have started on, or the user may now stand on, any of them.
         let mapped = activeManifest?.floors.map(\.baseElevationY) ?? []
         let mapFloorYs = mapped.isEmpty ? [-1.55] : mapped
-        return AnchorChainRelocalizer.verticalPlausibility(worldFromMap: worldFromMap, headInWorld: headInWorld, mapFloorYs: mapFloorYs)
+        return AnchorChainRelocalizer.verticalPlausibility(
+            worldFromMap: worldFromMap, headInWorld: headInWorld, mapFloorYs: mapFloorYs,
+            connections: activeManifest?.floorConnections ?? []
+        )
     }
 
     private func implausibleAlignmentMessage(_ check: AnchorChainRelocalizer.VerticalPlausibility) -> String {
         let offset = String(format: "%.1f", abs(check.floorHeightInWorld))
+        if check.isFloorAligned {
+            return "地面已对上，但当前位置的高度和地图里的楼层对不上，先不显示模型：请走到平地上，系统校准后会自动对齐。"
+        }
         return "空间锚点还没校准好（地面偏差 \(offset) m），先不显示模型：请在附近慢慢走几步，环视墙面和家具，系统校准后会自动对齐。"
     }
 
@@ -1679,7 +1737,7 @@ final class AppCoordinator {
             navMeshHealthReport = connectivityAnalyzer.analyze(vertices: [], polygonIndices: [], pois: manifest.pois)
             return
         }
-        navMeshHealthReport = connectivityAnalyzer.analyze(region: navMeshRegion, pois: manifest.pois)
+        navMeshHealthReport = connectivityAnalyzer.analyze(region: navMeshRegion, pois: manifest.pois, connections: manifest.floorConnections ?? [])
     }
 
     /// Bakes the NavMesh for `cleaned` and classifies its islands (main floor / cut-off floor /
@@ -1704,6 +1762,7 @@ final class AppCoordinator {
         let polygonIndices = resource.polygonIndices
         let floorElevations = cleaned.floors.map(\.baseElevationY)
         let walked = trajectory.map(\.positionInMap)
+        let connections = manifest.floorConnections ?? []
         let store = mapStore
         let (region, pathfinder) = await Task.detached(priority: .userInitiated) {
             let region = NavMeshWalkableRegion(
@@ -1720,7 +1779,7 @@ final class AppCoordinator {
                 floorElevations: floorElevations
             )
             store.saveNavMeshCache(cache, mapID: mapID)
-            return (region, NavMeshPathfinder(region: region))
+            return (region, NavMeshPathfinder(region: region, connections: connections))
         }.value
         navEngine.setWalkableRegion(region, pathfinder: pathfinder)
         NavMeshDebugExporter.export(

@@ -67,7 +67,9 @@ public struct NavMeshConnectivityAnalyzer: Sendable {
 
     /// Health report on a classified region: furniture-top islands are ignored, POIs only snap to
     /// floor-level islands, and the walked-trajectory island is the reference when available.
-    public func analyze(region: NavMeshWalkableRegion, pois: [NamedPOI]) -> NavMeshHealthReport {
+    /// - Parameter connections: stairs between floors; POIs on another storey's main island that these
+    ///   reach count as connected.
+    public func analyze(region: NavMeshWalkableRegion, pois: [NamedPOI], connections: [FloorConnection] = []) -> NavMeshHealthReport {
         guard !region.polygons.isEmpty else {
             return NavMeshHealthReport(
                 polygonCount: 0,
@@ -138,11 +140,12 @@ public struct NavMeshConnectivityAnalyzer: Sendable {
             }?.key ?? region.mainIslandID
         }
 
+        let reachable = primaryPOIIsland.map { region.islandsReachable(from: $0, via: connections) } ?? []
         var connectedPOICount = 0
         var unreachablePOINames: [String] = []
         for (poiIdx, poi) in pois.enumerated() {
             guard let root = poiIslandByIndex[poiIdx] else { continue }
-            if root == primaryPOIIsland {
+            if reachable.contains(root) {
                 connectedPOICount += 1
             } else {
                 unreachablePOINames.append(poi.name)

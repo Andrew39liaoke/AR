@@ -24,6 +24,17 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
         public let z: Float
         /// Distance from the current route (m).
         public let lateral: Float
+        /// Floor height of the user (m, map space) — tells storeys and stairs apart.
+        public var y: Float? = nil
+        /// Distance travelled along the route (m).
+        public var along: Float? = nil
+    }
+
+    /// The app's phase changed during the walk (e.g. alignment dropped → relocalizing, no guidance shown).
+    public struct PhaseEvent: Codable, Sendable, Equatable {
+        public let t: Double
+        public let phase: String
+        public let reason: String?
     }
 
     public struct RerouteEvent: Codable, Sendable, Equatable {
@@ -70,6 +81,8 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
     public var alignmentEvents: [AlignmentEvent] = []
     public var trackingGaps: [TrackingGap] = []
     public var trace: [TracePoint] = []
+    /// Optional so logs written before it existed still decode.
+    public var phaseEvents: [PhaseEvent]?
 
     public var walkedDistance: Float = 0
     public var maxLateral: Float = 0
@@ -137,7 +150,12 @@ public struct NavigationRunRecorder: Sendable {
     }
 
     /// One tracked sample: user floor position and distance from the route; `t` = seconds since start.
-    public mutating func recordSample(t: Double, position: SIMD3<Float>, lateral: Float) {
+    public mutating func recordPhase(t: Double, phase: String, reason: String? = nil) {
+        guard log.phaseEvents?.last?.phase != phase else { return }
+        log.phaseEvents = (log.phaseEvents ?? []) + [NavigationRunLog.PhaseEvent(t: Self.round(t), phase: phase, reason: reason)]
+    }
+
+    public mutating func recordSample(t: Double, position: SIMD3<Float>, lateral: Float, along: Float? = nil) {
         endTrackingGap(t: t)
         if let previousTime = lastSampleTime, lateral > offRouteDistance {
             log.offRouteSeconds += max(0, min(1, t - previousTime))
@@ -152,7 +170,7 @@ public struct NavigationRunRecorder: Sendable {
         log.maxLateral = max(log.maxLateral, lateral)
         if t - lastTraceTime >= traceInterval {
             lastTraceTime = t
-            log.trace.append(.init(t: Self.round(t), x: position.x, z: position.z, lateral: lateral))
+            log.trace.append(.init(t: Self.round(t), x: position.x, z: position.z, lateral: lateral, y: position.y, along: along))
         }
     }
 
