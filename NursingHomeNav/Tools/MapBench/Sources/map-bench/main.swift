@@ -82,10 +82,15 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
             print("   floor \(change.fromFloorID) → \(change.toFloorID) by \(change.kind.rawValue), route points \(change.startIndex)…\(change.endIndex)")
         }
         var markerRows: [[String: Any]] = []
+        var chevronRows: [[String: Any]] = []
         if let path {
             let route = PathPostProcessor().process(rawPoints: path)
             let maneuvers = RouteManeuverBuilder().maneuvers(for: route)
             let stairPlan = StairGuidePlanner().plan(route: route, planes: routePlanes)
+            chevronRows = stairPlan.chevrons.map {
+                ["distance": $0.distanceFromStart, "position": [$0.position.x, $0.position.y, $0.position.z],
+                 "direction": [$0.direction.x, $0.direction.z], "kind": $0.kind.rawValue]
+            }
             // Same rule as NavigationGuideRenderer: on stairs only landing turns keep their beacon.
             let markers = RouteWaypointPlanner().markers(for: route, maneuvers: maneuvers).filter {
                 !stairPlan.covers($0.distanceFromStart) || ($0.turnKind != nil && stairPlan.landing(at: $0.distanceFromStart) != nil)
@@ -166,7 +171,8 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
         routes.append([
             "start": [start.x, start.z], "goal": [goal.x, goal.z],
             "path": (path ?? []).map { [$0.x, $0.y, $0.z] },
-            "markers": markerRows
+            "markers": markerRows,
+            "chevrons": chevronRows
         ])
     }
     let out = try JSONSerialization.data(withJSONObject: ["routes": routes], options: [.prettyPrinted])
@@ -178,6 +184,7 @@ var positional: [String] = []
 var inheritedManifestPath: String?
 var writeDeduped = false
 var dumpNavPath: String?
+var usePlaneShapes = false
 var argIndex = 1
 while argIndex < CommandLine.arguments.count {
     let arg = CommandLine.arguments[argIndex]
@@ -187,6 +194,8 @@ while argIndex < CommandLine.arguments.count {
         inheritedManifestPath = argIndex < CommandLine.arguments.count ? CommandLine.arguments[argIndex] : nil
     case "--write-deduped":
         writeDeduped = true
+    case "--plane-shapes":
+        usePlaneShapes = true
     case "--dump-nav":
         argIndex += 1
         dumpNavPath = argIndex < CommandLine.arguments.count ? CommandLine.arguments[argIndex] : nil
@@ -242,7 +251,9 @@ if let inheritedManifestPath {
 let rawTriangles = chunks.reduce(0) { $0 + $1.faceCount }
 
 let t0 = CFAbsoluteTimeGetCurrent()
-let cleaned = MeshCleaner().clean(
+var cleanerConfiguration = MeshCleaner.Configuration()
+cleanerConfiguration.usePlaneShapes = usePlaneShapes
+let cleaned = MeshCleaner(configuration: cleanerConfiguration).clean(
     chunks: chunks,
     planes: loaded.planes,
     walkedTrajectory: trajectory,

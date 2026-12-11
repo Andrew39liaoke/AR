@@ -64,6 +64,10 @@ public struct MeshCleaner: Sendable {
         /// Morphological closing radius (meters): only holes this close to scanned floor may be filled
         /// from PlaneDetection planes. Plane rectangles never extend the floor beyond the scanned footprint.
         public var planeHoleFillRadius: Float
+        /// Use the planes' real shapes where stored (P1–P3, off by default while being evaluated): stairs and
+        /// whole-floor planes are merged as their shape instead of their bounding rectangle, hole fills must lie
+        /// inside a shape, and areas are real areas. Planes without a shape keep the rectangle either way.
+        public var usePlaneShapes: Bool = false
 
         public init(
             floorNormalMinY: Float = 0.85,
@@ -239,6 +243,24 @@ public struct MeshCleaner: Sendable {
             let corners = plane.worldCorners
             let surfaceClass: SemanticSurfaceClass = plane.isStairs ? .stairs : .floor
             let minNormalY: Float = plane.isStairs ? 0.35 : configuration.floorNormalMinY
+            if configuration.usePlaneShapes, plane.hasMesh, let xz = plane.meshXZ, let indices = plane.meshIndices {
+                // P1: the real shape, flat at the plane's height.
+                let y = plane.elevationY
+                func vertex(_ i: UInt32) -> SIMD3<Float> { SIMD3(xz[2 * Int(i)], y, xz[2 * Int(i) + 1]) }
+                var t = 0
+                while t + 2 < indices.count {
+                    defer { t += 3 }
+                    guard indices[t..<t + 3].allSatisfy({ 2 * Int($0) + 1 < xz.count }) else { continue }
+                    var shapeTriangles: [ExtractedTriangle] = []
+                    appendUpwardTriangle(
+                        vertex(indices[t]), vertex(indices[t + 1]), vertex(indices[t + 2]),
+                        surfaceClass: surfaceClass, isPlanePatch: true, isTrajectoryRibbon: false,
+                        minAbsNormalY: minNormalY, into: &shapeTriangles
+                    )
+                    if plane.isStairs { stairsPlaneTriangles += shapeTriangles } else { floorPlaneTriangles += shapeTriangles }
+                }
+                continue
+            }
             for (i1, i2) in [(1, 2), (2, 3)] {
                 if plane.isStairs {
                     appendUpwardTriangle(
@@ -495,7 +517,8 @@ public struct MeshCleaner: Sendable {
         }
 
         if totalFloorArea < 0.1 {
-            totalFloorArea = validPlanes.reduce(0) { $0 + $1.area }
+            // P3: real area where the shape is stored.
+            totalFloorArea = validPlanes.reduce(0) { $0 + (configuration.usePlaneShapes ? ($1.meshArea ?? $1.area) : $1.area) }
         }
 
         // Decimate visual layers (8cm structural for floor/wall/window/ceiling, 2.5cm fine for furniture/door/stairs),
@@ -1926,10 +1949,15 @@ public struct MeshCleaner: Sendable {
             }
         }
 
-        let quads: [(corners: [SIMD2<Float>], y: Float)] = planes.map { plane in
+        let quads: [(corners: [SIMD2<Float>], y: Float, plane: CapturedFloorPlane)] = planes.map { plane in
             let cs = plane.worldCorners
             let meanY = cs.reduce(Float(0)) { $0 + $1.y } / Float(max(1, cs.count))
-            return (cs.map { SIMD2($0.x, $0.z) }, meanY)
+            return (cs.map { SIMD2($0.x, $0.z) }, meanY, plane)
+        }
+        // P2: inside the plane's real shape where stored, else inside its rectangle.
+        func covers(_ q: (corners: [SIMD2<Float>], y: Float, plane: CapturedFloorPlane), _ xz: SIMD2<Float>) -> Bool {
+            guard pointInConvexPolygon(xz, q.corners) else { return false }
+            return configuration.usePlaneShapes ? (q.plane.containsXZ(xz) ?? true) : true
         }
 
         var fills: [ExtractedTriangle] = []
@@ -1947,7 +1975,7 @@ public struct MeshCleaner: Sendable {
             let probe = SIMD3<Float>(cx, floor.baseElevationY, cz)
             guard let h = heightField.height(near: probe) else { continue }
             let xz = SIMD2(cx, cz)
-            guard quads.contains(where: { abs($0.y - h) <= 0.10 && pointInConvexPolygon(xz, $0.corners) }) else {
+            guard quads.contains(where: { abs($0.y - h) <= 0.10 && covers($0, xz) }) else {
                 continue
             }
 

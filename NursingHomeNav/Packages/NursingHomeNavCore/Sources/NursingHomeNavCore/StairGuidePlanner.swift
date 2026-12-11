@@ -111,6 +111,8 @@ public struct StairGuidePlanner: Sendable {
     public var irregularRiser: Float = 0.03
     /// A tread whose shape is narrower than this fraction of the median tread width was only partly detected.
     public var completeWidthFraction: Float = 0.7
+    /// P4: tread chevrons turn square to the steps only when that is within this of the route's direction.
+    public var maxTreadAlignment: Float = 35 * .pi / 180
 
     public init() {}
 
@@ -225,7 +227,80 @@ public struct StairGuidePlanner: Sendable {
             }
             spaced.append(c)
         }
-        return (spaced, landings.sorted { $0.range.lowerBound < $1.range.lowerBound }, treadPlanes)
+        let aligned = alignedToTreads(spaced, treadPlanes: treadPlanes, planes: planes)
+        return (aligned, landings.sorted { $0.range.lowerBound < $1.range.lowerBound }, treadPlanes)
+    }
+
+    /// P4: tread chevrons face straight up / down the flight, square to the step edges. The route there is the
+    /// average of the walks up and down and drifts across the flight (on the 12-10 stairs 0–16° off the
+    /// treads), so each flight's chevrons take the median facing of its complete detected treads (one tread's
+    /// shape alone is too ragged: ±5°). A chevron outside its tread's shape moves to the tread's middle.
+    private func alignedToTreads(_ chevrons: [Chevron], treadPlanes: [Float: Int], planes: [CapturedFloorPlane]) -> [Chevron] {
+        var out = chevrons
+        var run: [Int] = []   // indices of one flight's tread chevrons (landings split flights)
+        func flush() {
+            defer { run = [] }
+            let detected = run.compactMap { i -> (facing: SIMD2<Float>, long: Float)? in
+                guard out[i].kind == .tread, let k = treadPlanes[out[i].distanceFromStart] else { return nil }
+                return Self.treadFacing(planes[k])
+            }
+            let longs = detected.map(\.long).sorted()
+            guard !longs.isEmpty else { return }
+            let medianLong = longs[longs.count / 2]
+            let complete = detected.filter { $0.long >= completeWidthFraction * medianLong }
+            guard complete.count >= 3 else { return }
+            // Median of axis angles (0…180°), measured from the first one so they do not wrap.
+            let base = atan2(complete[0].facing.y, complete[0].facing.x)
+            let offsets = complete.map { f -> Float in
+                var d = atan2(f.facing.y, f.facing.x) - base
+                while d > .pi / 2 { d -= .pi }
+                while d <= -.pi / 2 { d += .pi }
+                return d
+            }.sorted()
+            let angle = base + offsets[offsets.count / 2]
+            let axis = SIMD2<Float>(cos(angle), sin(angle))
+            for i in run {
+                let c = out[i]
+                let dot = simd_dot(SIMD2(c.direction.x, c.direction.z), axis)
+                // Square to the steps, pointing the way the route goes; a wildly different axis is not trusted.
+                guard abs(dot) >= cos(maxTreadAlignment) else { continue }
+                let facing = dot >= 0 ? axis : -axis
+                var position = c.position
+                if c.kind == .tread, let k = treadPlanes[c.distanceFromStart],
+                   planes[k].containsXZ(SIMD2(position.x, position.z)) == false, let xz = planes[k].meshXZ, xz.count >= 2 {
+                    var sum = SIMD2<Float>(repeating: 0)
+                    var j = 0
+                    while j + 1 < xz.count { sum += SIMD2(xz[j], xz[j + 1]); j += 2 }
+                    let middle = sum / Float(xz.count / 2)
+                    position = SIMD3(middle.x, position.y, middle.y)
+                }
+                var aligned = Chevron(distanceFromStart: c.distanceFromStart, position: position,
+                                      direction: SIMD3(facing.x, 0, facing.y), kind: c.kind)
+                aligned.caution = c.caution
+                out[i] = aligned
+            }
+        }
+        for i in out.indices {
+            switch out[i].kind {
+            case .tread, .filledTread: run.append(i)
+            case .landing, .routeHeight: flush()
+            }
+        }
+        flush()
+        return out
+    }
+
+    /// The direction square to a tread's long edge (the way one walks over it) and the tread's length along
+    /// that edge, from its real shape; nil without a shape.
+    static func treadFacing(_ plane: CapturedFloorPlane) -> (facing: SIMD2<Float>, long: Float)? {
+        guard plane.hasMesh else { return nil }
+        var best: (depth: Float, facing: SIMD2<Float>, long: Float)?
+        for degree in 0..<180 {
+            let a = Float(degree) * .pi / 180
+            let e = extents(of: plane, along: SIMD3(cos(a), 0, sin(a)))
+            if best == nil || e.depth < best!.depth { best = (e.depth, SIMD2(cos(a), sin(a)), e.width) }
+        }
+        return best.map { ($0.facing, $0.long) }
     }
 
     /// The staircase's steps as walked (S1 / S2 / S4): tread sizes from the plane shapes, the riser between

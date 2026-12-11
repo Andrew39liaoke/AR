@@ -2047,6 +2047,38 @@ struct ScanFloorEstimatorShapeTests {
     }
 }
 
+@Suite("Mesh cleaning with plane shapes (P1–P3 switch)")
+struct MeshCleanerPlaneShapeTests {
+    @Test("Planes only: merged as their real shape with the switch on, as the rectangle without it")
+    func lShapeMerged() throws {
+        // L-shaped floor (36 m²) in a 10 × 10 m bounding rectangle, no LiDAR floor mesh at all.
+        let xz: [SIMD2<Float>] = [SIMD2(0, 0), SIMD2(10, 0), SIMD2(10, 2), SIMD2(2, 2), SIMD2(2, 10), SIMD2(0, 10)]
+        let shape = try #require(CapturedFloorPlane.shape(xz: xz, indices: [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5]))
+        let plane = CapturedFloorPlane(
+            id: UUID(), worldCorners: [SIMD3(0, 0, 0), SIMD3(10, 0, 0), SIMD3(10, 0, 10), SIMD3(0, 0, 10)],
+            elevationY: 0, width: 10, depth: 10, meshXZ: shape.meshXZ, meshIndices: shape.meshIndices, meshArea: shape.meshArea
+        )
+        let trajectory = [WalkedTrajectoryPoint(positionInMap: SIMD3(1, 0, 1)), WalkedTrajectoryPoint(positionInMap: SIMD3(1, 0, 8))]
+        func floorArea(_ cleaned: CleanedBuildingGeometry) -> Float {
+            guard let m = cleaned.layeredMeshes[.floor] else { return 0 }
+            var area: Float = 0
+            var t = 0
+            while t + 2 < m.triangleIndices.count {
+                let a = m.vertices[Int(m.triangleIndices[t])], b = m.vertices[Int(m.triangleIndices[t + 1])], c = m.vertices[Int(m.triangleIndices[t + 2])]
+                area += simd_length(simd_cross(b - a, c - a)) / 2
+                t += 3
+            }
+            return area
+        }
+        var on = MeshCleaner.Configuration()
+        on.usePlaneShapes = true
+        let withShape = MeshCleaner(configuration: on).clean(chunks: [], planes: [plane], walkedTrajectory: trajectory)
+        let rectangle = MeshCleaner().clean(chunks: [], planes: [plane], walkedTrajectory: trajectory)
+        #expect(abs(withShape.totalFloorArea - 36) < 0.5 && abs(rectangle.totalFloorArea - 100) < 0.5)
+        #expect(floorArea(withShape) < 40 && floorArea(rectangle) > 90)
+    }
+}
+
 @Suite("Floor plane real shape")
 struct FloorPlaneShapeTests {
     /// L-shaped floor 10 m × 10 m with a 8 × 8 m notch (real area 36 m², bounding rectangle 100 m²).
@@ -2269,6 +2301,34 @@ struct StairProfileTests {
         let points: [SIMD3<Float>] = [SIMD3(0, 0, 1.5), SIMD3(0, 0, 0), SIMD3(0, landing, -2.8), SIMD3(0, landing, -4.3),
                                       SIMD3(0, top, -7.1), SIMD3(0, top, -8.5)]
         return (PathPostProcessor().process(rawPoints: points), planes)
+    }
+
+    @Test("P4: tread chevrons turn square to the steps when the route crosses the flight at an angle")
+    func chevronsSquareToTreads() throws {
+        // One flight of 9 treads along -z (1.6 m wide), the route drifting 0.8 m sideways over it (~16°).
+        func rect(_ z0: Float, _ z1: Float, _ y: Float, stairs: Bool, shape: Bool) -> CapturedFloorPlane {
+            let xz: [SIMD2<Float>] = [SIMD2(-0.8, z0), SIMD2(0.8, z0), SIMD2(0.8, z1), SIMD2(-0.8, z1)]
+            let s = CapturedFloorPlane.shape(xz: xz, indices: [0, 1, 2, 0, 2, 3])
+            return CapturedFloorPlane(id: UUID(), worldCorners: xz.map { SIMD3($0.x, y, $0.y) }, elevationY: y, width: 1.6,
+                                      depth: abs(z1 - z0), isStairs: stairs,
+                                      meshXZ: shape ? s?.meshXZ : nil, meshIndices: shape ? s?.meshIndices : nil, meshArea: shape ? s?.meshArea : nil)
+        }
+        func planes(shape: Bool) -> [CapturedFloorPlane] {
+            var p = [rect(1.5, -0.28, 0, stairs: false, shape: shape)]
+            for k in 1...9 { p.append(rect(-Float(k) * 0.28, -Float(k + 1) * 0.28, Float(k) * 0.16, stairs: true, shape: shape)) }
+            p.append(rect(-2.8, -4.3, 1.6, stairs: false, shape: shape))
+            return p
+        }
+        let route = PathPostProcessor().process(rawPoints: [SIMD3(-0.4, 0, 1.5), SIMD3(-0.4, 0, 0), SIMD3(0.4, 1.6, -2.8), SIMD3(0.4, 1.6, -4.3)])
+        let aligned = StairGuidePlanner().plan(route: route, planes: planes(shape: true)).chevrons
+        let treads = aligned.filter { $0.kind == .tread }
+        #expect(treads.count == 9)
+        for c in treads { #expect(abs(c.direction.x) < 0.02 && c.direction.z < -0.99, "\(c.direction)") }
+        // Turned off (alignment limit 0°): they follow the route, ~16° across the flight.
+        var planner = StairGuidePlanner()
+        planner.maxTreadAlignment = 0
+        let along = planner.plan(route: route, planes: planes(shape: true)).chevrons.filter { $0.kind == .tread }
+        #expect(along.count == 9 && along.contains { abs($0.direction.x) > 0.2 })
     }
 
     @Test("Uniform stairs: steps counted per flight, nothing irregular, no caution")
