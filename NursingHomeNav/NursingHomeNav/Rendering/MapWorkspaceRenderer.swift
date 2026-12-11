@@ -299,7 +299,8 @@ final class MapWorkspaceRenderer {
         layerMeshes = meshes
 
         currentBoundsCenter = cleaned.boundsCenter
-        currentFloorY = cleaned.floors.first?.baseElevationY ?? cleaned.boundsMin.y
+        // The miniature stands on its lowest storey.
+        currentFloorY = cleaned.floors.map(\.baseElevationY).min() ?? cleaned.boundsMin.y
         currentPOIs = manifest.pois
         highlightedPOIID = nil
 

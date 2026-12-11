@@ -473,6 +473,39 @@ public struct CapturedFloorPlane: Codable, Sendable, Equatable, Identifiable {
         return (flat, kept, area)
     }
 
+    /// Whether the real shape covers this X, Z point (`nil` without a stored shape: the bounding rectangle
+    /// would say yes for the gaps of an L-shaped floor, so callers fall back to their old rule).
+    public func containsXZ(_ point: SIMD2<Float>) -> Bool? {
+        guard hasMesh, let meshXZ, let meshIndices else { return nil }
+        // Cheap reject: the corners' axis-aligned box contains the whole shape.
+        if !worldCorners.isEmpty {
+            var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
+            for c in worldCorners {
+                lo = simd_min(lo, SIMD2(c.x, c.z))
+                hi = simd_max(hi, SIMD2(c.x, c.z))
+            }
+            if point.x < lo.x - 0.01 || point.y < lo.y - 0.01 || point.x > hi.x + 0.01 || point.y > hi.y + 0.01 { return false }
+        }
+        let vertexCount = meshXZ.count / 2
+        func v(_ i: UInt32) -> SIMD2<Float>? {
+            let k = Int(i)
+            return k < vertexCount ? SIMD2(meshXZ[2 * k], meshXZ[2 * k + 1]) : nil
+        }
+        func side(_ p: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
+            (p.x - b.x) * (a.y - b.y) - (a.x - b.x) * (p.y - b.y)
+        }
+        var t = 0
+        while t + 2 < meshIndices.count {
+            defer { t += 3 }
+            guard let a = v(meshIndices[t]), let b = v(meshIndices[t + 1]), let c = v(meshIndices[t + 2]) else { continue }
+            let d1 = side(point, a, b), d2 = side(point, b, c), d3 = side(point, c, a)
+            let hasNegative = d1 < 0 || d2 < 0 || d3 < 0
+            let hasPositive = d1 > 0 || d2 > 0 || d3 > 0
+            if !(hasNegative && hasPositive) { return true }
+        }
+        return false
+    }
+
     /// Same plane expressed in another frame (e.g. world → map). `transform` must be rigid with a vertical
     /// rotation axis (true for `mapFromWorld`), so the plane stays horizontal and its area is unchanged.
     public func transformed(by transform: simd_float4x4) -> CapturedFloorPlane {

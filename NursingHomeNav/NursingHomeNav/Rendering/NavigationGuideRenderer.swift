@@ -34,6 +34,8 @@ final class NavigationGuideRenderer {
     /// (dense: about one per 0.3 m, so two flights in view would crowd).
     private let stairChevronScale: Float = 0.72
     private let stairLookAhead: Float = 4
+    /// S2: route distance of the last tread the user stepped onto (nil off the stairs / on a landing).
+    private var stairPassed: Float?
 
     private static let goal = UIColor(red: 0.30, green: 0.95, blue: 0.62, alpha: 1)
     private static var registeredSystems = false
@@ -122,6 +124,11 @@ final class NavigationGuideRenderer {
         installDestination(at: SIMD3(end.x, height(at: route.totalLength), end.z), title: targetName, subtitle: nil)
         applyVisibility()
         startAnimating()
+    }
+
+    /// S2: chevrons up to this tread are behind the user's feet: kept dimmed for a moment instead of vanishing.
+    func updateStairProgress(passedTreadDistance: Float?) {
+        stairPassed = passedTreadDistance
     }
 
     func updateProgress(distanceAlongRoute: Float, userPosition: SIMD3<Float>?, isApproaching: Bool) {
@@ -231,7 +238,8 @@ final class NavigationGuideRenderer {
             let entity = Entity()
             entity.name = "NavStairChevron"
             let model = WayfindingModels.instance(.stairs) ?? Self.fallbackArrow(.stairs)
-            model.scale *= SIMD3(repeating: stairChevronScale)
+            model.scale *= SIMD3(repeating: stairChevronScale * (chevron.caution ? 1.15 : 1))
+            if chevron.caution { Self.tintCaution(model) }
             entity.addChild(model)
             entity.position = chevron.position + SIMD3(0, arrowLift, 0)
             entity.orientation = simd_quatf(angle: atan2(-chevron.direction.x, -chevron.direction.z), axis: [0, 1, 0])
@@ -297,6 +305,17 @@ final class NavigationGuideRenderer {
         let end = min(route.totalLength, along + lookAhead)
         for arrow in arrows {
             let arrowEnd = arrow.onStairs ? min(end, along + stairLookAhead) : end
+            if arrow.onStairs, let passed = stairPassed {
+                // On the stairs (S2): the treads stepped on stay dimmed a little behind; the rest by the step count.
+                let visible = arrow.distance >= along - 1.5 && arrow.distance <= arrowEnd
+                arrow.entity.isEnabled = visible
+                if visible {
+                    let fadeOut = simd_clamp((arrowEnd - arrow.distance) / fadeLength, 0, 1)
+                    let opacity: Float = arrow.distance <= passed + 0.01 ? 0.25 : max(0.15, fadeOut)
+                    arrow.entity.components.set(OpacityComponent(opacity: opacity * guideFade))
+                }
+                continue
+            }
             let visible = arrow.distance >= start && arrow.distance <= arrowEnd
             arrow.entity.isEnabled = visible
             if visible {
@@ -484,6 +503,27 @@ final class NavigationGuideRenderer {
         let yaw: Float = asset == .turnLeft ? .pi / 4 : (asset == .turnRight ? -.pi / 4 : 0)
         root.orientation = simd_quatf(angle: yaw, axis: [0, 1, 0])
         return root
+    }
+
+    /// Amber chevron at an irregular step (S1): base and glow colour of every part.
+    private static func tintCaution(_ model: Entity) {
+        let amber = UIColor(red: 1.0, green: 0.62, blue: 0.0, alpha: 1)
+        for part in WayfindingModels.modelEntities(in: model) {
+            guard var component = part.model else { continue }
+            component.materials = component.materials.map { material in
+                if var pbr = material as? PhysicallyBasedMaterial {
+                    pbr.baseColor.tint = amber
+                    pbr.emissiveColor = .init(color: amber)
+                    return pbr
+                }
+                if var unlit = material as? UnlitMaterial {
+                    unlit.color.tint = amber
+                    return unlit
+                }
+                return material
+            }
+            part.model = component
+        }
     }
 
     private static func fallbackBeacon(color: UIColor) -> Entity {

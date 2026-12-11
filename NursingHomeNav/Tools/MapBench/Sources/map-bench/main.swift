@@ -32,6 +32,17 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
     var args = Array(CommandLine.arguments.dropFirst(2))
     var routeManifest: BuildingMapManifest?
     var routePlanes: [CapturedFloorPlane] = []
+    // `--replay <navlog.json>`: feeds the run log's trace to the S2 step counter of each staircase on the route
+    // (head height as logged, or foot height + 1.5 m in logs from before it was recorded) and prints how the count
+    // moves; then the log's prompt timeline (speech and HUD changes), if it has one.
+    var replayTrace: [[String: Any]] = []
+    var replayPrompts: [[String: Any]] = []
+    if let i = args.firstIndex(of: "--replay"), i + 1 < args.count {
+        let log = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[i + 1]))) as! [String: Any]
+        replayTrace = log["trace"] as? [[String: Any]] ?? []
+        replayPrompts = log["prompts"] as? [[String: Any]] ?? []
+        args.removeSubrange(i...(i + 1))
+    }
     if let i = args.firstIndex(of: "--manifest"), i + 1 < args.count {
         let manifestURL = URL(fileURLWithPath: args[i + 1])
         routeManifest = try BuildingMapStore.decodeManifest(Data(contentsOf: manifestURL))
@@ -50,7 +61,7 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
         vertices: vertices, polygonIndices: polygons, floorElevations: floors,
         trajectory: routeManifest?.walkedTrajectory.map(\.positionInMap) ?? []
     )
-    let floorY = floors.first ?? 0
+    let floorY = floors.min() ?? 0
     let points = args.dropFirst(2).map { s -> SIMD3<Float> in
         let c = s.split(separator: ",").compactMap { Float($0) }
         return c.count >= 3 ? SIMD3(c[0], c[1], c[2]) : SIMD3(c[0], floorY, c[1])
@@ -58,7 +69,7 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
     let finder = NavMeshPathfinder(region: region, connections: routeManifest?.floorConnections ?? [])
     print("main islands \(region.mainIslandIDs), floor connections \(routeManifest?.floorConnections?.count ?? 0) (bridging \(finder.bridgeCount))")
     var routes: [[String: Any]] = []
-    for goal in points.dropFirst() {
+    for (routeIndex, goal) in points.dropFirst().enumerated() {
         let start = points[0]
         let t0 = Date()
         let planned = finder.findRoute(from: start, to: goal)
@@ -89,7 +100,50 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
                 let on = stairPlan.chevrons.filter { stretch.contains($0.distanceFromStart) }
                 print(String(format: "   stairs %.1f…%.1f m: %d chevrons (%d on treads, %d landing / floor / fallback)", stretch.lowerBound, stretch.upperBound,
                              on.count, on.filter(\.onTread).count, on.filter { !$0.onTread }.count))
-                print("     " + on.map { String(format: "%@%.2f", $0.onTread ? ($0.kind == .filledTread ? "+" : "") : "*", $0.position.y) }.joined(separator: " "))
+                print("     " + on.map { String(format: "%@%@%.2f", $0.caution ? "!" : "", $0.onTread ? ($0.kind == .filledTread ? "+" : "") : "*", $0.position.y) }.joined(separator: " "))
+                if let profile = stairPlan.profiles.first(where: { $0.stretch == stretch }) {
+                    print(String(format: "   profile: %@, %d flights, median riser %@, width %@", profile.ascending ? "up" : "down", profile.flightCount,
+                                 profile.medianRiser.map { String(format: "%.3f", $0) } ?? "-", profile.width.map { String(format: "%.2f", $0) } ?? "-"))
+                    for f in 0..<profile.flightCount {
+                        let risers = profile.risers.filter { $0.flight == f }
+                        print("     flight \(f + 1): " + risers.map { r in
+                            (r.isMeasured ? String(format: "%.3f", r.height) : "?") + (r.irregular ? (r.isShort ? "(矮)" : "(高)") : "")
+                        }.joined(separator: " "))
+                    }
+                    print("     treads w×d: " + profile.treads.map { t in
+                        t.width.map { String(format: "%.2f×%.2f%@", $0, t.depth ?? 0, t.isComplete ? "" : "(部分)") } ?? "插值"
+                    }.joined(separator: " "))
+                    print("     caution: \(profile.cautionText ?? "无")")
+                    if !replayTrace.isEmpty {
+                        var counter = StairStepCounter(profile: profile)
+                        var last = ""
+                        for p in replayTrace {
+                            guard let y = (p["y"] as? NSNumber)?.floatValue, let along = (p["along"] as? NSNumber)?.floatValue,
+                                  let t = (p["t"] as? NSNumber)?.doubleValue else { continue }
+                            let headY = (p["headY"] as? NSNumber)?.floatValue ?? y + 1.5
+                            let (status, speech) = counter.update(headY: headY, distanceAlongRoute: along)
+                            let line = "\(counter.stepsTaken) \(status?.text ?? "-")" + (speech.map { " 🔊\($0)" } ?? "")
+                            if line != last {
+                                print(String(format: "     replay t=%5.1f along=%5.1f y=%5.2f steps=%@", t, along, y, line))
+                                last = line
+                            }
+                        }
+                        print(String(format: "     replay eye height %.2f", counter.eyeHeight))
+                    }
+                    print("     shape: \(profile.shapeText); landings " + profile.landingRanges.indices.map { i in
+                        String(format: "%.1f…%.1f %@ → %@", profile.landingRanges[i].lowerBound, profile.landingRanges[i].upperBound,
+                               profile.landingTurns[i]?.rawValue ?? "straight", profile.nextFlightText(afterLanding: i) ?? "-")
+                    }.joined(separator: "; "))
+                }
+            }
+            if !replayPrompts.isEmpty, routeIndex == 0 {
+                print("   prompts (🔊 speech, ✂ cut off the previous one, ▢ HUD):")
+                for p in replayPrompts {
+                    let t = (p["t"] as? NSNumber)?.doubleValue ?? 0
+                    let along = (p["along"] as? NSNumber)?.floatValue
+                    let kind = p["kind"] as? String == "speech" ? ((p["interruptedPrevious"] as? Bool) == true ? "🔊✂" : "🔊") : "▢"
+                    print(String(format: "     t=%6.1f along=%@ %@ %@", t, along.map { String(format: "%5.1f", $0) } ?? "    -", kind, p["text"] as? String ?? ""))
+                }
             }
             print("   turns: " + maneuvers.map { String(format: "%@%@@%.1f(y %.2f)", $0.onLanding ? "landing:" : "", $0.kind.rawValue, $0.distanceFromStart, $0.position.y) }.joined(separator: " "))
             print("   markers: " + markers.map { m -> String in
@@ -303,6 +357,20 @@ let trajNoScan = trajectory.filter { $0.isOnStairs != true && !hasScannedFloorNe
 let trajOnStairs = trajectory.filter { $0.isOnStairs == true }.count
 let trajByFloor = Dictionary(grouping: trajectory.filter { $0.isOnStairs != true }, by: \.floorID).mapValues(\.count)
 let anchorsByFloor = Dictionary(grouping: manifest.anchorNodes, by: \.floorID).mapValues(\.count)
+// R2: the scan-time floor estimate replayed with the final planes, heights only (old rule) vs real shapes,
+// against the head height minus the eye height on the stairs.
+let replayEye = FloorTopology.eyeHeight(of: trajectory, floors: manifest.floors)
+var scanFloorOff: [String: Int] = ["heightOnly": 0, "shape": 0, "stairsPoints": 0, "underfoot": 0]
+for p in trajectory where p.isOnStairs == true {
+    guard let head = p.headYInMap else { continue }
+    scanFloorOff["stairsPoints", default: 0] += 1
+    let truth = head - replayEye
+    let old = ScanFloorEstimator.floorY(headY: head, planes: loaded.planes)
+    let new = ScanFloorEstimator.floorY(headY: head, xz: SIMD2(p.positionInMap.x, p.positionInMap.z), planes: loaded.planes)
+    if abs(old.floorY - truth) > 0.2 { scanFloorOff["heightOnly", default: 0] += 1 }
+    if abs(new.floorY - truth) > 0.2 { scanFloorOff["shape", default: 0] += 1 }
+    if new.underfoot { scanFloorOff["underfoot", default: 0] += 1 }
+}
 let poisByFloor = Dictionary(grouping: manifest.pois, by: \.floorID).mapValues(\.count)
 func turnText(_ d: Float) -> String {
     abs(d) < 30 ? "直行" : abs(d) > 150 ? (d > 0 ? "右后转" : "左后转") : (d > 0 ? "右转" : "左转")
@@ -341,6 +409,8 @@ let metrics: [String: Any] = [
         "planesJsonKB": ((try? FileManager.default.attributesOfItem(atPath: mapDir.appendingPathComponent("planes.json").path)[.size] as? Int) ?? 0) / 1024
     ] as [String: Any],
     "trajectoryPoints": trajectory.count,
+    // Stairs points whose replayed scan floor estimate is > 0.2 m off (R2).
+    "scanFloorOffOnStairs": scanFloorOff,
     "cleanMs": Int(cleanMs),
     "floors": cleaned.floors.map { ["label": $0.label, "baseY": $0.baseElevationY, "area": $0.estimatedArea] },
     "rejectedFloorClusters": cleaned.rejectedFloorClusters,
@@ -372,6 +442,7 @@ let metrics: [String: Any] = [
     "visualLayerTriangles": layerStats,
     "visualFloorSteepTriangles": steepFloorTris,
     "walkableSamples": cleaned.walkableSamples.count,
+    "walkableSamplesByFloor": Dictionary(grouping: cleaned.walkableSamples, by: { "\($0.floorID)" }).mapValues(\.count),
     "walkableSamplesOutsideFootprint": samplesOutside,
     "walkableSampleYRange": [sampleYs.min() ?? 0, sampleYs.max() ?? 0],
     "trajectoryPointsWithoutScannedFloorWithin0.5m": trajNoScan,

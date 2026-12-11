@@ -1702,6 +1702,35 @@ struct NavigationRunLogTests {
         )
     }
 
+    @Test("Prompts: speech with cut-off / muted flags, HUD changes only, head height in the trace; old logs still read")
+    func prompts() throws {
+        var r = Self.recorder()
+        r.recordPhase(t: 0, phase: "inspectingRealScale")
+        r.recordSpeech(t: 0.1, text: "开始导航", along: 0, interruptedPrevious: false)
+        r.recordHUD(t: 0.2, text: "直行 10 米", along: 0.1)
+        r.recordHUD(t: 0.3, text: "直行 10 米", along: 0.2)   // unchanged: not kept
+        r.recordHUD(t: 1.4, text: "这一段还有五级", along: 1.2)
+        r.recordSpeech(t: 1.5, text: "到平台后右转，下一段十二级", along: 1.3, interruptedPrevious: true)
+        r.recordSpeech(t: 1.6, text: "最后一级", along: 1.4, interruptedPrevious: false, muted: true)
+        r.recordSample(t: 2, position: SIMD3(0, 0.3, -1), lateral: 0.1, along: 1, headY: 1.85)
+        let log = r.log
+        #expect(log.phaseEvents?.first?.phase == "inspectingRealScale")
+        let prompts = try #require(log.prompts)
+        #expect(prompts.map(\.kind) == [.speech, .hud, .hud, .speech, .speech])
+        #expect(prompts.map(\.text) == ["开始导航", "直行 10 米", "这一段还有五级", "到平台后右转，下一段十二级", "最后一级"])
+        #expect(prompts[3].interruptedPrevious == true && prompts[0].interruptedPrevious == nil)
+        #expect(prompts[4].muted == true && prompts[3].muted == nil)
+        #expect(log.trace.last?.headY == 1.85)
+        let decoded = try JSONDecoder().decode(NavigationRunLog.self, from: JSONEncoder().encode(log))
+        #expect(decoded == log)
+        // A log written before prompts / head height existed still decodes.
+        var old = try JSONSerialization.jsonObject(with: JSONEncoder().encode(log)) as! [String: Any]
+        old["prompts"] = nil
+        old["trace"] = (old["trace"] as! [[String: Any]]).map { var p = $0; p["headY"] = nil; return p }
+        let legacy = try JSONDecoder().decode(NavigationRunLog.self, from: JSONSerialization.data(withJSONObject: old))
+        #expect(legacy.prompts == nil && legacy.trace.last?.headY == nil)
+    }
+
     @Test("Accumulates distance, off-route time, tracking gaps, reroutes and arrival")
     func accumulates() {
         var r = Self.recorder()
@@ -1724,7 +1753,7 @@ struct NavigationRunLogTests {
         #expect(log.trackingGaps.count == 1 && abs(log.trackingGaps[0].duration - 1.0) < 1e-6)
         #expect(log.reroutes.count == 1)
         #expect(log.maxLateral == 1.5)
-        #expect(log.trace.count >= 5) // every 0.5 s
+        #expect(log.trace.count >= 5) // every 0.25 s
         #expect(log.outcome == .arrived) // arrival was detected before the user ended it
         #expect(log.durationSeconds == 10)
     }
@@ -1958,6 +1987,66 @@ struct ScanFloorEstimatorTests {
     }
 }
 
+@Suite("Scan floor estimator with real plane shapes (R2)")
+struct ScanFloorEstimatorShapeTests {
+    /// Axis-aligned rectangle [x0, x1] × [z0, z1] at height y, with its real shape stored.
+    private static func rect(_ y: Float, _ x0: Float, _ x1: Float, _ z0: Float, _ z1: Float, stairs: Bool = false) -> CapturedFloorPlane {
+        let xz: [SIMD2<Float>] = [SIMD2(x0, z0), SIMD2(x1, z0), SIMD2(x1, z1), SIMD2(x0, z1)]
+        let shape = CapturedFloorPlane.shape(xz: xz, indices: [0, 1, 2, 0, 2, 3])!
+        return CapturedFloorPlane(
+            id: UUID(), worldCorners: xz.map { SIMD3($0.x, y, $0.y) }, elevationY: y,
+            width: x1 - x0, depth: z1 - z0, isStairs: stairs,
+            meshXZ: shape.meshXZ, meshIndices: shape.meshIndices, meshArea: shape.meshArea
+        )
+    }
+
+    @Test("Containment follows the real shape, not the bounding rectangle")
+    func lShapeNotch() throws {
+        // L-shaped floor: wings along x and z, the 8 × 8 m notch between them is not floor.
+        let xz: [SIMD2<Float>] = [SIMD2(0, 0), SIMD2(10, 0), SIMD2(10, 2), SIMD2(2, 2), SIMD2(2, 10), SIMD2(0, 10)]
+        let shape = try #require(CapturedFloorPlane.shape(xz: xz, indices: [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5]))
+        let floor = CapturedFloorPlane(
+            id: UUID(), worldCorners: [SIMD3(0, 0, 0), SIMD3(10, 0, 0), SIMD3(10, 0, 10), SIMD3(0, 0, 10)],
+            elevationY: 0, width: 10, depth: 10, meshXZ: shape.meshXZ, meshIndices: shape.meshIndices, meshArea: shape.meshArea
+        )
+        #expect(floor.containsXZ(SIMD2(5, 1)) == true && floor.containsXZ(SIMD2(1, 8)) == true)
+        #expect(floor.containsXZ(SIMD2(6, 6)) == false)   // in the notch
+        #expect(floor.containsXZ(SIMD2(12, 1)) == false)
+        #expect(Self.rect(0, 0, 1, 0, 1).containsXZ(SIMD2(0.5, 0.5)) == true)
+        #expect(CapturedFloorPlane(id: UUID(), worldCorners: [], elevationY: 0, width: 1, depth: 1).containsXZ(.zero) == nil)
+        // On the floor: that plane. Over the notch (no plane under the head): eye height below the head.
+        let on = ScanFloorEstimator.floorY(headY: 1.6, xz: SIMD2(5, 1), planes: [floor])
+        #expect(on.underfoot && on.floorY == 0)
+        let off = ScanFloorEstimator.floorY(headY: 1.6, xz: SIMD2(6, 6), planes: [floor])
+        #expect(!off.fromPlanes && abs(off.floorY - (1.6 - 1.55)) < 1e-5)
+    }
+
+    @Test("Stairs: a landing next to the flight is not taken; the tread under the head is")
+    func stairsLanding() {
+        let floor = Self.rect(0, -10, 0, 0, 4)
+        let landing = Self.rect(1.4, 4, 6, 0, 2)                // ahead of the flight, 1.4 m up
+        let tread = Self.rect(0.6, 2, 2.3, 0, 1.8, stairs: true) // a tread of the flight under the head
+        let planes = [floor, landing, tread]
+        // On the tread, head at 0.6 + 1.5: the landing (0.7 m below the head) is in the height window but beside.
+        let onTread = ScanFloorEstimator.floorY(headY: 2.1, xz: SIMD2(2.15, 1), planes: planes)
+        #expect(onTread.underfoot && onTread.floorY == 0.6)
+        // The old height-only rule takes the landing... (head 2.9: landing 1.5 below, floor 2.9 below)
+        #expect(ScanFloorEstimator.floorY(headY: 2.9, planes: planes).floorY == 1.4)
+        // ...the shape test does not: between treads, eye height below the head.
+        let between = ScanFloorEstimator.floorY(headY: 2.9, xz: SIMD2(3, 1), planes: planes)
+        #expect(!between.fromPlanes && abs(between.floorY - (2.9 - 1.55)) < 1e-5)
+        // On the landing: the landing.
+        #expect(ScanFloorEstimator.floorY(headY: 2.95, xz: SIMD2(5, 1), planes: planes).floorY == 1.4)
+    }
+
+    @Test("Two planes under the head: the one nearest the expected foot height")
+    func nearestToFoot() {
+        let planes = [Self.rect(0, 0, 4, 0, 4), Self.rect(0.7, 0, 4, 0, 4, stairs: true)]
+        #expect(ScanFloorEstimator.floorY(headY: 2.2, xz: SIMD2(1, 1), planes: planes).floorY == 0.7)
+        #expect(ScanFloorEstimator.floorY(headY: 1.6, xz: SIMD2(1, 1), planes: planes).floorY == 0)
+    }
+}
+
 @Suite("Floor plane real shape")
 struct FloorPlaneShapeTests {
     /// L-shaped floor 10 m × 10 m with a 8 × 8 m notch (real area 36 m², bounding rectangle 100 m²).
@@ -2153,6 +2242,156 @@ struct StairGuidePlannerTests {
                                        elevationY: 0, width: 10, depth: 10, meshXZ: shape.meshXZ, meshIndices: shape.meshIndices, meshArea: shape.meshArea)
         #expect(plane.containsXZ(SIMD2(1, 9)) && plane.containsXZ(SIMD2(9, 1)))
         #expect(!plane.containsXZ(SIMD2(6, 6)))
+    }
+}
+
+@Suite("Stair profile (S1 irregular steps)")
+struct StairProfileTests {
+    /// Floor at 0, flight 1 (9 treads, tread 5 not detected) to a landing, flight 2 (9 treads) to the upper floor.
+    /// Risers 0.16 m except as given: `firstRiser` from the floor to tread 1; `bump` raises one tread of flight 2.
+    static func scene(firstRiser: Float = 0.16, bump: (tread: Int, by: Float)? = nil) -> (route: ProcessedRoute, planes: [CapturedFloorPlane]) {
+        func rect(_ z0: Float, _ z1: Float, _ y: Float, stairs: Bool) -> CapturedFloorPlane {
+            CapturedFloorPlane(id: UUID(), worldCorners: [SIMD3(-0.6, y, z0), SIMD3(0.6, y, z0), SIMD3(0.6, y, z1), SIMD3(-0.6, y, z1)],
+                               elevationY: y, width: 1.2, depth: abs(z1 - z0), isStairs: stairs)
+        }
+        let base = firstRiser - 0.16
+        let landing = base + 1.6, top = landing + 1.6
+        var planes = [rect(1.5, -0.28, 0, stairs: false)]
+        for k in 1...9 where k != 5 {
+            planes.append(rect(-Float(k) * 0.28, -Float(k + 1) * 0.28, base + Float(k) * 0.16, stairs: true))
+        }
+        planes.append(rect(-2.8, -4.3, landing, stairs: false))
+        for k in 1...9 {
+            let y = landing + Float(k) * 0.16 + (bump?.tread == k ? bump!.by : 0)
+            planes.append(rect(-4.3 - Float(k) * 0.28, -4.3 - Float(k + 1) * 0.28, y, stairs: true))
+        }
+        planes.append(rect(-7.1, -8.5, top, stairs: false))
+        let points: [SIMD3<Float>] = [SIMD3(0, 0, 1.5), SIMD3(0, 0, 0), SIMD3(0, landing, -2.8), SIMD3(0, landing, -4.3),
+                                      SIMD3(0, top, -7.1), SIMD3(0, top, -8.5)]
+        return (PathPostProcessor().process(rawPoints: points), planes)
+    }
+
+    @Test("Uniform stairs: steps counted per flight, nothing irregular, no caution")
+    func uniform() throws {
+        let (route, planes) = Self.scene()
+        let plan = StairGuidePlanner().plan(route: route, planes: planes)
+        let profile = try #require(plan.profiles.first)
+        #expect(profile.ascending && profile.flightCount == 2)
+        // Flight: floor → 9 treads → landing = 10 steps; the steps next to the missed tread are not measured.
+        #expect(profile.risers.filter { $0.flight == 0 }.count == 10 && profile.risers.filter { $0.flight == 1 }.count == 10)
+        #expect(profile.risers.filter { !$0.isMeasured }.count == 2)
+        #expect(abs((profile.medianRiser ?? 0) - 0.16) < 0.005)
+        #expect(abs((profile.width ?? 0) - 1.2) < 0.01)
+        #expect(profile.irregularRisers.isEmpty && profile.cautionText == nil)
+        #expect(!plan.chevrons.contains { $0.caution })
+    }
+
+    @Test("A short first step is flagged: caution text, its tread marked; no reminder right at the foot")
+    func shortFirstStep() throws {
+        let (route, planes) = Self.scene(firstRiser: 0.10)
+        let plan = StairGuidePlanner().plan(route: route, planes: planes)
+        let profile = try #require(plan.profiles.first)
+        let irregular = profile.irregularRisers
+        #expect(irregular.count == 1, "\(profile.risers.map(\.height))")
+        #expect(irregular.first.map { $0.flight == 0 && $0.step == 1 && $0.isShort } == true)
+        #expect(profile.cautionText == "注意，第一段的第一级台阶比较矮")
+        let marked = plan.chevrons.filter(\.caution)
+        #expect(marked.count == 1 && abs((marked.first?.position.y ?? 0) - 0.10) < 0.01)
+        #expect(StairCautionTracker(plan: plan).reminders.isEmpty)
+    }
+
+    @Test("A raised tread mid-flight: one step too high, the next too low; reminded once (merged) just before them")
+    func raisedTread() throws {
+        let (route, planes) = Self.scene(bump: (tread: 5, by: 0.05))
+        let plan = StairGuidePlanner().plan(route: route, planes: planes)
+        let profile = try #require(plan.profiles.first)
+        let irregular = profile.irregularRisers
+        #expect(irregular.map(\.step) == [5, 6] && irregular.map(\.isShort) == [false, true], "\(profile.risers.map(\.height))")
+        #expect(profile.cautionText == "注意，第二段的第五级台阶比较高，第二段的第六级台阶比较矮")
+        var tracker = StairCautionTracker(plan: plan)
+        #expect(tracker.reminders.count == 1)
+        let edge = try #require(tracker.reminders.first).edge
+        #expect(tracker.update(distanceAlongRoute: edge - 1.5).isEmpty)
+        #expect(tracker.update(distanceAlongRoute: edge - 0.5) == ["注意，接下来几级台阶高低不一样，请看清脚下"])
+        #expect(tracker.update(distanceAlongRoute: edge - 0.4).isEmpty)
+    }
+
+    @Test("S4: straight stairs with one landing; the shape sentence and the next flight's steps")
+    func shapeStraight() throws {
+        let (route, planes) = Self.scene()
+        let plan = StairGuidePlanner().plan(route: route, planes: planes)
+        let profile = try #require(plan.profiles.first)
+        #expect(profile.flightSteps == [10, 10] && profile.totalSteps == 20)
+        #expect(profile.landingRanges.count == 1 && profile.landingTurns == [nil])
+        #expect(profile.shapeText == "一共二十级，中间一个平台，平台上直走")
+        let landing = try #require(profile.landingRanges.first)
+        #expect(profile.landingIndex(atOrAfter: landing.lowerBound - 1.5) == 0)
+        #expect(profile.nextFlightText(afterLanding: 0) == "最后一段十级")
+        #expect(profile.nextFlightText(afterLanding: 1) == nil)
+    }
+
+    @Test("S4: the wording for turns on landings")
+    func shapeTurns() throws {
+        let (route, planes) = Self.scene()
+        var profile = try #require(StairGuidePlanner().plan(route: route, planes: planes).profiles.first)
+        profile.landingTurns = [.turnRight]
+        #expect(profile.shapeText == "一共二十级，中间一个平台，要右转")
+        profile.landingTurns = [.uTurn]
+        #expect(profile.shapeText == "一共二十级，中间一个平台，要转身")
+        // Three flights (two landings): same turn on both, or different ones.
+        let risers = profile.risers + profile.risers.filter { $0.flight == 1 }.map {
+            StairProfile.Riser(flight: 2, step: $0.step, stepsInFlight: $0.stepsInFlight, treadDistance: $0.treadDistance + 10,
+                               height: $0.height, isMeasured: $0.isMeasured)
+        }
+        var three = StairProfile(stretch: profile.stretch, ascending: true, treads: profile.treads, risers: risers,
+                                 medianRiser: profile.medianRiser, width: profile.width)
+        three.landingTurns = [.turnRight, .turnRight]
+        #expect(three.shapeText == "一共三十级，两个平台，都要右转")
+        three.landingTurns = [.turnRight, .turnLeft]
+        #expect(three.shapeText == "一共三十级，两个平台，第一个右转，第二个左转")
+        #expect(three.nextFlightText(afterLanding: 0) == "下一段十级" && three.nextFlightText(afterLanding: 1) == "最后一段十级")
+    }
+
+    @Test("S2: steps counted from head height (eye height calibrated at the foot), steady under head bob")
+    func stepCounterUp() throws {
+        let (route, planes) = Self.scene()
+        let profile = try #require(StairGuidePlanner().plan(route: route, planes: planes).profiles.first)
+        #expect(profile.levels.count == 21 && profile.startsOnSurface)
+        var counter = StairStepCounter(profile: profile, eyeHeight: 1.5)
+        let foot = (profile.treads.first?.distanceFromStart ?? 0) - 1
+        for i in 0..<10 { _ = counter.update(headY: 1.62 + (i % 2 == 0 ? 0.02 : -0.02), distanceAlongRoute: foot) }
+        #expect(abs(counter.eyeHeight - 1.62) < 0.03)
+        var texts: [Int: String] = [:]
+        var speech: [String] = []
+        for k in 0...20 {
+            for bob: Float in [0.04, -0.04, 0.03, -0.03] {   // head bob around the step's height
+                let (status, said) = counter.update(headY: profile.levels[k] + 1.62 + bob, distanceAlongRoute: foot + 1 + Float(k) * 0.3)
+                #expect(counter.stepsTaken == k, "step \(k) bob \(bob): \(counter.stepsTaken)")
+                if let status { texts[k] = status.text }
+                if let said { speech.append(said) }
+            }
+        }
+        #expect(texts[1] == "这一段还有九级" && texts[9] == "最后一级" && texts[10] == nil && texts[11] == "这一段还有九级")
+        #expect(texts[18] == "这一段还有两级" && texts[0] == nil && texts[20] == nil)
+        #expect(speech == ["还有三级", "最后一级"])   // only on the last flight
+    }
+
+    @Test("S2: going down counts the same way")
+    func stepCounterDown() throws {
+        let (up, planes) = Self.scene()
+        let route = PathPostProcessor().process(rawPoints: up.rawPoints.reversed())
+        let profile = try #require(StairGuidePlanner().plan(route: route, planes: planes).profiles.first)
+        #expect(!profile.ascending && profile.levels.first.map { $0 > 3 } == true)
+        var counter = StairStepCounter(profile: profile, eyeHeight: 1.55)
+        for k in 0...20 {
+            _ = counter.update(headY: profile.levels[k] + 1.55 + 0.02, distanceAlongRoute: 100)
+            #expect(counter.stepsTaken == k)
+        }
+    }
+
+    @Test("Step names in Chinese")
+    func names() {
+        #expect(StairProfile.chinese(3) == "三" && StairProfile.chinese(12) == "十二" && StairProfile.chinese(20) == "二十" && StairProfile.chinese(25) == "二十五")
     }
 }
 

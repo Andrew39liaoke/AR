@@ -172,11 +172,14 @@ final class BuildingMapRecorder {
         }
     }
 
-    /// Estimates the user's current floor position in Map Space from their live world head pose: floor planes
-    /// at eye height below the head (so other storeys are ignored), else 1.55 m below the head (stairs).
+    /// Estimates the user's current floor position in Map Space from their live world head pose: the floor plane
+    /// whose real shape lies under the head at eye height (other storeys and nearby landings are ignored), else
+    /// 1.55 m below the head (stairs).
     func estimateFloorPositionInMap(from headPoseInWorld: simd_float4x4) -> SIMD3<Float> {
         let headInMap = worldToMapPosition(headPoseInWorld.translation)
-        let floorY = ScanFloorEstimator.floorY(headY: headInMap.y, planes: floorPlanes.values).floorY
+        let floorY = ScanFloorEstimator.floorY(
+            headY: headInMap.y, xz: SIMD2(headInMap.x, headInMap.z), planes: floorPlanes.values
+        ).floorY
         return SIMD3(headInMap.x, floorY, headInMap.z)
     }
 

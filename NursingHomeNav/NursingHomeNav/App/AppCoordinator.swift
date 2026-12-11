@@ -212,6 +212,15 @@ final class AppCoordinator {
     private var isDroppingAnchor = false
     private var isStartingResumeScan = false
     private var navigationSession: NavigationSession?
+    /// Stairs guidance of the current route, and the irregular-step reminders on it (S1).
+    private var activeStairPlan: StairGuidePlanner.Plan?
+    private var stairCautions = StairCautionTracker(plan: nil)
+    /// S2: one step counter per staircase of the route.
+    private var stairCounters: [StairStepCounter] = []
+    /// Distance along the route at the last navigation update (for the run log's prompt events).
+    private var lastRouteAlong: Float?
+    /// A stairs caution kept on the HUD for a few seconds after it was said.
+    private var stairCautionHUD: (text: String, until: TimeInterval)?
     private var lastUserFloorPosition: SIMD3<Float>?
 
     // Navigation test logs (Documents/NavLogs)
@@ -231,6 +240,11 @@ final class AppCoordinator {
         workspaceRenderer.realScaleRoot.addChild(guideRenderer.root)
         workspaceRenderer.realScaleRoot.addChild(companion.root)
         companion.speak = { [weak self] text in self?.voice.speak(text) }
+        voice.onSpeak = { [weak self] text, interrupted, muted in
+            guard let self, self.runRecorder != nil else { return }
+            self.runRecorder?.recordSpeech(t: ProcessInfo.processInfo.systemUptime - self.runStartUptime, text: text,
+                                           along: self.lastRouteAlong, interruptedPrevious: interrupted, muted: muted)
+        }
         wireSensingCallbacks()
         refreshSavedMaps()
     }
@@ -972,7 +986,7 @@ final class AppCoordinator {
             now: ProcessInfo.processInfo.systemUptime
         )
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler(),
-                           stairPlan: stairGuidePlan(for: route))
+                           stairPlan: prepareStairGuidance(for: route))
         companion.start(
             route: route,
             maneuvers: maneuvers,
@@ -1001,6 +1015,8 @@ final class AppCoordinator {
                 relocalizeSeconds: relocalize.seconds,
                 reusedAlignment: relocalize.reused
             )
+            runRecorder?.recordPhase(t: 0, phase: "\(phase)")
+            lastRouteAlong = 0
             saveRunLog()
         }
         navigationRemainingMeters = route.totalLength
@@ -1047,8 +1063,26 @@ final class AppCoordinator {
         let now = ProcessInfo.processInfo.systemUptime
         let update = session.update(userFloorPosition: feet, userForward: SIMD3(forward4.x, forward4.y, forward4.z), now: now)
         navigationSession = session
-        runRecorder?.recordSample(t: now - runStartUptime, position: feet, lateral: update.lateralDistanceFromRoute, along: update.distanceAlongRoute)
-        navigationInstruction = update.instruction
+        runRecorder?.recordSample(t: now - runStartUptime, position: feet, lateral: update.lateralDistanceFromRoute,
+                                  along: update.distanceAlongRoute, headY: headInMap.y)
+        lastRouteAlong = update.distanceAlongRoute
+        // S2: which step of the staircase the user is on.
+        var stairStatus: StairStepCounter.Status?
+        var stairSpeech: String?
+        if let i = stairCounters.firstIndex(where: {
+            ($0.profile.stretch.lowerBound - 3)...($0.profile.stretch.upperBound + 0.5) ~= update.distanceAlongRoute
+        }) {
+            (stairStatus, stairSpeech) = stairCounters[i].update(headY: headInMap.y, distanceAlongRoute: update.distanceAlongRoute)
+        }
+        guideRenderer.updateStairProgress(passedTreadDistance: stairStatus?.passedTreadDistance)
+        var instruction = update.instruction
+        if let stairStatus {
+            // On the stairs: the steps left, with the landing turn when it is near.
+            instruction = update.instruction.contains("平台") ? "\(stairStatus.text)，\(update.instruction)" : stairStatus.text
+        }
+        if let hud = stairCautionHUD, now >= hud.until { stairCautionHUD = nil }
+        navigationInstruction = stairCautionHUD?.text ?? instruction
+        runRecorder?.recordHUD(t: now - runStartUptime, text: navigationInstruction, along: update.distanceAlongRoute)
         navigationRemainingMeters = update.remainingDistance
         navigationFinalApproach = update.finalApproach
         guideRenderer.updateProgress(distanceAlongRoute: update.distanceAlongRoute, userPosition: headInMap, isApproaching: update.isApproaching)
@@ -1056,11 +1090,30 @@ final class AppCoordinator {
         companion.update(update, userFeet: feet, now: now)
 
         for announcement in update.announcements {
-            if companion.isActive {
-                companion.say(companion.phrase(for: announcement) ?? session.spokenText(for: announcement), now: now)
-            } else {
-                voice.speak(session.spokenText(for: announcement))
+            var text = companion.isActive ? (companion.phrase(for: announcement) ?? session.spokenText(for: announcement))
+                : session.spokenText(for: announcement)
+            let profile = activeStairPlan?.profile(atOrAfter: update.distanceAlongRoute)
+            if case .maneuver(let kind) = announcement, kind.isStairs, let profile {
+                // S4: the whole staircase in one sentence; S1: irregular steps, at the foot / top of the stairs.
+                text += "。" + profile.shapeText
+                if let caution = profile.cautionText { text += "。" + caution }
+                stairCautionHUD = (profile.cautionText ?? profile.shapeText, now + 6)
             }
+            if case .landingTurn = announcement, let profile,
+               let landing = profile.landingIndex(atOrAfter: update.distanceAlongRoute),
+               let next = profile.nextFlightText(afterLanding: landing) {
+                // S4: how many steps the next flight has.
+                text += "，" + next
+            }
+            if companion.isActive { companion.say(text, now: now) } else { voice.speak(text) }
+        }
+        if let stairSpeech {
+            if companion.isActive { companion.say(stairSpeech, now: now) } else { voice.speak(stairSpeech) }
+        }
+        // S1: and again just before an irregular step further up / down.
+        for caution in stairCautions.update(distanceAlongRoute: update.distanceAlongRoute) {
+            if companion.isActive { companion.say(caution, now: now) } else { voice.speak(caution) }
+            stairCautionHUD = (caution, now + 4)
         }
         if update.hasArrived {
             runRecorder?.recordArrival(t: now - runStartUptime, distanceToTarget: feet.horizontalDistance(to: session.route.destination ?? feet))
@@ -1094,7 +1147,7 @@ final class AppCoordinator {
         navigationSession?.replaceRoute(route, maneuvers: maneuvers, now: now)
         runRecorder?.recordReroute(t: now - runStartUptime, position: feet, newRouteLength: route.totalLength)
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler(),
-                           stairPlan: stairGuidePlan(for: route))
+                           stairPlan: prepareStairGuidance(for: route))
         if companion.isActive {
             companion.replaceRoute(route, maneuvers: maneuvers)
             companion.say("我们换条路走，跟我来")
@@ -1111,6 +1164,16 @@ final class AppCoordinator {
 
     /// Captured floor / stairs planes of the active map (tread heights for stairs guidance), read once per map.
     private var stairPlanesCache: (mapID: UUID, planes: [CapturedFloorPlane])?
+
+    /// Stairs guidance for a new route: chevrons for the renderer, and the irregular-step reminders (S1).
+    private func prepareStairGuidance(for route: ProcessedRoute) -> StairGuidePlanner.Plan? {
+        let plan = stairGuidePlan(for: route)
+        activeStairPlan = plan
+        stairCautions = StairCautionTracker(plan: plan)
+        stairCounters = plan?.profiles.map { StairStepCounter(profile: $0) } ?? []
+        stairCautionHUD = nil
+        return plan
+    }
 
     /// Stair chevrons for `route` (nil when the route has no staircase).
     private func stairGuidePlan(for route: ProcessedRoute) -> StairGuidePlanner.Plan? {

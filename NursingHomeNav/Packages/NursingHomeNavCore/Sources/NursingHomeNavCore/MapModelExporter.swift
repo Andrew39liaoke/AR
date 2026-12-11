@@ -162,7 +162,8 @@ public struct MapModelExporter: Sendable {
 
         // Center horizontally around origin so Quick Look / Reality Composer Pro frames the model nicely.
         let center = cleaned.boundsCenter
-        let floorY = cleaned.floors.first?.baseElevationY ?? cleaned.boundsMin.y
+        // The lowest storey sits on the origin (the first cluster is not necessarily the lowest).
+        let floorY = cleaned.floors.map(\.baseElevationY).min() ?? cleaned.boundsMin.y
         let offset = SIMD3<Float>(center.x, floorY, center.z)
 
         for layer in MapVisualLayer.allCases {

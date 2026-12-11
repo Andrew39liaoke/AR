@@ -28,6 +28,25 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
         public var y: Float? = nil
         /// Distance travelled along the route (m).
         public var along: Float? = nil
+        /// Head height (m, map space): what the stairs step counter (S2) works from.
+        public var headY: Float? = nil
+    }
+
+    /// What the user was told: a spoken prompt, or the HUD instruction changing.
+    public struct PromptEvent: Codable, Sendable, Equatable {
+        public enum Kind: String, Codable, Sendable {
+            case speech
+            case hud
+        }
+        public let t: Double
+        public let kind: Kind
+        public let text: String
+        /// Distance along the route when it was given (m).
+        public let along: Float?
+        /// Speech only: it cut off a prompt still being spoken.
+        public var interruptedPrevious: Bool? = nil
+        /// Speech only: voice prompts were switched off, so it was only shown (companion bubble).
+        public var muted: Bool? = nil
     }
 
     /// The app's phase changed during the walk (e.g. alignment dropped → relocalizing, no guidance shown).
@@ -83,6 +102,8 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
     public var trace: [TracePoint] = []
     /// Optional so logs written before it existed still decode.
     public var phaseEvents: [PhaseEvent]?
+    /// Spoken prompts and HUD instruction changes, in order.
+    public var prompts: [PromptEvent]?
 
     public var walkedDistance: Float = 0
     public var maxLateral: Float = 0
@@ -108,7 +129,7 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
 /// Accumulates a `NavigationRunLog` from the ~10 Hz navigation loop. Pure value type: time is passed in.
 public struct NavigationRunRecorder: Sendable {
     public private(set) var log: NavigationRunLog
-    public var traceInterval: Double = 0.5
+    public var traceInterval: Double = 0.25
     public var offRouteDistance: Float = 1.2
     /// Corrections on the same anchor larger than this are logged as alignment events.
     public var largeCorrection: Float = 0.15
@@ -117,6 +138,7 @@ public struct NavigationRunRecorder: Sendable {
     private var lastTraceTime: Double = -.greatestFiniteMagnitude
     private var lastPosition: SIMD3<Float>?
     private var trackingLostSince: Double?
+    private var lastHUDText: String?
 
     public init(
         mapID: UUID,
@@ -155,7 +177,22 @@ public struct NavigationRunRecorder: Sendable {
         log.phaseEvents = (log.phaseEvents ?? []) + [NavigationRunLog.PhaseEvent(t: Self.round(t), phase: phase, reason: reason)]
     }
 
-    public mutating func recordSample(t: Double, position: SIMD3<Float>, lateral: Float, along: Float? = nil) {
+    /// A prompt that was spoken (or would have been, with voice off).
+    public mutating func recordSpeech(t: Double, text: String, along: Float?, interruptedPrevious: Bool, muted: Bool = false) {
+        var event = NavigationRunLog.PromptEvent(t: Self.round(t), kind: .speech, text: text, along: along)
+        event.interruptedPrevious = interruptedPrevious ? true : nil
+        event.muted = muted ? true : nil
+        log.prompts = (log.prompts ?? []) + [event]
+    }
+
+    /// The HUD instruction; only changes are kept.
+    public mutating func recordHUD(t: Double, text: String, along: Float?) {
+        guard text != lastHUDText else { return }
+        lastHUDText = text
+        log.prompts = (log.prompts ?? []) + [NavigationRunLog.PromptEvent(t: Self.round(t), kind: .hud, text: text, along: along)]
+    }
+
+    public mutating func recordSample(t: Double, position: SIMD3<Float>, lateral: Float, along: Float? = nil, headY: Float? = nil) {
         endTrackingGap(t: t)
         if let previousTime = lastSampleTime, lateral > offRouteDistance {
             log.offRouteSeconds += max(0, min(1, t - previousTime))
@@ -170,7 +207,7 @@ public struct NavigationRunRecorder: Sendable {
         log.maxLateral = max(log.maxLateral, lateral)
         if t - lastTraceTime >= traceInterval {
             lastTraceTime = t
-            log.trace.append(.init(t: Self.round(t), x: position.x, z: position.z, lateral: lateral, y: position.y, along: along))
+            log.trace.append(.init(t: Self.round(t), x: position.x, z: position.z, lateral: lateral, y: position.y, along: along, headY: headY))
         }
     }
 
