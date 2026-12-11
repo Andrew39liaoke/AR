@@ -1,0 +1,10 @@
+# 导出的实验数据含生物特征，不提交（见 Docs/用户自动识别_设计.md 第 7.2 节）
+/Data/
+
+.DS_Store
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+.build/
+.swiftpm/
