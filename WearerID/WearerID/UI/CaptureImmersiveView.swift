@@ -29,6 +29,7 @@ struct CaptureImmersiveView: View {
         }
         .onDisappear {
             model.capture.stop()
+            model.captureSpaceClosed()
             model.immersiveSpaceState = .closed
         }
     }

@@ -18,13 +18,25 @@ struct CapturePanelView: View {
 
     private var header: some View {
         HStack {
-            Text(model.wearer?.person.name ?? "未标注")
+            Text(title)
                 .font(.title2.bold())
             Spacer()
             Text(model.posture == .standing ? "站着" : "坐着")
             Text(model.deviceMode == .owner ? "主人模式" : "访客模式")
         }
         .foregroundStyle(.secondary)
+    }
+
+    /// 识别时显示"识别"；标注采集时显示这次标注的人。
+    private var title: String {
+        let labelTarget: UUID?? = switch capture.phase {
+        case .ready, .stopped:
+            model.mode == .label ? .some(model.wearerID) : nil
+        default:
+            if case .label(let id) = model.activeIntent { .some(id) } else { nil }
+        }
+        guard let labelTarget else { return "识别" }
+        return labelTarget.map { "标注：" + model.name(of: $0) } ?? "未标注"
     }
 
     @ViewBuilder
@@ -34,15 +46,19 @@ struct CapturePanelView: View {
             ProgressView("正在启动手部追踪…")
 
         case .ready:
-            if model.lastSaved != nil {
-                Label("已保存。可以不摘设备再采一次。", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
+            if let confirmation = model.confirmation {
+                ConfirmationView(model: model, confirmation: confirmation)
+            } else {
+                if model.lastSaved != nil {
+                    Label("已保存。可以不摘设备再采一次。", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                }
+                Text("护工退开后，点「开始」。先站直测身高，再把双手举到胸前。")
+                    .multilineTextAlignment(.center)
+                Button(model.mode == .recognize ? "开始识别" : "开始采集") { model.beginCapture() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
             }
-            Text("护工退开后，点「开始」。先站直测身高，再把双手举到胸前。")
-                .multilineTextAlignment(.center)
-            Button("开始") { model.beginCapture() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
 
         case .preparing(let seconds):
             Text("请站直，看向前方")
@@ -74,14 +90,29 @@ struct CapturePanelView: View {
                 .monospacedDigit()
 
         case .finished:
-            if let output = capture.output {
-                CaptureResultCard(output: output)
-            }
-            HStack(spacing: 16) {
-                Button("保存") { model.saveCapture() }
-                    .buttonStyle(.borderedProminent)
-                Button("重来") { model.beginCapture() }
-                Button("放弃", role: .destructive) { capture.discardResult() }
+            if model.activeIntent == .recognize {
+                if let pending = model.pending {
+                    RecognitionCard(model: model, pending: pending)
+                } else {
+                    // 识别出错（错误信息在主窗口弹出）；仍然显示采集结果，方便判断是不是采集本身的问题
+                    if let output = capture.output { CaptureResultCard(output: output) }
+                    Label("没能完成识别", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    HStack(spacing: 16) {
+                        Button("重来") { model.retry() }
+                        Button("放弃", role: .destructive) { model.discardResult() }
+                    }
+                }
+            } else {
+                if let output = capture.output {
+                    CaptureResultCard(output: output)
+                }
+                HStack(spacing: 16) {
+                    Button("保存") { model.saveLabeledCapture() }
+                        .buttonStyle(.borderedProminent)
+                    Button("重来") { model.retry() }
+                    Button("放弃", role: .destructive) { model.discardResult() }
+                }
             }
 
         case .failed(let message):
@@ -90,7 +121,7 @@ struct CapturePanelView: View {
                 .multilineTextAlignment(.center)
             Button("重试") {
                 if capture.isRunning {
-                    model.beginCapture()
+                    model.retry()
                 } else {
                     Task { await capture.restart() }
                 }

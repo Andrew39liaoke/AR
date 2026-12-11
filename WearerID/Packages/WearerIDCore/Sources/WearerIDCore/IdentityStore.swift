@@ -108,6 +108,8 @@ public struct PersonSummary: Sendable, Equatable, Identifiable {
 public enum IdentityStoreError: Error, Equatable {
     case personNotFound(UUID)
     case sampleNotFound(UUID)
+    case attemptNotFound(UUID)
+    case cannotMergeIntoSelf
 }
 
 /// 本机存储：SQLite（用户、样本特征、识别记录）+ 每个样本一个原始帧 JSON 文件（设计文档第 7 节）。

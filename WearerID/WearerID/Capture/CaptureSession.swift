@@ -44,6 +44,9 @@ final class CaptureSession {
     /// 提示面板的位置：开始时放在佩戴者视线前方，之后不再跟着头动。
     private(set) var panelPlacement: (position: SIMD3<Float>, lookAt: SIMD3<Float>)?
 
+    /// 采完一次（`phase` 刚变成 `.finished`）时调用，识别模式用它自动开始匹配。
+    var onFinished: ((CaptureOutput) -> Void)?
+
     var showDebugSkeleton = true {
         didSet { debugSkeleton.root.isEnabled = showDebugSkeleton }
     }
@@ -189,9 +192,11 @@ final class CaptureSession {
                     configuration: configuration
                 ).rejections
             }
-            output = CaptureOutput(capture: capture, features: features, rejections: rejections,
-                                   status: handResult.status)
+            let finished = CaptureOutput(capture: capture, features: features, rejections: rejections,
+                                         status: handResult.status)
+            output = finished
             phase = .finished
+            onFinished?(finished)
         } catch {
             isRecordingHands = false
             if session != nil { phase = .ready }
