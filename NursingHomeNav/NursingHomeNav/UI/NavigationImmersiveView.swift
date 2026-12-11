@@ -26,13 +26,27 @@ struct NavigationImmersiveView: View {
             }
         }
         .gesture(
+            // Floor miniature while navigating: tap a storey's floor or a destination pin to pick the goal.
+            SpatialTapGesture()
+                .targetedToAnyEntity()
+                .onEnded { value in
+                    guard coordinator.floorMiniature.isPart(value.entity) else { return }
+                    let point = value.convert(value.location3D, from: .local, to: value.entity)
+                    coordinator.handleFloorMiniatureTap(on: value.entity, at: point)
+                }
+        )
+        .gesture(
             DragGesture()
-                .targetedToEntity(coordinator.workspaceRenderer.turntablePivot)
+                .targetedToAnyEntity()
                 .onChanged { value in
-                    guard coordinator.phase == .inspectingMiniature else { return }
                     let dx = Float(value.translation.width - lastDragTranslation.width)
                     let dy = Float(value.translation.height - lastDragTranslation.height)
                     lastDragTranslation = value.translation
+                    if coordinator.floorMiniature.isPart(value.entity) {
+                        coordinator.floorMiniature.rotate(deltaYaw: dx * 0.01)
+                        return
+                    }
+                    guard coordinator.phase == .inspectingMiniature, isTurntable(value.entity) else { return }
                     coordinator.rotateMiniature(deltaYaw: dx * 0.008, deltaPitch: dy * 0.006)
                 }
                 .onEnded { _ in
@@ -41,11 +55,15 @@ struct NavigationImmersiveView: View {
         )
         .gesture(
             MagnifyGesture()
-                .targetedToEntity(coordinator.workspaceRenderer.turntablePivot)
+                .targetedToAnyEntity()
                 .onChanged { value in
-                    guard coordinator.phase == .inspectingMiniature else { return }
                     let ratio = Float(value.magnification / max(0.01, lastMagnification))
                     lastMagnification = value.magnification
+                    if coordinator.floorMiniature.isPart(value.entity) {
+                        coordinator.floorMiniature.zoom(multiplier: ratio)
+                        return
+                    }
+                    guard coordinator.phase == .inspectingMiniature, isTurntable(value.entity) else { return }
                     coordinator.scaleMiniature(multiplier: ratio)
                 }
                 .onEnded { _ in
@@ -58,5 +76,15 @@ struct NavigationImmersiveView: View {
         .onDisappear {
             coordinator.onImmersiveSpaceClosed()
         }
+    }
+
+    /// The 3D sandbox turntable (mapping) or one of its parts.
+    private func isTurntable(_ entity: Entity) -> Bool {
+        var e: Entity? = entity
+        while let current = e {
+            if current === coordinator.workspaceRenderer.turntablePivot { return true }
+            e = current.parent
+        }
+        return false
     }
 }

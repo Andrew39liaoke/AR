@@ -130,6 +130,23 @@ final class AppCoordinator {
     private(set) var navigationHasArrived = false
     private(set) var isComputingRoute = false
     var isNavigating: Bool { navigationTargetID != nil && !navigationHasArrived }
+    /// The goal being walked to: a saved destination, or a spot picked on the floor miniature.
+    private var navigationDestination: NamedPOI?
+
+    // Stacked floor miniature (叠层小楼模型) while navigating; any walkable spot on it can be picked as the goal.
+    struct PickedDestination: Equatable {
+        let point: SIMD3<Float>
+        let name: String
+        /// Set when a destination pin was tapped.
+        let poiID: UUID?
+    }
+    let floorMiniature = FloorMiniatureRenderer()
+    private(set) var isFloorMiniatureShown = false
+    /// Hidden while the user is on the stairs (it would cover the steps).
+    private(set) var isFloorMiniatureHiddenOnStairs = false
+    private(set) var pickedDestination: PickedDestination?
+    private var navigationOnStairs = false
+    private var lastMiniatureUpdate: TimeInterval = 0
     var canStartNavigation: Bool { mode == .navigation && phase == .inspectingRealScale && isRealScaleAligned && navMeshRegion != nil }
 
     var isResumingExistingMap: Bool {
@@ -239,6 +256,7 @@ final class AppCoordinator {
     init() {
         workspaceRenderer.realScaleRoot.addChild(guideRenderer.root)
         workspaceRenderer.realScaleRoot.addChild(companion.root)
+        workspaceRenderer.workspaceRoot.addChild(floorMiniature.root)
         companion.speak = { [weak self] text in self?.voice.speak(text) }
         voice.onSpeak = { [weak self] text, interrupted, muted in
             guard let self, self.runRecorder != nil else { return }
@@ -321,6 +339,8 @@ final class AppCoordinator {
 
     func returnToLibrary() {
         stopNavigation(silently: true)
+        closeFloorMiniature()
+        floorMiniature.clear()
         stopBackgroundLoop()
         workspaceRenderer.clearAllMapVisuals()
         recorder.reset()
@@ -733,6 +753,8 @@ final class AppCoordinator {
     /// relocalizes against the saved anchors; once aligned the user picks a destination.
     func enterNavigation(mapID: UUID) async {
         stopNavigation(silently: true)
+        closeFloorMiniature()
+        floorMiniature.clear()   // another map: rebuilt on first use
         stopBackgroundLoop()
         workspaceRenderer.clearAllMapVisuals()
         mode = .navigation
@@ -935,11 +957,16 @@ final class AppCoordinator {
     }
 
     func startNavigation(to poiID: UUID) async {
+        guard let poi = currentPOIs.first(where: { $0.id == poiID }) else { return }
+        await startNavigation(to: poi)
+    }
+
+    /// Navigates to a saved destination or to a spot picked on the floor miniature (not in `currentPOIs`).
+    private func startNavigation(to poi: NamedPOI) async {
         guard canStartNavigation else {
             statusMessage = "请先切换到 1:1 实景并完成锚点对齐，再开始导航。"
             return
         }
-        guard let poi = currentPOIs.first(where: { $0.id == poiID }) else { return }
         guard !isComputingRoute else { return }
         guard let feet = currentUserFloorPosition() else {
             statusMessage = "暂时无法确定你脚下的可通行地面，请走到走廊或房间空地再试。"
@@ -958,6 +985,10 @@ final class AppCoordinator {
         navigationSession = nil
         navigationTargetID = poi.id
         navigationTargetName = poi.name
+        navigationDestination = poi
+        pickedDestination = nil
+        floorMiniature.setDestination(poi.navigationTarget)
+        floorMiniature.setRoute(nil)
         navigationHasArrived = false
         navigationInstruction = "正在规划路线…"
         navigationRemainingMeters = 0
@@ -987,6 +1018,7 @@ final class AppCoordinator {
         )
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler(),
                            stairPlan: prepareStairGuidance(for: route))
+        floorMiniature.setRoute(route.rawPoints)
         companion.start(
             route: route,
             maneuvers: maneuvers,
@@ -1029,6 +1061,104 @@ final class AppCoordinator {
         }
     }
 
+    // MARK: - Stacked floor miniature (叠层小楼模型)
+
+    /// Shows / hides the hand-held miniature of all storeys (built from the navigation mesh on first use).
+    func toggleFloorMiniature() async {
+        if isFloorMiniatureShown {
+            closeFloorMiniature()
+            return
+        }
+        guard mode == .navigation, let region = navMeshRegion, let manifest = activeManifest else {
+            statusMessage = "完成定位后才能查看楼层小模型。"
+            return
+        }
+        if floorMiniature.model == nil {
+            guard let model = StackedFloorModel(region: region, floors: manifest.floors) else {
+                statusMessage = "这张地图没有可以显示的楼层地面。"
+                return
+            }
+            await floorMiniature.install(model: model, connections: manifest.floorConnections ?? [], pois: currentPOIs)
+            floorMiniature.setRoute(navigationSession?.route.rawPoints)
+            floorMiniature.setDestination(pickedDestination?.point ?? navigationDestination?.navigationTarget)
+        }
+        floorMiniature.resetView()
+        if let pose = sensing.sampleDevicePose().pose {
+            floorMiniature.place(headPose: pose)
+            updateFloorMiniature(headPose: pose, force: true)
+        }
+        isFloorMiniatureShown = true
+        floorMiniature.setVisible(!isFloorMiniatureHiddenOnStairs)
+        statusMessage = "点小模型上有颜色的地面，或者目的地圆点，就能去那里；拖动可以转动，捏合可以缩放。"
+    }
+
+    func closeFloorMiniature() {
+        isFloorMiniatureShown = false
+        isFloorMiniatureHiddenOnStairs = false
+        pickedDestination = nil
+        floorMiniature.setVisible(false)
+        floorMiniature.setDestination(navigationDestination?.navigationTarget)
+    }
+
+    /// User position, walking direction and placement, ~5 Hz; hidden on the stairs so it never covers the steps.
+    private func updateFloorMiniature(headPose pose: simd_float4x4, force: Bool = false) {
+        guard isFloorMiniatureShown || force else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now - lastMiniatureUpdate >= 0.2 else { return }
+        lastMiniatureUpdate = now
+        if navigationOnStairs != isFloorMiniatureHiddenOnStairs {
+            isFloorMiniatureHiddenOnStairs = navigationOnStairs
+            floorMiniature.setVisible(isFloorMiniatureShown && !navigationOnStairs)
+            if !navigationOnStairs { floorMiniature.place(headPose: pose) }
+        }
+        guard !navigationOnStairs else { return }
+        let mapFromWorld = simd_inverse(currentWorldFromMap)
+        let head4 = mapFromWorld * SIMD4(pose.translation, 1)
+        let forward4 = mapFromWorld * SIMD4(-SIMD3(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z), 0)
+        let feet = userFeet(headInMap: SIMD3(head4.x, head4.y, head4.z)) ?? lastUserFloorPosition
+        floorMiniature.setUser(feet, forward: SIMD3(forward4.x, forward4.y, forward4.z))
+        floorMiniature.follow(headPose: pose)
+    }
+
+    /// A tap on the miniature: a destination pin, or any walkable spot of a storey's floor.
+    func handleFloorMiniatureTap(on entity: Entity, at point: SIMD3<Float>) {
+        guard isFloorMiniatureShown, let model = floorMiniature.model, let region = navMeshRegion else { return }
+        switch floorMiniature.hit(entity) {
+        case .poi(let id):
+            guard let poi = currentPOIs.first(where: { $0.id == id }) else { return }
+            pickedDestination = PickedDestination(point: poi.navigationTarget, name: poi.name, poiID: poi.id)
+        case .storey(let index):
+            let modelPoint = floorMiniature.modelPoint(point, in: entity)
+            guard let goal = model.destination(storey: index, model: modelPoint, region: region) else {
+                statusMessage = "这里不是能走到的地面，请点在有颜色的地面上。"
+                return
+            }
+            let name = StackedFloorModel.destinationName(for: goal, storeyLabel: model.storeys[index].label, pois: currentPOIs)
+            pickedDestination = PickedDestination(point: goal, name: name, poiID: nil)
+        case nil:
+            return
+        }
+        floorMiniature.setDestination(pickedDestination?.point)
+        if let picked = pickedDestination { statusMessage = "已选择“\(picked.name)”，点“开始导航”出发。" }
+    }
+
+    func confirmPickedDestination() async {
+        guard let picked = pickedDestination else { return }
+        if let id = picked.poiID {
+            await startNavigation(to: id)
+        } else {
+            let floorID = activeManifest.flatMap { manifest in
+                manifest.floors.min { abs($0.baseElevationY - picked.point.y) < abs($1.baseElevationY - picked.point.y) }?.id
+            } ?? 1
+            await startNavigation(to: NamedPOI(name: picked.name, category: .custom, floorID: floorID, positionInMap: picked.point))
+        }
+    }
+
+    func cancelPickedDestination() {
+        pickedDestination = nil
+        floorMiniature.setDestination(navigationDestination?.navigationTarget)
+    }
+
     /// Ends navigation (user tapped "结束导航" / "完成", or the map/mode changed).
     func stopNavigation(silently: Bool = false) {
         finishRunLog(outcome: silently ? .interrupted : .cancelled)
@@ -1036,6 +1166,10 @@ final class AppCoordinator {
         navigationSession = nil
         navigationTargetID = nil
         navigationTargetName = nil
+        navigationDestination = nil
+        navigationOnStairs = false
+        floorMiniature.setRoute(nil)
+        floorMiniature.setDestination(pickedDestination?.point)
         navigationInstruction = ""
         navigationRemainingMeters = 0
         navigationFinalApproach = nil
@@ -1066,6 +1200,9 @@ final class AppCoordinator {
         runRecorder?.recordSample(t: now - runStartUptime, position: feet, lateral: update.lateralDistanceFromRoute,
                                   along: update.distanceAlongRoute, headY: headInMap.y)
         lastRouteAlong = update.distanceAlongRoute
+        navigationOnStairs = activeStairPlan.map { plan in
+            plan.stretches.contains { ($0.lowerBound - 1)...($0.upperBound + 0.5) ~= update.distanceAlongRoute }
+        } ?? false
         // S2: which step of the staircase the user is on.
         var stairStatus: StairStepCounter.Status?
         var stairSpeech: String?
@@ -1132,8 +1269,7 @@ final class AppCoordinator {
     }
 
     private func reroute(from feet: SIMD3<Float>) async {
-        guard let targetID = navigationTargetID,
-              let poi = currentPOIs.first(where: { $0.id == targetID }) else { return }
+        guard let targetID = navigationTargetID, let poi = navigationDestination, poi.id == targetID else { return }
         isComputingRoute = true
         let raw = await navEngine.computePath(from: feet, to: poi.navigationTarget)
         isComputingRoute = false
@@ -1146,6 +1282,7 @@ final class AppCoordinator {
         let (route, maneuvers) = built
         navigationSession?.replaceRoute(route, maneuvers: maneuvers, now: now)
         runRecorder?.recordReroute(t: now - runStartUptime, position: feet, newRouteLength: route.totalLength)
+        floorMiniature.setRoute(route.rawPoints)
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler(),
                            stairPlan: prepareStairGuidance(for: route))
         if companion.isActive {
@@ -1537,6 +1674,7 @@ final class AppCoordinator {
                         self.rememberAlignment()
                         self.recordAlignmentSnapshot(reason: "tick")
                         self.updateNavigation(headPoseInWorld: pose)
+                        self.updateFloorMiniature(headPose: pose)
                     } else if self.phase == .relocalizingForRealScale || self.phase == .relocalizingForResumeScan {
                         self.tryRelocalizeRealScale(using: self.sensing.liveTrackedWorldAnchors)
                         self.updateRelocalizeHint()

@@ -2587,3 +2587,71 @@ private extension simd_float4x4 {
         columns.3 = SIMD4(t, 1)
     }
 }
+
+@Suite("Stacked floor miniature (2.4)")
+struct StackedFloorModelTests {
+    /// Two 6 × 6 m storeys 3.2 m apart (1 m grid); the 1st floor has a 2 × 4 m block (x 2–4, z 1–5) that is not
+    /// walkable; a stairs ramp polygon between them is not part of either slab.
+    private static func scene() -> (NavMeshWalkableRegion, [FloorCluster]) {
+        var vertices: [SIMD3<Float>] = []
+        var polys: [[Int]] = []
+        func grid(_ y: Float, hole: ((Float) -> Bool, (Float) -> Bool)?) {
+            for x in 0..<6 {
+                for z in 0..<6 {
+                    let cx = Float(x) + 0.5, cz = Float(z) + 0.5
+                    if let hole, hole.0(cx), hole.1(cz) { continue }
+                    let base = vertices.count
+                    vertices += [SIMD3(Float(x), y, Float(z)), SIMD3(Float(x), y, Float(z + 1)),
+                                 SIMD3(Float(x + 1), y, Float(z + 1)), SIMD3(Float(x + 1), y, Float(z))]
+                    polys.append([base, base + 1, base + 2, base + 3])
+                }
+            }
+        }
+        grid(0, hole: ({ $0 > 2 && $0 < 4 }, { $0 > 1 && $0 < 5 }))
+        grid(3.2, hole: nil)
+        let ramp = vertices.count
+        vertices += [SIMD3(6, 0, 0), SIMD3(6, 0, 1), SIMD3(9, 1.6, 1), SIMD3(9, 1.6, 0)]
+        polys.append([ramp, ramp + 1, ramp + 2, ramp + 3])
+        let walked = stride(from: Float(0.3), through: 5.7, by: 0.35).map { SIMD3<Float>($0, 0, 0.5) }
+            + stride(from: Float(0.3), through: 5.7, by: 0.35).map { SIMD3<Float>($0, 3.2, 3.0) }
+        let region = NavMeshWalkableRegion(vertices: vertices, polygonIndices: polys, floorElevations: [0, 3.2], trajectory: walked)
+        let floors = [
+            FloorCluster(id: 2, label: "2楼", baseElevationY: 3.2, minY: 3.1, maxY: 3.3, estimatedArea: 36),
+            FloorCluster(id: 1, label: "1楼", baseElevationY: 0, minY: -0.1, maxY: 0.1, estimatedArea: 28)
+        ]
+        return (region, floors)
+    }
+
+    @Test("Storeys stacked bottom-up with the gap, slabs from walkable floor only, fitted to the size")
+    func layout() throws {
+        let (region, floors) = Self.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors, size: 0.36, storeyGap: 0.1))
+        #expect(model.storeys.map(\.label) == ["1楼", "2楼"])
+        #expect(model.storeys.map(\.modelY) == [0, 0.1])
+        #expect(abs(model.storeys[0].area - 28) < 0.01 && abs(model.storeys[1].area - 36) < 0.01)   // ramp left out
+        #expect(abs(model.scale - 0.06) < 1e-5)                                                     // 6 m → 0.36 m
+        #expect(model.storeys[1].positions.allSatisfy { $0.y == 0.1 && abs($0.x) <= 0.18 + 1e-5 && abs($0.z) <= 0.18 + 1e-5 })
+        // Heights: on the slabs at the floors, halfway up the stairs halfway between the slabs.
+        #expect(model.modelHeight(0) == 0 && abs(model.modelHeight(3.2) - 0.1) < 1e-6 && abs(model.modelHeight(1.6) - 0.05) < 1e-6)
+        #expect(model.modelPoint(SIMD3(3, 3.2, 3)) == SIMD3(0, 0.1, 0))
+        let path = model.modelPath([SIMD3(0, 0, 0), SIMD3(0, 3.2, 0)], step: 0.32)
+        #expect(path.count == 11 && abs(path[5].y - 0.05) < 1e-6 && abs(path[10].y - 0.1) < 1e-6)
+    }
+
+    @Test("Tapped spots: walkable floor of that storey, nothing where the slab has a gap; names")
+    func picking() throws {
+        let (region, floors) = Self.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors))
+        // 2nd floor, model point over (3, ·, 3): walkable there.
+        let up = try #require(model.destination(storey: 1, model: model.modelPoint(SIMD3(3.3, 3.2, 2.7)), region: region))
+        #expect(abs(up.x - 3.3) < 1e-3 && abs(up.y - 3.2) < 1e-3 && abs(up.z - 2.7) < 1e-3)
+        // 1st floor at the same X, Z is inside the block (1 m from its edge along x): pulled to the nearest floor.
+        let down = try #require(model.destination(storey: 0, model: model.modelPoint(SIMD3(3, 0, 3)), region: region, maxDistance: 1.2))
+        #expect(abs(down.y) < 1e-4 && (down.x <= 2.01 || down.x >= 3.99))
+        #expect(model.destination(storey: 0, model: model.modelPoint(SIMD3(3, 0, 3)), region: region, maxDistance: 0.5) == nil)
+        #expect(model.storeyIndex(forMapY: 3.0) == 1 && model.storeyIndex(forMapY: 0.4) == 0)
+        let poi = NamedPOI(name: "活动室", category: .activityRoom, floorID: 2, positionInMap: SIMD3(4, 3.2, 3))
+        #expect(StackedFloorModel.destinationName(for: up, storeyLabel: "2楼", pois: [poi]) == "活动室附近")
+        #expect(StackedFloorModel.destinationName(for: down, storeyLabel: "1楼", pois: [poi]) == "1楼所选位置")
+    }
+}

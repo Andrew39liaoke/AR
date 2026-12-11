@@ -66,6 +66,11 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
         let c = s.split(separator: ",").compactMap { Float($0) }
         return c.count >= 3 ? SIMD3(c[0], c[1], c[2]) : SIMD3(c[0], floorY, c[1])
     }
+    if let floors = routeManifest?.floors, let model = StackedFloorModel(region: region, floors: floors) {
+        // 2.4: the stacked floor miniature built from this navigation mesh.
+        print(String(format: "miniature: scale %.4f (1 m → %.1f mm), ", model.scale, model.scale * 1000)
+              + model.storeys.map { String(format: "%@ %.0f m² y %.2f, %d tris", $0.label, $0.area, $0.modelY, $0.indices.count / 3) }.joined(separator: "; "))
+    }
     let finder = NavMeshPathfinder(region: region, connections: routeManifest?.floorConnections ?? [])
     print("main islands \(region.mainIslandIDs), floor connections \(routeManifest?.floorConnections?.count ?? 0) (bridging \(finder.bridgeCount))")
     var routes: [[String: Any]] = []

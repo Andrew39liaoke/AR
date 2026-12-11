@@ -87,7 +87,9 @@ struct FloatingScanHUDView: View {
                 }
             }
         case .inspectingRealScale:
-            if coordinator.navigationTargetID != nil {
+            if let picked = coordinator.pickedDestination {
+                pickedDestinationCard(picked)
+            } else if coordinator.navigationTargetID != nil {
                 navigationCard
             } else {
                 VStack(alignment: .leading, spacing: 8) {
@@ -95,6 +97,7 @@ struct FloatingScanHUDView: View {
                         .font(.title3.bold())
                         .foregroundStyle(.white)
                     navigationTargetList
+                    floorMiniatureButton
                     HStack(spacing: 6) {
                         secondaryButton("重新定位") {
                             Task { await coordinator.relocalizeAgain() }
@@ -339,9 +342,44 @@ struct FloatingScanHUDView: View {
                 secondaryButton(coordinator.showCompanion ? "隐藏小导机器人" : "显示小导机器人") {
                     coordinator.showCompanion.toggle()
                 }
+                floorMiniatureButton
                 destructiveSecondaryButton("结束导航") {
                     coordinator.stopNavigation()
                 }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Opens / closes the stacked floor miniature (pick any spot on it as the goal).
+    @ViewBuilder
+    private var floorMiniatureButton: some View {
+        secondaryButton(coordinator.isFloorMiniatureShown ? "收起楼层小模型" : "查看楼层小模型（可点选去处）") {
+            Task { await coordinator.toggleFloorMiniature() }
+        }
+        if coordinator.isFloorMiniatureShown && coordinator.isFloorMiniatureHiddenOnStairs {
+            Text("走楼梯时小模型先收起，走完楼梯再显示。")
+                .font(.caption2)
+                .foregroundStyle(.orange)
+        }
+    }
+
+    /// A spot picked on the miniature: confirm before setting off (replaces the current walk, if any).
+    private func pickedDestinationCard(_ picked: AppCoordinator.PickedDestination) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(coordinator.navigationTargetID == nil ? "去这里？" : "改去这里？")
+                .font(.callout.bold())
+                .foregroundStyle(.white.opacity(0.85))
+            Text(picked.name)
+                .font(.title2.bold())
+                .foregroundStyle(.cyan)
+                .lineLimit(2)
+            primaryButton("开始导航", accent: .cyan) {
+                Task { await coordinator.confirmPickedDestination() }
+            }
+            .disabled(!coordinator.canStartNavigation || coordinator.isComputingRoute)
+            secondaryButton("重新选") {
+                coordinator.cancelPickedDestination()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
