@@ -1,33 +1,35 @@
 import RealityKit
 import SwiftUI
 
-/// 沉浸空间：视线前方的提示面板（P1 加入采集进度、调试骨架和结果卡片）。
+/// 沉浸空间：调试骨架 + 视线前方的提示面板（设计文档第 9 节）。
+/// 打开时启动 ARKit，关闭时停止。
 struct CaptureImmersiveView: View {
     var model: AppModel
 
     var body: some View {
         RealityView { content, attachments in
-            if let panel = attachments.entity(for: "prompt") {
-                // 视线前方 1 米、略低于眼睛高度
-                panel.position = [0, 1.3, -1.0]
+            content.add(model.capture.debugSkeleton.root)
+            if let panel = attachments.entity(for: "panel") {
+                panel.name = "CapturePanel"
+                panel.position = [0, 1.5, -1.1]
                 content.add(panel)
             }
+        } update: { content, attachments in
+            guard let panel = attachments.entity(for: "panel"),
+                  let placement = model.capture.panelPlacement else { return }
+            panel.look(at: placement.lookAt, from: placement.position, relativeTo: nil, forward: .positiveZ)
         } attachments: {
-            Attachment(id: "prompt") {
-                VStack(spacing: 12) {
-                    Text("WearerID")
-                        .font(.title)
-                    Text("采集功能在 P1 实现")
-                        .foregroundStyle(.secondary)
-                }
-                .padding(32)
-                .glassBackgroundEffect()
+            Attachment(id: "panel") {
+                CapturePanelView(model: model)
             }
         }
-        .onAppear { model.immersiveSpaceState = .open }
+        .task {
+            model.immersiveSpaceState = .open
+            await model.capture.start()
+        }
         .onDisappear {
+            model.capture.stop()
             model.immersiveSpaceState = .closed
-            model.step = .idle
         }
     }
 }

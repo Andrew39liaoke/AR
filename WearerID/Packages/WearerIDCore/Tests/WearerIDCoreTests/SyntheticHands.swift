@@ -168,8 +168,9 @@ enum SyntheticCapture {
     ) -> CaptureResult {
         let sessionScale = 1 + rng.gaussian(0, noise.sessionScale)
         var bones: [String: Float] = [:]
-        for (name, length) in person.boneLengths {
-            bones[name] = length * sessionScale + rng.gaussian(0, noise.sessionBone)
+        // 按固定顺序遍历：字典的遍历顺序每次运行都不同，会让同一个种子生成不同的数据。
+        for bone in BoneSegment.all {
+            bones[bone.name] = person.boneLengths[bone.name]! * sessionScale + rng.gaussian(0, noise.sessionBone)
         }
         let trueEye = posture == .standing ? person.standingEyeHeight : person.seatedEyeHeight
         let eye = trueEye + rng.gaussian(0, noise.sessionHeight)

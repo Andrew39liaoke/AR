@@ -81,7 +81,7 @@ public struct CaptureResult: Codable, Sendable, Equatable {
         handFrames: [HandFrame]
     ) {
         self.formatVersion = Self.currentFormatVersion
-        self.capturedAt = capturedAt
+        self.capturedAt = capturedAt.truncatedToMilliseconds
         self.posture = posture
         self.floorPlaneY = floorPlaneY
         self.heightHeadFrames = heightHeadFrames
@@ -91,17 +91,33 @@ public struct CaptureResult: Codable, Sendable, Equatable {
 }
 
 extension CaptureResult {
-    /// 原始帧文件的编码器：日期用 ISO 8601，方便在 Mac 上用 Python 读。
+    private static let dateStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
+    /// 原始帧文件的编码器：日期用带毫秒的 ISO 8601，方便在 Mac 上用 Python 读。
     public static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(date.formatted(dateStyle))
+        }
         encoder.outputFormatting = [.sortedKeys]
         return encoder
     }
 
     public static func makeDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let text = try decoder.singleValueContainer().decode(String.self)
+            return try dateStyle.parse(text)
+        }
         return decoder
+    }
+}
+
+extension Date {
+    /// 取到毫秒。数据库和原始帧文件里的时间都只保存到毫秒。
+    /// 存取之间仍可能差一个浮点舍入误差，比较从数据库读回的时间时请留 1 ms 容差。
+    public var truncatedToMilliseconds: Date {
+        Date(timeIntervalSinceReferenceDate: (timeIntervalSinceReferenceDate * 1000).rounded() / 1000)
     }
 }
