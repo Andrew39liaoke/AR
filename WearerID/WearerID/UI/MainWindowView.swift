@@ -58,16 +58,25 @@ struct MainWindowView: View {
                 }
             }
             Button("新建用户…") { showingNewPerson = true }
-            Picker("姿势", selection: $model.posture) {
-                Text("站着").tag(Posture.standing)
-                Text("坐着").tag(Posture.seated)
+            // 分段选择器在 Form 里不显示自己的标题，所以用 LabeledContent 补上
+            LabeledContent("姿势") {
+                Picker("姿势", selection: $model.posture) {
+                    Text("站着").tag(Posture.standing)
+                    Text("坐着").tag(Posture.seated)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 240)
             }
-            .pickerStyle(.segmented)
-            Picker("设备模式", selection: $model.deviceMode) {
-                Text("主人").tag(DeviceMode.owner)
-                Text("访客").tag(DeviceMode.guest)
+            LabeledContent("设备模式") {
+                Picker("设备模式", selection: $model.deviceMode) {
+                    Text("主人").tag(DeviceMode.owner)
+                    Text("访客").tag(DeviceMode.guest)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 240)
             }
-            .pickerStyle(.segmented)
         } header: {
             Text("标注")
         } footer: {

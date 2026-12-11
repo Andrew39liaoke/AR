@@ -88,7 +88,13 @@ struct CapturePanelView: View {
             Label(message, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
                 .multilineTextAlignment(.center)
-            Button("重试") { model.beginCapture() }
+            Button("重试") {
+                if capture.isRunning {
+                    model.beginCapture()
+                } else {
+                    Task { await capture.restart() }
+                }
+            }
         }
     }
 }

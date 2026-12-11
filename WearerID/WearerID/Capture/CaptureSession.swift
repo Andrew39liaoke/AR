@@ -139,6 +139,15 @@ final class CaptureSession {
         }
     }
 
+    /// ARKit 是否已经在运行（启动失败、没有权限时为 false）。
+    var isRunning: Bool { session != nil }
+
+    /// 启动失败后重试：清掉失败状态，重新申请权限并启动 ARKit。
+    func restart() async {
+        stop()
+        await start()
+    }
+
     /// 放弃这次结果，回到"等待开始"。
     func discardResult() {
         output = nil
