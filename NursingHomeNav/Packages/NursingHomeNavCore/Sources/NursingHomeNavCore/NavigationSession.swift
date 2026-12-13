@@ -325,12 +325,42 @@ public struct RouteManeuverBuilder: Sendable {
 /// One-shot event for voice prompts. Each is emitted once per route (re-armed after a reroute).
 public enum NavigationAnnouncement: Sendable, Equatable {
     case maneuver(RouteManeuverKind)
+    /// A staircase right after a turn that was not announced yet: both in one line.
+    case turnThenStairs(turn: RouteManeuverKind, stairs: RouteManeuverKind)
     /// A turn on a stairs landing, said shortly before reaching the landing.
     case landingTurn(RouteManeuverKind)
     case approaching
     /// Entered the last couple of meters; carries where the destination is relative to the user ("右前方").
     case finalApproach(String)
     case arrived
+
+    public var speechPriority: SpeechPriority {
+        switch self {
+        case .maneuver(let kind): return kind.isStep ? .safety : .guidance
+        case .turnThenStairs, .landingTurn: return .safety
+        case .approaching, .finalApproach, .arrived: return .guidance
+        }
+    }
+
+    /// The line with what is known about the staircase added (`along`: where the user is on the route), or nil when
+    /// this is not about stairs. Short, so that it is over before the first landing; the counts of the later flights
+    /// and the turns follow at each landing, and the HUD shows the whole staircase.
+    public func stairsText(profile: StairProfile, along: Float) -> String? {
+        func foot(_ kind: RouteManeuverKind, after turn: RouteManeuverKind?) -> String {
+            let way = turn.map { "\($0.actionText)，" } ?? ""
+            let caution = profile.cautionText.map { "。\($0)" } ?? ""
+            return "前面\(way)\(kind.actionText)，扶好扶手\(caution)。\(profile.spokenShapeText)"
+        }
+        switch self {
+        case .maneuver(let kind) where kind.isStairs: return foot(kind, after: nil)
+        case .turnThenStairs(let turn, let stairs): return foot(stairs, after: turn)
+        case .landingTurn(let kind):
+            guard let landing = profile.landingIndex(atOrAfter: along),
+                  let next = profile.nextFlightText(afterLanding: landing) else { return nil }
+            return "到平台后\(kind == .uTurn ? "转身" : kind.actionText)\(landing == 0 ? "，扶好扶手" : "")，\(next)"
+        default: return nil
+        }
+    }
 }
 
 /// Precise guidance for the last meters: straight-line distance and where the destination is relative to the
@@ -389,12 +419,20 @@ public struct NavigationSession: Sendable {
         public var finalApproachDistance: Float = 2.0
         public var turnAnnounceDistance: Float = 4.0
         public var stepAnnounceDistance: Float = 3.0
+        /// Stairs are announced this far ahead even with a turn in between, so the line is over on the first steps.
+        public var stairsAnnounceDistance: Float = 3.5
         /// Landing turns: said shortly before the landing (earlier would be mid-flight, too soon to act on).
         public var landingTurnAnnounceDistance: Float = 1.5
         public var turnAroundStartDegrees: Float = 70
         public var turnAroundStopDegrees: Float = 45
 
         public init() {}
+
+        /// Whether a walk to `goal` is pointless because the user already stands there. Height counts too: a
+        /// spot on the storey right above or below is at the same X, Z but a whole staircase away.
+        public func isAlreadyAt(_ goal: SIMD3<Float>, feet: SIMD3<Float>) -> Bool {
+            feet.horizontalDistance(to: goal) <= arrivalHorizontal && abs(feet.y - goal.y) <= arrivalVertical
+        }
     }
 
     public let targetID: UUID
@@ -415,6 +453,8 @@ public struct NavigationSession: Sendable {
     private var announcedManeuverDistances: Set<Int> = []
     private var announcedApproach = false
     private var turnAroundHint = 0
+    /// Route stretches over stairs: only the steps are talked about there, "快到了" waits until the last one.
+    private var stairStretches: [ClosedRange<Float>] = []
 
     public init(
         targetID: UUID,
@@ -430,6 +470,12 @@ public struct NavigationSession: Sendable {
         self.maneuvers = maneuvers
         self.lastRouteTime = now
         self.configuration = configuration
+        self.stairStretches = Self.stairStretches(of: route)
+    }
+
+    private static func stairStretches(of route: ProcessedRoute) -> [ClosedRange<Float>] {
+        guard route.rawPoints.count >= 2 else { return [] }
+        return RouteManeuverBuilder().staircases(route.rawPoints).map { $0.start...max($0.start, $0.end) }
     }
 
     public var destination: SIMD3<Float>? { route.destination }
@@ -438,6 +484,7 @@ public struct NavigationSession: Sendable {
     public mutating func replaceRoute(_ route: ProcessedRoute, maneuvers: [RouteManeuver], now: TimeInterval) {
         self.route = route
         self.maneuvers = maneuvers
+        stairStretches = Self.stairStretches(of: route)
         lastRouteTime = now
         offRouteSince = nil
         announcedManeuverDistances = []
@@ -470,6 +517,7 @@ public struct NavigationSession: Sendable {
         let along = max(0, route.totalLength - progress.remainingDistance)
         let remaining = max(0, route.totalLength - along)
         var announcements: [NavigationAnnouncement] = []
+        let onStairs = stairStretches.contains { $0.lowerBound <= along && along < $0.upperBound - 0.05 }
 
         // Arrival: on the spot for a short dwell (walking past does not count), or stopped just short of it
         // for a longer one (the user waits in front of the door / bed instead of stepping onto the exact point).
@@ -509,7 +557,7 @@ public struct NavigationSession: Sendable {
                 }
             }
             finalApproach = FinalApproach(distance: horizontal, bearingDegrees: bearing)
-            if !announcedFinalApproach {
+            if !announcedFinalApproach, !onStairs {
                 announcedFinalApproach = true
                 announcedApproach = true // the 3 m "ahead" prompt would now be redundant
                 announcements.append(.finalApproach(finalApproach!.directionText))
@@ -534,18 +582,33 @@ public struct NavigationSession: Sendable {
         // Next maneuver still ahead (kept while the user is right on it).
         let next = maneuvers.first { $0.distanceFromStart > along - 0.3 }
         let distanceToNext = next.map { max(0, $0.distanceFromStart - along) }
+        func key(_ m: RouteManeuver) -> Int { Int((m.distanceFromStart * 10).rounded()) }
+        // Stairs first: turns just before them are part of that line (or left to the HUD when slight).
+        if !onStairs, let stairs = maneuvers.first(where: { $0.kind.isStairs && $0.distanceFromStart > along - 0.3 }),
+           stairs.distanceFromStart - along <= config.stairsAnnounceDistance, !announcedManeuverDistances.contains(key(stairs)) {
+            let turns = maneuvers.filter {
+                $0.kind.isTurn && $0.distanceFromStart > along - 0.3 && $0.distanceFromStart < stairs.distanceFromStart
+                    && !announcedManeuverDistances.contains(key($0))
+            }
+            announcedManeuverDistances.formUnion((turns + [stairs]).map(key))
+            if let turn = turns.first(where: { $0.kind != .slightLeft && $0.kind != .slightRight }) {
+                announcements.append(.turnThenStairs(turn: turn.kind, stairs: stairs.kind))
+            } else {
+                announcements.append(.maneuver(stairs.kind))
+            }
+        }
         if let next, let d = distanceToNext {
-            let key = Int((next.distanceFromStart * 10).rounded())
             let limit = next.onLanding ? config.landingTurnAnnounceDistance
                 : (next.kind.isStep ? config.stepAnnounceDistance : config.turnAnnounceDistance)
-            if d <= limit, !announcedManeuverDistances.contains(key) {
-                announcedManeuverDistances.insert(key)
+            // A turn past the top / foot waits until the last step is taken.
+            if d <= limit, !next.kind.isStairs, next.onLanding || !onStairs, !announcedManeuverDistances.contains(key(next)) {
+                announcedManeuverDistances.insert(key(next))
                 announcements.append(next.onLanding ? .landingTurn(next.kind) : .maneuver(next.kind))
             }
         }
 
         let approaching = remaining <= config.approachDistance
-        if approaching, !announcedApproach, (distanceToNext ?? .greatestFiniteMagnitude) > remaining - 0.5 {
+        if approaching, !onStairs, !announcedApproach, (distanceToNext ?? .greatestFiniteMagnitude) > remaining - 0.5 {
             announcedApproach = true
             announcements.append(.approaching)
         }
@@ -648,11 +711,13 @@ public struct NavigationSession: Sendable {
             case .stairsDown: return "前方要下楼梯，请扶好扶手，慢慢走"
             default: return "前方\(kind.actionText)"
             }
+        case .turnThenStairs(let turn, let stairs):
+            return "前方\(turn.actionText)，然后\(stairs.actionText)，请扶好扶手"
         case .landingTurn(let kind):
             return kind == .uTurn ? "到平台后转身，继续走楼梯" : "到平台后\(kind.actionText)"
         case .approaching: return "目的地就在前方"
         case .finalApproach(let direction):
-            return direction == "身后" ? "目的地在您身后，请转身" : "目的地在\(direction)，还有两米，请慢慢走"
+            return direction == "身后" ? "目的地在您身后，请转身" : "目的地就在\(direction)"
         case .arrived: return "已到达\(targetName)"
         }
     }

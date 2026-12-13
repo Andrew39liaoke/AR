@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct NursingHomeNavApp: App {
+    static let mainWindowID = "main"
     @State private var coordinator = AppCoordinator()
 
     init() {
@@ -12,8 +13,10 @@ struct NursingHomeNavApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: Self.mainWindowID) {
             ControlPanelView(coordinator: coordinator)
+                .onAppear { coordinator.isMainWindowOpen = true }
+                .onDisappear { coordinator.isMainWindowOpen = false }
         }
         .defaultSize(width: 660, height: 780)
 

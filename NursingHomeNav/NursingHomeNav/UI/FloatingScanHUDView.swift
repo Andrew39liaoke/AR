@@ -6,6 +6,7 @@ import SwiftUI
 /// Provides direct one-tap access to POI add/undo/delete and 3D miniature map inspection in every phase.
 struct FloatingScanHUDView: View {
     @Bindable var coordinator: AppCoordinator
+    @Environment(\.openWindow) private var openWindow
     @State private var showPOICategories = false
     @State private var showPOIManager = false
 
@@ -87,10 +88,11 @@ struct FloatingScanHUDView: View {
                 }
             }
         case .inspectingRealScale:
-            if let picked = coordinator.pickedDestination {
-                pickedDestinationCard(picked)
+            if coordinator.isMiniatureChoosing {
+                choosingCard
             } else if coordinator.navigationTargetID != nil {
                 navigationCard
+                    .allowsHitTesting(!coordinator.isNavigationJustStarted)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("要去哪里？")
@@ -98,6 +100,9 @@ struct FloatingScanHUDView: View {
                         .foregroundStyle(.white)
                     navigationTargetList
                     floorMiniatureButton
+                    if !coordinator.isMainWindowOpen {
+                        secondaryButton("打开主界面（测试记录）") { openWindow(id: NursingHomeNavApp.mainWindowID) }
+                    }
                     HStack(spacing: 6) {
                         secondaryButton("重新定位") {
                             Task { await coordinator.relocalizeAgain() }
@@ -338,11 +343,12 @@ struct FloatingScanHUDView: View {
                         .font(.callout.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.85))
                 }
+                // Not where "开始导航" was a moment ago.
+                floorMiniatureButton
                 groundTruthRow
                 secondaryButton(coordinator.showCompanion ? "隐藏小导机器人" : "显示小导机器人") {
                     coordinator.showCompanion.toggle()
                 }
-                floorMiniatureButton
                 destructiveSecondaryButton("结束导航") {
                     coordinator.stopNavigation()
                 }
@@ -351,36 +357,48 @@ struct FloatingScanHUDView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Opens / closes the stacked floor miniature (pick any spot on it as the goal).
+    /// "选择目的地" on the stacked floor miniature, and showing / hiding it.
     @ViewBuilder
     private var floorMiniatureButton: some View {
-        secondaryButton(coordinator.isFloorMiniatureShown ? "收起楼层小模型" : "查看楼层小模型（可点选去处）") {
+        primaryButton(coordinator.navigationTargetID == nil ? "选择目的地" : "改选目的地", accent: .cyan) {
+            Task { await coordinator.chooseDestinationOnMiniature() }
+        }
+        .disabled(coordinator.isFloorMiniatureHiddenOnStairs)
+        secondaryButton(coordinator.isFloorMiniatureShown ? "收起小楼" : "查看小楼") {
             Task { await coordinator.toggleFloorMiniature() }
         }
         if coordinator.isFloorMiniatureShown && coordinator.isFloorMiniatureHiddenOnStairs {
-            Text("走楼梯时小模型先收起，走完楼梯再显示。")
+            Text("走楼梯时小楼先收起，走完楼梯再显示。")
                 .font(.caption2)
                 .foregroundStyle(.orange)
         }
     }
 
-    /// A spot picked on the miniature: confirm before setting off (replaces the current walk, if any).
-    private func pickedDestinationCard(_ picked: AppCoordinator.PickedDestination) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(coordinator.navigationTargetID == nil ? "去这里？" : "改去这里？")
-                .font(.callout.bold())
-                .foregroundStyle(.white.opacity(0.85))
-            Text(picked.name)
-                .font(.title2.bold())
-                .foregroundStyle(.cyan)
-                .lineLimit(2)
-            primaryButton("开始导航", accent: .cyan) {
-                Task { await coordinator.confirmPickedDestination() }
+    /// While choosing on the miniature: what was chosen, "开始导航" and "取消"; nothing else to press.
+    private var choosingCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let picked = coordinator.pickedDestination {
+                Text(coordinator.navigationTargetID == nil ? "去这里？" : "改去这里？")
+                    .font(.callout.bold())
+                    .foregroundStyle(.white.opacity(0.85))
+                Text(picked.name.hasPrefix(picked.storeyLabel) ? picked.name : "\(picked.storeyLabel) · \(picked.name)")
+                    .font(.title2.bold())
+                    .foregroundStyle(.cyan)
+                    .lineLimit(2)
+                Text("点别处可以换，按住红点拖动可以微调。")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.85))
+                primaryButton(coordinator.isComputingRoute ? "正在规划路线…" : "开始导航", accent: .cyan) {
+                    Task { await coordinator.confirmPickedDestination() }
+                }
+                .disabled(!coordinator.canStartNavigation || coordinator.isComputingRoute)
+            } else {
+                Text("在左边的小楼上点一下想去的地方")
+                    .font(.title3.bold())
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .disabled(!coordinator.canStartNavigation || coordinator.isComputingRoute)
-            secondaryButton("重新选") {
-                coordinator.cancelPickedDestination()
-            }
+            secondaryButton("取消") { coordinator.setMiniatureChoosing(false) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

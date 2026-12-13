@@ -279,7 +279,8 @@ public struct NavMeshWalkableRegion: Sendable {
         to p: SIMD3<Float>,
         kinds: Set<IslandKind> = [.main],
         maxHorizontalDistance: Float = 1.6,
-        maxVerticalDistance: Float = 0.85
+        maxVerticalDistance: Float = 0.85,
+        within allowed: Set<Int>? = nil
     ) -> Snap? {
         guard p.isAllFinite, !polygons.isEmpty else { return nil }
         let cx = Int32((p.x / gridCell).rounded(.down)), cz = Int32((p.z / gridCell).rounded(.down))
@@ -291,6 +292,7 @@ public struct NavMeshWalkableRegion: Sendable {
         for dx in -rings...rings {
             for dz in -rings...rings {
                 for pi in grid[GridKey(x: cx + dx, z: cz + dz)] ?? [] where seen.insert(pi).inserted {
+                    if let allowed, !allowed.contains(pi) { continue }
                     let poly = polygons[pi]
                     let kind = islands[poly.island].kind
                     guard kinds.contains(kind) else { continue }

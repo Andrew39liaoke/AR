@@ -32,6 +32,27 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
         public var headY: Float? = nil
     }
 
+    /// A tap on the stacked floor miniature (2.4): where on which storey, and what it picked.
+    public struct MiniatureTap: Codable, Sendable, Equatable {
+        /// Seconds from this run's start; negative for taps made before it (choosing where to go).
+        public let t: Double
+        public let storey: String
+        /// Map point under the tap (before snapping to walkable floor); nil for a destination pin.
+        public let tapped: SIMD3<Float>?
+        /// The goal it gave; nil when there was no walkable floor close enough.
+        public let result: SIMD3<Float>?
+        /// Set when a destination pin was tapped.
+        public let poiName: String?
+
+        public init(t: Double, storey: String, tapped: SIMD3<Float>?, result: SIMD3<Float>?, poiName: String?) {
+            self.t = t
+            self.storey = storey
+            self.tapped = tapped
+            self.result = result
+            self.poiName = poiName
+        }
+    }
+
     /// What the user was told: a spoken prompt, or the HUD instruction changing.
     public struct PromptEvent: Codable, Sendable, Equatable {
         public enum Kind: String, Codable, Sendable {
@@ -47,6 +68,8 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
         public var interruptedPrevious: Bool? = nil
         /// Speech only: voice prompts were switched off, so it was only shown (companion bubble).
         public var muted: Bool? = nil
+        /// Speech only: never said, a more important line was being spoken until it was out of date.
+        public var skipped: Bool? = nil
     }
 
     /// The app's phase changed during the walk (e.g. alignment dropped → relocalizing, no guidance shown).
@@ -104,6 +127,8 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
     public var phaseEvents: [PhaseEvent]?
     /// Spoken prompts and HUD instruction changes, in order.
     public var prompts: [PromptEvent]?
+    /// Taps on the floor miniature, including those that chose this run's goal.
+    public var miniatureTaps: [MiniatureTap]?
 
     public var walkedDistance: Float = 0
     public var maxLateral: Float = 0
@@ -178,11 +203,19 @@ public struct NavigationRunRecorder: Sendable {
     }
 
     /// A prompt that was spoken (or would have been, with voice off).
-    public mutating func recordSpeech(t: Double, text: String, along: Float?, interruptedPrevious: Bool, muted: Bool = false) {
+    public mutating func recordSpeech(t: Double, text: String, along: Float?, interruptedPrevious: Bool, muted: Bool = false,
+                                      skipped: Bool = false) {
         var event = NavigationRunLog.PromptEvent(t: Self.round(t), kind: .speech, text: text, along: along)
         event.interruptedPrevious = interruptedPrevious ? true : nil
         event.muted = muted ? true : nil
+        event.skipped = skipped ? true : nil
         log.prompts = (log.prompts ?? []) + [event]
+    }
+
+    public mutating func recordMiniatureTap(_ tap: NavigationRunLog.MiniatureTap) {
+        let rounded = NavigationRunLog.MiniatureTap(t: Self.round(tap.t), storey: tap.storey, tapped: tap.tapped,
+                                                    result: tap.result, poiName: tap.poiName)
+        log.miniatureTaps = (log.miniatureTaps ?? []) + [rounded]
     }
 
     /// The HUD instruction; only changes are kept.

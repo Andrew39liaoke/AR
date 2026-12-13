@@ -24,6 +24,8 @@ public struct StackedFloorModel: Sendable, Equatable {
         /// Model-space bounds of the slab (x, z).
         public let minXZ: SIMD2<Float>
         public let maxXZ: SIMD2<Float>
+        /// The navigation-mesh polygons the slab is made of (indices into the region's polygons). Goals are only looked for on these, never on a stairs ramp that is not drawn.
+        public let polygonIDs: Set<Int>
     }
 
     public let storeys: [Storey]
@@ -48,12 +50,14 @@ public struct StackedFloorModel: Sendable, Equatable {
         guard !sorted.isEmpty else { return nil }
         // Main-island polygons by storey (nearest floor).
         var byStorey: [[NavMeshWalkableRegion.Polygon]] = Array(repeating: [], count: sorted.count)
+        var ids: [Set<Int>] = Array(repeating: [], count: sorted.count)
         var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
-        for polygon in region.polygons where region.islands[polygon.island].kind == .main && polygon.vertices.count >= 3 {
+        for (id, polygon) in region.polygons.enumerated() where region.islands[polygon.island].kind == .main && polygon.vertices.count >= 3 {
             let y = polygon.centroid.y
             guard let i = sorted.indices.min(by: { abs(sorted[$0].baseElevationY - y) < abs(sorted[$1].baseElevationY - y) }),
                   abs(sorted[i].baseElevationY - y) <= maxSlabOffset else { continue }
             byStorey[i].append(polygon)
+            ids[i].insert(id)
             for v in polygon.vertices {
                 lo = simd_min(lo, SIMD2(v.x, v.z))
                 hi = simd_max(hi, SIMD2(v.x, v.z))
@@ -88,7 +92,7 @@ public struct StackedFloorModel: Sendable, Equatable {
                 area += polygon.area
             }
             storeys.append(Storey(floorID: floor.id, label: floor.label, baseY: floor.baseElevationY, modelY: modelY,
-                                  positions: positions, indices: indices, area: area, minXZ: minXZ, maxXZ: maxXZ))
+                                  positions: positions, indices: indices, area: area, minXZ: minXZ, maxXZ: maxXZ, polygonIDs: ids[i]))
         }
         self.storeys = storeys
     }
@@ -138,7 +142,56 @@ public struct StackedFloorModel: Sendable, Equatable {
     public func destination(storey index: Int, model p: SIMD3<Float>, region: NavMeshWalkableRegion,
                             maxDistance: Float = 1.0) -> SIMD3<Float>? {
         guard let point = mapPoint(storey: index, model: p) else { return nil }
-        return region.snapForNavigation(point, maxHorizontalDistance: maxDistance, maxVerticalDistance: 0.6)
+        return goal(storey: index, at: SIMD2(point.x, point.z), region: region, maxDistance: maxDistance)
+    }
+
+    /// The walkable goal for a map X, Z on one storey: on that storey's own floor, at most `maxDistance` away.
+    public func goal(storey index: Int, at xz: SIMD2<Float>, region: NavMeshWalkableRegion,
+                     maxDistance: Float) -> SIMD3<Float>? {
+        guard storeys.indices.contains(index) else { return nil }
+        return region.nearestPoint(to: SIMD3(xz.x, storeys[index].baseY, xz.y), kinds: [.main],
+                                   maxHorizontalDistance: maxDistance, maxVerticalDistance: 0.6,
+                                   within: storeys[index].polygonIDs)?.point
+    }
+
+    // MARK: - Seen from the front
+
+    /// Extent of a storey's slab sideways (x) and towards the back (y), for a viewer looking along the model
+    /// direction `away` (x, z).
+    public func extent(storey index: Int, away: SIMD2<Float>) -> (lo: SIMD2<Float>, hi: SIMD2<Float>) {
+        let right = SIMD2(-away.y, away.x)
+        var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude), hi = -lo
+        for p in storeys[index].positions {
+            let q = SIMD2(simd_dot(SIMD2(p.x, p.z), right), simd_dot(SIMD2(p.x, p.z), away))
+            lo = simd_min(lo, q)
+            hi = simd_max(hi, q)
+        }
+        return (lo, hi)
+    }
+
+    /// Distance between neighbouring storeys at which no slab hides any part of another for a viewer looking
+    /// along `away`, down at the angle `elevation`; `margin` is left free between them as the viewer sees it.
+    /// Never less than the model's own `storeyGap`.
+    public func clearGap(away: SIMD2<Float>, elevation: Float, margin: Float) -> Float {
+        let extents = storeys.indices.map { extent(storey: $0, away: away) }
+        var gap = storeyGap
+        for low in extents.indices {
+            for high in extents.indices where high > low {
+                // The front edge of the upper slab must be seen above the back edge of the lower one.
+                let needed = ((extents[low].hi.y - extents[high].lo.y) * sin(elevation) + margin) / cos(elevation)
+                gap = max(gap, needed / Float(high - low))
+            }
+        }
+        return gap
+    }
+
+    /// The map point of a storey seen at `point` from `eye` (both in model space with that storey's slab at
+    /// y = 0): where the line of sight through the point meets the slab. A finger that has gone through the slab,
+    /// or is still above it, means the spot it covers, not the one straight above or below it.
+    public func mapPoint(storey index: Int, seenAt point: SIMD3<Float>, from eye: SIMD3<Float>) -> SIMD3<Float>? {
+        let drop = eye.y - point.y
+        guard eye.y > 1e-3, drop > 1e-3 else { return nil }
+        return mapPoint(storey: index, model: eye + (point - eye) * (eye.y / drop))
     }
 
     /// What to call a spot picked on the miniature: "<POI>附近" when a destination of the same storey is
@@ -152,5 +205,46 @@ public struct StackedFloorModel: Sendable, Equatable {
             .min { $0.1 < $1.1 }
         if let (poi, _) = near { return "\(poi.name)附近" }
         return "\(storeyLabel)所选位置"
+    }
+}
+
+/// A goal chosen on the miniature, waiting for the user to confirm it. It remembers the map and storey it was
+/// chosen on, so one left over from another map can never be confirmed by mistake.
+public struct MiniaturePick: Sendable, Equatable {
+    public enum Problem: Sendable, Equatable {
+        case otherMap
+        case miniatureHidden
+    }
+
+    public let mapID: UUID
+    public let floorID: Int
+    public let storeyLabel: String
+    public let name: String
+    /// Map point under the tap, before snapping; nil for a destination pin.
+    public let tapped: SIMD3<Float>?
+    /// The walkable goal.
+    public let point: SIMD3<Float>
+    /// Set when a destination pin was tapped.
+    public let poiID: UUID?
+
+    public init(mapID: UUID, floorID: Int, storeyLabel: String, name: String, tapped: SIMD3<Float>?,
+                point: SIMD3<Float>, poiID: UUID?) {
+        self.mapID = mapID
+        self.floorID = floorID
+        self.storeyLabel = storeyLabel
+        self.name = name
+        self.tapped = tapped
+        self.point = point
+        self.poiID = poiID
+    }
+
+    /// How far (m) snapping to walkable floor moved the goal from the tapped spot.
+    public var snapOffset: Float { tapped.map { $0.horizontalDistance(to: point) } ?? 0 }
+
+    /// Why it must not be navigated to any more; nil when it is still what the user is looking at.
+    public func problem(mapID: UUID?, isHidden: Bool) -> Problem? {
+        if mapID != self.mapID { return .otherMap }
+        if isHidden { return .miniatureHidden }
+        return nil
     }
 }

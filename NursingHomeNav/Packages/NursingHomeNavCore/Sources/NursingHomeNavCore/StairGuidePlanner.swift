@@ -495,6 +495,13 @@ public struct StairProfile: Sendable, Equatable {
         return "\(total)，\(landings == 1 ? "中间一" : count)个平台，\(turnText)"
     }
 
+    /// Said at the foot / top: "一共二十八级，两个平台". The turns are said at each landing.
+    public var spokenShapeText: String {
+        let landings = flightCount - 1
+        let total = "一共\(Self.count(totalSteps))级"
+        return landings == 0 ? total : "\(total)，\(landings == 1 ? "中间一" : Self.count(landings))个平台"
+    }
+
     /// S4: said with the turn prompt before landing `index`: "下一段十二级" ("最后一段八级" before the last flight).
     public func nextFlightText(afterLanding index: Int) -> String? {
         let steps = flightSteps

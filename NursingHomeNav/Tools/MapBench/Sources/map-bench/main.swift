@@ -37,10 +37,12 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
     // moves; then the log's prompt timeline (speech and HUD changes), if it has one.
     var replayTrace: [[String: Any]] = []
     var replayPrompts: [[String: Any]] = []
+    var replayTaps: [[String: Any]] = []
     if let i = args.firstIndex(of: "--replay"), i + 1 < args.count {
         let log = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[i + 1]))) as! [String: Any]
         replayTrace = log["trace"] as? [[String: Any]] ?? []
         replayPrompts = log["prompts"] as? [[String: Any]] ?? []
+        replayTaps = log["miniatureTaps"] as? [[String: Any]] ?? []
         args.removeSubrange(i...(i + 1))
     }
     if let i = args.firstIndex(of: "--manifest"), i + 1 < args.count {
@@ -146,6 +148,47 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
                     }.joined(separator: "; "))
                 }
             }
+            if !replayTrace.isEmpty, routeIndex == 0 {
+                // What the current rules would say on that walk (companion wording aside). Durations: 0.27 s a
+                // character + 0.2 s, as measured with the zh-CN voice at the app's rate.
+                print("   voice now:")
+                var session = NavigationSession(targetID: UUID(), targetName: "目的地", route: route, maneuvers: maneuvers, now: 0)
+                var counters = stairPlan.profiles.map { StairStepCounter(profile: $0) }
+                var queue = SpeechQueue()
+                var endsAt: Double?
+                func show(_ events: [SpeechQueue.Event], _ t: Double) {
+                    for e in events {
+                        switch e {
+                        case .speak(let text, let cut):
+                            endsAt = t + 0.2 + 0.27 * Double(text.count)
+                            print(String(format: "     t=%6.2f–%6.2f %@ %@", t, endsAt!, cut ? "🔊✂" : "🔊", text))
+                        case .skipped(let text): print(String(format: "     t=%6.2f 不说 %@", t, text))
+                        }
+                    }
+                }
+                let last = (replayTrace.last?["t"] as? NSNumber)?.doubleValue ?? 0
+                var samples = replayTrace[...]
+                for tick in 0...Int((last + 8) * 50) {
+                    let t = Double(tick) / 50
+                    if let e = endsAt, t >= e { endsAt = nil; show(queue.finished(now: t), t) }
+                    if let d = queue.nextDeadline, t >= d { show(queue.advance(now: t), t) }
+                    while let p = samples.first, let at = (p["t"] as? NSNumber)?.doubleValue, at <= t {
+                        samples = samples.dropFirst()
+                        guard let x = (p["x"] as? NSNumber)?.floatValue, let y = (p["y"] as? NSNumber)?.floatValue, let z = (p["z"] as? NSNumber)?.floatValue else { continue }
+                        let update = session.update(userFloorPosition: SIMD3(x, y, z), now: at)
+                        for a in update.announcements {
+                            let text = stairPlan.profile(atOrAfter: update.distanceAlongRoute)
+                                .flatMap { a.stairsText(profile: $0, along: update.distanceAlongRoute) } ?? session.spokenText(for: a)
+                            show(queue.add(text, priority: a.speechPriority, now: t), t)
+                        }
+                        let headY = (p["headY"] as? NSNumber)?.floatValue ?? y + 1.5
+                        if let i = counters.firstIndex(where: { ($0.profile.stretch.lowerBound - 3)...($0.profile.stretch.upperBound + 0.5) ~= update.distanceAlongRoute }),
+                           let speech = counters[i].update(headY: headY, distanceAlongRoute: update.distanceAlongRoute).speech {
+                            show(queue.add(speech, priority: .urgent, now: t), t)
+                        }
+                    }
+                }
+            }
             if !replayPrompts.isEmpty, routeIndex == 0 {
                 print("   prompts (🔊 speech, ✂ cut off the previous one, ▢ HUD):")
                 for p in replayPrompts {
@@ -153,6 +196,17 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--route" {
                     let along = (p["along"] as? NSNumber)?.floatValue
                     let kind = p["kind"] as? String == "speech" ? ((p["interruptedPrevious"] as? Bool) == true ? "🔊✂" : "🔊") : "▢"
                     print(String(format: "     t=%6.1f along=%@ %@ %@", t, along.map { String(format: "%5.1f", $0) } ?? "    -", kind, p["text"] as? String ?? ""))
+                }
+            }
+            if !replayTaps.isEmpty, routeIndex == 0 {
+                print("   miniature taps (t < 0: before this run):")
+                for tap in replayTaps {
+                    func xyz(_ key: String) -> String {
+                        guard let v = tap[key] as? [NSNumber], v.count == 3 else { return "-" }
+                        return String(format: "(%.2f, %.2f, %.2f)", v[0].floatValue, v[1].floatValue, v[2].floatValue)
+                    }
+                    print(String(format: "     t=%6.1f %@ tapped %@ → %@ %@", (tap["t"] as? NSNumber)?.doubleValue ?? 0,
+                                 tap["storey"] as? String ?? "", xyz("tapped"), xyz("result"), tap["poiName"] as? String ?? ""))
                 }
             }
             print("   turns: " + maneuvers.map { String(format: "%@%@@%.1f(y %.2f)", $0.onLanding ? "landing:" : "", $0.kind.rawValue, $0.distanceFromStart, $0.position.y) }.joined(separator: " "))

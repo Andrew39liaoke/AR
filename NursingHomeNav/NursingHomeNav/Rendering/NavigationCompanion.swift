@@ -21,7 +21,7 @@ final class NavigationCompanion {
     let root = Entity()
 
     /// Speaks a line (wired to `NavigationVoice`). The companion shows the same text in its bubble.
-    var speak: ((String) -> Void)?
+    var speak: ((String, SpeechPriority) -> Void)?
 
     var isEnabled = true {
         didSet {
@@ -158,8 +158,8 @@ final class NavigationCompanion {
 
     /// Speaks `text` and shows it in the bubble. Navigation prompts go through here so they never overlap the
     /// companion's own lines.
-    func say(_ text: String, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        speak?(text)
+    func say(_ text: String, priority: SpeechPriority = .guidance, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        speak?(text, priority)
         let duration = 0.6 + Double(text.count) * 0.27
         speechBusyUntil = now + duration
         showBubble(text, for: duration + 2)
@@ -178,6 +178,7 @@ final class NavigationCompanion {
             case .uTurn: return "我们要掉头了，跟着我"
             default: return "前面\(kind.actionText)，跟着我走"
             }
+        case .turnThenStairs(let turn, let stairs): return "前面\(turn.actionText)，然后\(stairs.actionText)，扶好扶手"
         case .landingTurn(let kind):
             return kind == .uTurn ? "到平台后转过身，扶好扶手继续走" : "到平台后\(kind.actionText)，扶好扶手"
         case .approaching: return "快到了，就在前面"
@@ -260,7 +261,7 @@ final class NavigationCompanion {
             if waitingSince == nil { waitingSince = now }
             if let since = waitingSince, now - since > 4, now - lastWaitPrompt > 20, now > speechBusyUntil {
                 lastWaitPrompt = now
-                say(update.lateralDistanceFromRoute > 1.0 ? "我在这儿，往我这边走" : "别着急，我在这儿等你", now: now)
+                say(update.lateralDistanceFromRoute > 1.0 ? "我在这儿，往我这边走" : "别着急，我在这儿等你", priority: .info, now: now)
             }
         } else {
             waitingSince = nil
@@ -271,7 +272,7 @@ final class NavigationCompanion {
            let index = passing.firstIndex(where: { !$0.spoken && userS >= $0.distance - 2.0 && userS <= $0.distance + 1.0 }) {
             passing[index].spoken = true
             let poi = passing[index]
-            say("\(poi.side < 0 ? "左" : "右")手边是\(poi.name)。\(poi.line)", now: now)
+            say("\(poi.side < 0 ? "左" : "右")手边是\(poi.name)。\(poi.line)", priority: .info, now: now)
             gesture = (now + 3.0, poi.position, poi.side)
         }
         // Drop POIs the user has passed without hearing (e.g. a turn prompt took the slot).

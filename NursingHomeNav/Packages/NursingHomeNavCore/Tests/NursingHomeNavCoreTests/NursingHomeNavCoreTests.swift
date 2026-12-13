@@ -1485,7 +1485,7 @@ struct NavigationSessionTests {
         #expect(fa.directionText == "正前方")
         #expect(ahead.instruction == "目的地在正前方 1.5 米")
         #expect(ahead.announcements == [.finalApproach("正前方")])
-        #expect(session.spokenText(for: .finalApproach("正前方")) == "目的地在正前方，还有两米，请慢慢走")
+        #expect(session.spokenText(for: .finalApproach("正前方")) == "目的地就在正前方")
 
         // Facing north with the door 1 m to the east → right side; no second announcement.
         let right = session.update(userFloorPosition: goal + SIMD3(-1, 0, 0), userForward: SIMD3(0, 0, -1), now: 3)
@@ -2592,7 +2592,7 @@ private extension simd_float4x4 {
 struct StackedFloorModelTests {
     /// Two 6 × 6 m storeys 3.2 m apart (1 m grid); the 1st floor has a 2 × 4 m block (x 2–4, z 1–5) that is not
     /// walkable; a stairs ramp polygon between them is not part of either slab.
-    private static func scene() -> (NavMeshWalkableRegion, [FloorCluster]) {
+    static func scene() -> (NavMeshWalkableRegion, [FloorCluster]) {
         var vertices: [SIMD3<Float>] = []
         var polys: [[Int]] = []
         func grid(_ y: Float, hole: ((Float) -> Bool, (Float) -> Bool)?) {
@@ -2638,6 +2638,17 @@ struct StackedFloorModelTests {
         #expect(path.count == 11 && abs(path[5].y - 0.05) < 1e-6 && abs(path[10].y - 0.1) < 1e-6)
     }
 
+    @Test("Goals stay on the storey's own floor, never on a stairs ramp beside it")
+    func goalOnOwnFloor() throws {
+        let (region, floors) = Self.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors))
+        #expect(model.storeys[0].polygonIDs.isDisjoint(with: model.storeys[1].polygonIDs))
+        // Over the stairs ramp beside the 1st floor (x 6–9): the goal is the floor's edge, not the ramp.
+        let edge = try #require(model.goal(storey: 0, at: SIMD2(6.3, 0.5), region: region, maxDistance: 0.6))
+        #expect(edge.x <= 6 && abs(edge.y) < 1e-4)
+        #expect(model.goal(storey: 0, at: SIMD2(6.7, 0.5), region: region, maxDistance: 0.6) == nil)
+    }
+
     @Test("Tapped spots: walkable floor of that storey, nothing where the slab has a gap; names")
     func picking() throws {
         let (region, floors) = Self.scene()
@@ -2653,5 +2664,183 @@ struct StackedFloorModelTests {
         let poi = NamedPOI(name: "活动室", category: .activityRoom, floorID: 2, positionInMap: SIMD3(4, 3.2, 3))
         #expect(StackedFloorModel.destinationName(for: up, storeyLabel: "2楼", pois: [poi]) == "活动室附近")
         #expect(StackedFloorModel.destinationName(for: down, storeyLabel: "1楼", pois: [poi]) == "1楼所选位置")
+    }
+}
+
+@Suite("Run log: miniature taps")
+struct MiniatureTapLogTests {
+    @Test("Taps are kept in order, rounded, and old logs without them still decode")
+    func taps() throws {
+        var recorder = NavigationRunRecorder(
+            mapID: UUID(), mapName: "m", targetID: UUID(), targetName: "2楼所选位置",
+            targetPosition: SIMD3(1, 2.6, 1), startPosition: .zero, route: [.zero, SIMD3(1, 2.6, 1)],
+            routeLength: 5, relocalizeSeconds: nil, reusedAlignment: true)
+        recorder.recordMiniatureTap(NavigationRunLog.MiniatureTap(t: -3.14159, storey: "2楼", tapped: SIMD3(1, 2.6, 1.2),
+                                                                  result: SIMD3(1, 2.6, 1), poiName: nil))
+        recorder.recordMiniatureTap(NavigationRunLog.MiniatureTap(t: 4, storey: "1楼", tapped: SIMD3(9, -1.5, 9),
+                                                                  result: nil, poiName: nil))
+        let taps = try #require(recorder.log.miniatureTaps)
+        #expect(taps.map(\.storey) == ["2楼", "1楼"] && taps[0].t < 0 && abs(taps[0].t + 3.14) < 0.01 && taps[1].result == nil)
+        let data = try JSONEncoder().encode(recorder.log)
+        let decoded = try JSONDecoder().decode(NavigationRunLog.self, from: data)
+        #expect(decoded.miniatureTaps == recorder.log.miniatureTaps)
+        // A log written before taps were recorded.
+        var object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "miniatureTaps")
+        let old = try JSONDecoder().decode(NavigationRunLog.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(old.miniatureTaps == nil)
+    }
+}
+
+@Suite("Miniature: confirming the right goal")
+struct MiniaturePickTests {
+    @Test("Already there only on the same storey")
+    func alreadyAt() {
+        let config = NavigationSession.Configuration()
+        let feet = SIMD3<Float>(8.3, -1.5195, -1.9)
+        #expect(config.isAlreadyAt(SIMD3(8.6, -1.5195, -1.9), feet: feet))          // 0.3 m away
+        #expect(!config.isAlreadyAt(SIMD3(8.3, 2.6094, -1.9), feet: feet))          // straight above
+        #expect(!config.isAlreadyAt(feet, feet: SIMD3(8.3, 2.6094, -1.9)))          // straight below
+        #expect(!config.isAlreadyAt(SIMD3(9.0, -1.5195, -1.9), feet: feet))
+    }
+
+    @Test("A pick is only valid for the map and storey on show; its snap offset is reported")
+    func validity() {
+        let map = UUID()
+        let pick = MiniaturePick(mapID: map, floorID: 2, storeyLabel: "2楼", name: "2楼所选位置",
+                                 tapped: SIMD3(1.7632, 2.57, 3.7127), point: SIMD3(1.7445, 2.6, 4.1824), poiID: nil)
+        #expect(abs(pick.snapOffset - 0.470) < 0.001)
+        #expect(pick.problem(mapID: map, isHidden: false) == nil)
+        #expect(pick.problem(mapID: UUID(), isHidden: false) == .otherMap)
+        #expect(pick.problem(mapID: nil, isHidden: false) == .otherMap)
+        #expect(pick.problem(mapID: map, isHidden: true) == .miniatureHidden)
+    }
+
+    @Test("Every event is on disk as soon as it is appended")
+    func log() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = try MiniatureLogWriter(rootURL: root)
+        var tap = MiniatureEvent(t: 1.234, kind: .tap)
+        tap.storey = "2楼"
+        tap.tapped = SIMD3(1, 2.5, 3)
+        tap.hitHeight = 0.01
+        try writer.append(MiniatureEvent(t: 0, kind: .open))
+        #expect(try MiniatureLogWriter.read(writer.url).count == 1)
+        try writer.append(tap)
+        let events = try MiniatureLogWriter.read(writer.url)
+        #expect(events.map(\.kind) == [.open, .tap] && events[1] == tap && events[1].result == nil && events[1].t == 1.23)
+    }
+}
+
+@Suite("Choosing a spot on the whole building")
+struct ChoosingOnBuildingTests {
+    @Test("Lifted storeys: seen from the front, no slab hides another", arguments: [0, 37, 90, 200])
+    func clearGap(degrees: Float) throws {
+        let (region, floors) = StackedFloorModelTests.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors, size: 0.28))
+        let a = degrees * .pi / 180, away = SIMD2<Float>(sin(a), -cos(a)), elevation = Float(40) * .pi / 180
+        let gap = model.clearGap(away: away, elevation: elevation, margin: 0.03)
+        // Height on the retina: up the slab counts sin, up the building cos.
+        func seen(_ i: Int) -> [Float] {
+            model.storeys[i].positions.map { simd_dot(SIMD2($0.x, $0.z), away) * sin(elevation) + Float(i) * gap * cos(elevation) }
+        }
+        let free = try #require(seen(1).min()) - (try #require(seen(0).max()))
+        #expect(abs(free - 0.03) < 1e-4)
+        #expect(model.clearGap(away: away, elevation: 0.01, margin: 0) == model.storeyGap)
+        let e = model.extent(storey: 1, away: SIMD2(0, -1))
+        #expect(abs(e.lo.x + 0.14) < 1e-4 && abs(e.hi.y - 0.14) < 1e-4)
+    }
+
+    @Test("A finger that went through the slab, or hovers over it, means the spot it covers")
+    func lineOfSight() throws {
+        let (region, floors) = StackedFloorModelTests.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors, size: 0.28))
+        let spot = SIMD3<Float>(0.05, 0, -0.03), eye = SIMD3<Float>(0.1, 0.4, 0.48)
+        let expected = try #require(model.mapPoint(storey: 1, model: spot))
+        for past in [Float(-0.04), 0, 0.04] {
+            let finger = spot + simd_normalize(spot - eye) * past
+            let seen = try #require(model.mapPoint(storey: 1, seenAt: finger, from: eye))
+            #expect(simd_distance(seen, expected) < 1e-3)
+        }
+        #expect(model.mapPoint(storey: 1, seenAt: SIMD3(0, 0.5, 0), from: eye) == nil)
+    }
+}
+
+@Suite("Spoken guidance does not cut itself off")
+struct SpeechQueueTests {
+    @Test("A more important line cuts in; a less important one waits, and is given up when out of date")
+    func importance() {
+        var q = SpeechQueue()
+        #expect(q.add("左手边是餐厅", priority: .info, now: 0) == [.speak("左手边是餐厅", interrupting: false)])
+        #expect(q.add("前面上楼梯", priority: .safety, now: 1) == [.speak("前面上楼梯", interrupting: true)])
+        #expect(q.add("前面右转", priority: .guidance, now: 1.5) == [])
+        #expect(q.nextDeadline == 4)
+        #expect(q.advance(now: 3.9) == [])
+        #expect(q.advance(now: 4) == [.skipped("前面右转")])
+        #expect(q.finished(now: 5) == [] && q.nextDeadline == nil)
+    }
+
+    @Test("Lines of the same importance let each other finish for a moment, then the newer one cuts in")
+    func sameImportance() {
+        var q = SpeechQueue()
+        _ = q.add("还有三级", priority: .urgent, now: 0)
+        #expect(q.add("最后一级", priority: .urgent, now: 1) == [])
+        #expect(q.finished(now: 1.3) == [.speak("最后一级", interrupting: false)])
+        _ = q.finished(now: 2.5)
+        _ = q.add("我带你去餐厅", priority: .guidance, now: 3)
+        #expect(q.add("前面右转", priority: .guidance, now: 4) == [])
+        #expect(q.add("前面左转", priority: .guidance, now: 4.5) == [.skipped("前面右转")])
+        #expect(q.advance(now: 6) == [.speak("前面左转", interrupting: true)])
+    }
+
+    @Test("A voice that never reports its end does not block the queue for ever")
+    func lostEnd() {
+        var q = SpeechQueue()
+        _ = q.add("最后一级", priority: .urgent, now: 0)
+        #expect(q.add("快到了", priority: .guidance, now: 60) == [.speak("快到了", interrupting: false)])
+    }
+
+    /// 4 m, a turn, 1.2 m, then a 1.5 m climb and 0.8 m to the goal.
+    private static func stairsSession(turned: Bool) -> NavigationSession {
+        let corner = SIMD3<Float>(0, 0, -4)
+        let foot = turned ? SIMD3<Float>(1.2, 0, -4) : SIMD3<Float>(0, 0, -5.2)
+        let dir = turned ? SIMD3<Float>(1, 0, 0) : SIMD3<Float>(0, 0, -1)
+        let top = foot + dir * 2.4 + SIMD3(0, 1.5, 0)
+        let route = PathPostProcessor().process(rawPoints: [.zero, corner, foot, top, top + dir * 0.8])
+        return NavigationSession(targetID: UUID(), targetName: "餐厅", route: route, maneuvers: RouteManeuverBuilder().maneuvers(for: route), now: 0)
+    }
+
+    @Test("Stairs are announced 3.5 m ahead, in one line with a sharp turn in between")
+    func stairsAhead() {
+        var plain = Self.stairsSession(turned: false)
+        #expect(plain.update(userFloorPosition: [0, 0, -1.5], now: 1).announcements == [])
+        #expect(plain.update(userFloorPosition: [0, 0, -1.8], now: 2).announcements == [.maneuver(.stairsUp)])
+        var turned = Self.stairsSession(turned: true)
+        // From the start (the turn is 4 m ahead) the turn alone, then the stairs without repeating it.
+        #expect(turned.update(userFloorPosition: .zero, now: 1).announcements == [.maneuver(.turnRight)])
+        #expect(turned.update(userFloorPosition: [0, 0, -2], now: 2).announcements == [.maneuver(.stairsUp)])
+        var late = Self.stairsSession(turned: true)
+        #expect(late.update(userFloorPosition: [0, 0, -2], now: 1).announcements == [.turnThenStairs(turn: .turnRight, stairs: .stairsUp)])
+        #expect(late.update(userFloorPosition: [0, 0, -3], now: 2).announcements == [])
+    }
+
+    @Test("A turn past the top of the stairs is said once the last step is taken")
+    func turnAfterStairs() {
+        let top = SIMD3<Float>(0, 1.5, -4.4)
+        let route = PathPostProcessor().process(rawPoints: [.zero, [0, 0, -2], top, top + [0, 0, -1], top + [8, 0, -1]])
+        var session = NavigationSession(targetID: UUID(), targetName: "餐厅", route: route, maneuvers: RouteManeuverBuilder().maneuvers(for: route), now: 0)
+        #expect(session.update(userFloorPosition: .zero, now: 1).announcements == [.maneuver(.stairsUp)])
+        #expect(session.update(userFloorPosition: [0, 1, -3.6], now: 2).announcements == [])
+        #expect(session.update(userFloorPosition: top, now: 3).announcements == [.maneuver(.turnRight)])
+    }
+
+    @Test("On the stairs nothing is said about the goal; right after the last step it is")
+    func goalAfterStairs() {
+        var session = Self.stairsSession(turned: false)
+        _ = session.update(userFloorPosition: [0, 0, -3], now: 1)
+        let nearTop = session.update(userFloorPosition: [0, 1.2, -7.12], now: 2)
+        #expect(nearTop.remainingDistance < 2 && nearTop.announcements == [])
+        #expect(session.update(userFloorPosition: [0, 1.5, -7.65], now: 3).announcements == [.finalApproach("前方")])
     }
 }
