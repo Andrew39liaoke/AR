@@ -136,6 +136,8 @@ struct ControlPanelView: View {
                     }
                 }
             }
+
+            if let frames = coordinator.frameSummary { smoothness(frames) }
         }
     }
 
@@ -303,7 +305,7 @@ struct ControlPanelView: View {
             .controlSize(.large)
         }
         .confirmationDialog("清空这张地图的全部导航测试记录？", isPresented: $confirmClearLogs, titleVisibility: .visible) {
-            Button("清空记录", role: .destructive) { coordinator.clearNavigationRunLogs() }
+            Button("清空记录", role: .destructive) { Task { await coordinator.clearNavigationRunLogs() } }
         }
     }
 
@@ -338,7 +340,7 @@ struct ControlPanelView: View {
                     .font(.headline)
                 Spacer()
                 Button {
-                    coordinator.exportNavigationRunLogs()
+                    Task { await coordinator.exportNavigationRunLogs() }
                 } label: {
                     Label("导出", systemImage: "square.and.arrow.up")
                 }
@@ -400,6 +402,44 @@ struct ControlPanelView: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    /// Whether the last navigation stuttered, by what the miniature showed.
+    private func smoothness(_ summary: FrameSummary) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("上次导航的流畅度（屏幕每秒 \(Int(summary.refreshRate)) 帧）\(summary.thermal >= 2 ? " · 头显发热，可能自动降速" : "")")
+                .font(.subheadline.bold())
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 4) {
+                GridRow {
+                    Text("小楼")
+                    Text("时长")
+                    Text("每秒帧数")
+                    Text("每分钟掉帧")
+                    Text("最长停顿")
+                    Text("结论")
+                }
+                .foregroundStyle(.secondary)
+                ForEach(summary.rows, id: \.miniature) { row in
+                    GridRow {
+                        Text(row.miniature == .hidden ? "没显示" : (row.miniature == .slabs ? "彩色楼板" : "沙盘"))
+                        Text(String(format: "%.0f 秒", row.seconds))
+                        Text(String(format: "%.0f", row.framesPerSecond))
+                        Text(String(format: "%.0f（%.1f%%）", row.missedPerMinute, row.missedShare * 100))
+                        Text(String(format: "%.0f 毫秒", row.worstMs))
+                        switch row.verdict {
+                        case .tooShort: Text("太短，看不准").foregroundStyle(.secondary)
+                        case .smooth: Text("流畅").foregroundStyle(.green)
+                        case .occasional: Text("偶尔掉帧").foregroundStyle(.yellow)
+                        case .stutters: Text("卡顿").foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+            .font(.caption.monospacedDigit())
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private static func runDetail(_ run: NavigationRunLog) -> String {

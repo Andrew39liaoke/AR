@@ -65,6 +65,9 @@ final class NavigationGuideRenderer {
     private var standSpot: Entity?
     private var lastFinalDecimeters: Int?
     private var animationTask: Task<Void, Never>?
+    /// The part of the route out of sight at the start, built over the next frames.
+    private var waitingParts: [() -> Void] = []
+    private var buildTask: Task<Void, Never>?
 
     private lazy var ringMesh: MeshResource? = try? Self.ringMesh(innerRadius: 0.40, outerRadius: 0.45)
 
@@ -119,9 +122,14 @@ final class NavigationGuideRenderer {
             return floorHeight?(p) ?? p.y
         }
 
+        // Only what can be seen now; the rest a few pieces per frame, so that setting off never holds up the picture.
         buildArrows(route: route)
         buildMarkers(route: route)
-        installDestination(at: SIMD3(end.x, height(at: route.totalLength), end.z), title: targetName, subtitle: nil)
+        build(at: route.totalLength) { [weak self] in
+            guard let self else { return }
+            installDestination(at: SIMD3(end.x, height(at: route.totalLength), end.z), title: targetName, subtitle: nil)
+        }
+        buildWaitingParts()
         applyVisibility()
         startAnimating()
     }
@@ -198,6 +206,23 @@ final class NavigationGuideRenderer {
 
     // MARK: - Layout
 
+    /// Runs `part` now when `distance` along the route is in view (with a margin), else in a later frame.
+    private func build(at distance: Float, _ part: @escaping () -> Void) {
+        if distance <= along + lookAhead + 2 { part() } else { waitingParts.append(part) }
+    }
+
+    private func buildWaitingParts() {
+        guard !waitingParts.isEmpty else { return }
+        buildTask = Task { [weak self] in
+            while true {
+                try? await Task.sleep(for: .milliseconds(15))
+                guard !Task.isCancelled, let self, !self.waitingParts.isEmpty else { return }
+                for part in self.waitingParts.prefix(4) { part() }
+                self.waitingParts.removeFirst(min(4, self.waitingParts.count))
+            }
+        }
+    }
+
     /// Arrows every `arrowSpacing` along each polyline segment (first one half a spacing in), oriented along
     /// the segment. Arrows within 0.8 m of a step are chevrons, all others straight (as in VisionArrowDemo the
     /// turn is shown only by the sign above the corner marker).
@@ -220,33 +245,39 @@ final class NavigationGuideRenderer {
         }
 
         for placement in placements where !(stairPlan?.covers(placement.distance) ?? false) {
-            let asset: WayfindingAsset = steps.contains(where: { abs($0 - placement.distance) < 0.8 }) ? .stairs : .straight
-            let entity = Entity()
-            entity.name = "NavArrow"
-            entity.addChild(WayfindingModels.instance(asset) ?? Self.fallbackArrow(asset))
-            let y = height(at: placement.distance) + arrowLift
-            entity.position = SIMD3(placement.position.x, y, placement.position.z)
-            entity.orientation = simd_quatf(angle: atan2(-placement.direction.x, -placement.direction.z), axis: [0, 1, 0])
-            entity.components.set(OpacityComponent(opacity: 0))
-            entity.isEnabled = false
-            root.addChild(entity)
-            arrows.append(ArrowItem(entity: entity, distance: placement.distance))
+            build(at: placement.distance) { [weak self] in
+                guard let self else { return }
+                let asset: WayfindingAsset = steps.contains(where: { abs($0 - placement.distance) < 0.8 }) ? .stairs : .straight
+                let entity = Entity()
+                entity.name = "NavArrow"
+                entity.addChild(WayfindingModels.instance(asset) ?? Self.fallbackArrow(asset))
+                let y = height(at: placement.distance) + arrowLift
+                entity.position = SIMD3(placement.position.x, y, placement.position.z)
+                entity.orientation = simd_quatf(angle: atan2(-placement.direction.x, -placement.direction.z), axis: [0, 1, 0])
+                entity.components.set(OpacityComponent(opacity: 0))
+                entity.isEnabled = false
+                root.addChild(entity)
+                arrows.append(ArrowItem(entity: entity, distance: placement.distance))
+            }
         }
 
         // Staircases: a chevron flat on each tread / evenly on landings, at the surface's own height.
         for chevron in stairPlan?.chevrons ?? [] {
-            let entity = Entity()
-            entity.name = "NavStairChevron"
-            let model = WayfindingModels.instance(.stairs) ?? Self.fallbackArrow(.stairs)
-            model.scale *= SIMD3(repeating: stairChevronScale * (chevron.caution ? 1.15 : 1))
-            if chevron.caution { Self.tintCaution(model) }
-            entity.addChild(model)
-            entity.position = chevron.position + SIMD3(0, arrowLift, 0)
-            entity.orientation = simd_quatf(angle: atan2(-chevron.direction.x, -chevron.direction.z), axis: [0, 1, 0])
-            entity.components.set(OpacityComponent(opacity: 0))
-            entity.isEnabled = false
-            root.addChild(entity)
-            arrows.append(ArrowItem(entity: entity, distance: chevron.distanceFromStart, onStairs: true))
+            build(at: chevron.distanceFromStart) { [weak self] in
+                guard let self else { return }
+                let entity = Entity()
+                entity.name = "NavStairChevron"
+                let model = WayfindingModels.instance(.stairs) ?? Self.fallbackArrow(.stairs)
+                model.scale *= SIMD3(repeating: stairChevronScale * (chevron.caution ? 1.15 : 1))
+                if chevron.caution { Self.tintCaution(model) }
+                entity.addChild(model)
+                entity.position = chevron.position + SIMD3(0, arrowLift, 0)
+                entity.orientation = simd_quatf(angle: atan2(-chevron.direction.x, -chevron.direction.z), axis: [0, 1, 0])
+                entity.components.set(OpacityComponent(opacity: 0))
+                entity.isEnabled = false
+                root.addChild(entity)
+                arrows.append(ArrowItem(entity: entity, distance: chevron.distanceFromStart, onStairs: true))
+            }
         }
     }
 
@@ -258,43 +289,46 @@ final class NavigationGuideRenderer {
         for marker in waypointPlanner.markers(for: route, maneuvers: maneuvers) {
             let landing = marker.turnKind == nil ? nil : stairPlan?.landing(at: marker.distanceFromStart)
             if stairPlan?.covers(marker.distanceFromStart) == true && landing == nil { continue }
-            let y = landing?.y ?? height(at: marker.distanceFromStart)
-            let position = SIMD3(marker.position.x, y, marker.position.z)
-            let entity = Entity()
-            entity.name = "NavWaypoint"
-            if let beacon = WayfindingModels.instance(.waypoint) {
-                entity.addChild(beacon)
-                WayfindingModels.playLoopingAnimation(in: beacon)
-            } else {
-                entity.addChild(Self.fallbackBeacon(color: .systemYellow))
+            build(at: marker.distanceFromStart) { [weak self] in
+                guard let self else { return }
+                let y = landing?.y ?? height(at: marker.distanceFromStart)
+                let position = SIMD3(marker.position.x, y, marker.position.z)
+                let entity = Entity()
+                entity.name = "NavWaypoint"
+                if let beacon = WayfindingModels.instance(.waypoint) {
+                    entity.addChild(beacon)
+                    WayfindingModels.playLoopingAnimation(in: beacon)
+                } else {
+                    entity.addChild(Self.fallbackBeacon(color: .systemYellow))
+                }
+                var cuePivot: Entity?
+                if let kind = marker.turnKind {
+                    let asset: WayfindingAsset = kind.isLeftTurn ? .turnLeft : .turnRight
+                    let arrow = WayfindingModels.instance(asset) ?? Self.fallbackArrow(asset)
+                    // Flat arrows point along −Z; rotating 90° about X makes the tip point up with the face
+                    // toward +Z (the user, after `face(toward:)`), so a left turn still bends to the user's left.
+                    arrow.orientation = simd_quatf(angle: .pi / 2, axis: [1, 0, 0])
+                    arrow.scale = SIMD3(repeating: MarkerStyle.turnCueScale)
+                    let pivot = Entity()
+                    pivot.name = "NavTurnCue"
+                    pivot.position.y = MarkerStyle.turnCueHeight
+                    pivot.components.set(NavTurnCueComponent(height: MarkerStyle.turnCueHeight))
+                    pivot.components.set(OpacityComponent(opacity: 0))
+                    pivot.addChild(arrow)
+                    entity.addChild(pivot)
+                    cuePivot = pivot
+                }
+                entity.position = position
+                entity.isEnabled = false
+                root.addChild(entity)
+                markers.append(MarkerItem(
+                    entity: entity,
+                    distance: marker.distanceFromStart,
+                    visibleUntil: marker.visibleUntil,
+                    turnCue: cuePivot,
+                    position: position
+                ))
             }
-            var cuePivot: Entity?
-            if let kind = marker.turnKind {
-                let asset: WayfindingAsset = kind.isLeftTurn ? .turnLeft : .turnRight
-                let arrow = WayfindingModels.instance(asset) ?? Self.fallbackArrow(asset)
-                // Flat arrows point along −Z; rotating 90° about X makes the tip point up with the face
-                // toward +Z (the user, after `face(toward:)`), so a left turn still bends to the user's left.
-                arrow.orientation = simd_quatf(angle: .pi / 2, axis: [1, 0, 0])
-                arrow.scale = SIMD3(repeating: MarkerStyle.turnCueScale)
-                let pivot = Entity()
-                pivot.name = "NavTurnCue"
-                pivot.position.y = MarkerStyle.turnCueHeight
-                pivot.components.set(NavTurnCueComponent(height: MarkerStyle.turnCueHeight))
-                pivot.components.set(OpacityComponent(opacity: 0))
-                pivot.addChild(arrow)
-                entity.addChild(pivot)
-                cuePivot = pivot
-            }
-            entity.position = position
-            entity.isEnabled = false
-            root.addChild(entity)
-            markers.append(MarkerItem(
-                entity: entity,
-                distance: marker.distanceFromStart,
-                visibleUntil: marker.visibleUntil,
-                turnCue: cuePivot,
-                position: position
-            ))
         }
     }
 
@@ -464,6 +498,9 @@ final class NavigationGuideRenderer {
     }
 
     private func clearRouteEntities() {
+        buildTask?.cancel()
+        buildTask = nil
+        waitingParts.removeAll()
         for arrow in arrows { arrow.entity.removeFromParent() }
         for marker in markers { marker.entity.removeFromParent() }
         arrows.removeAll()

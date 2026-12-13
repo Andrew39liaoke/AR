@@ -280,7 +280,7 @@ enum SemanticMapEntityBuilder {
         return disk
     }
 
-    private static func makeLayerMaterial(layer: MapVisualLayer, style: MapRenderStyle) -> any RealityKit.Material {
+    static func makeLayerMaterial(layer: MapVisualLayer, style: MapRenderStyle) -> any RealityKit.Material {
         let c = layer.rgbColor
         let baseTint = UIColor(red: CGFloat(c.x), green: CGFloat(c.y), blue: CGFloat(c.z), alpha: 1.0)
 

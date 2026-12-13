@@ -145,6 +145,12 @@ final class AppCoordinator {
 
     // Stacked floor miniature (叠层小楼模型) while navigating; any walkable spot on it can be picked as the goal.
     let floorMiniature = FloorMiniatureRenderer()
+    /// The scanned rooms for the miniature (沙盘) of the map last baked or navigated; read from the map's cache, or
+    /// made from the scan in the background.
+    private var sandboxWork: (mapID: UUID, task: Task<StoreySandbox?, Never>)?
+    private let frames = FrameRecorder()
+    /// How smooth the last navigation was, with and without the miniature.
+    private(set) var frameSummary: FrameSummary?
     private(set) var isFloorMiniatureShown = false
     /// Hidden while the user is on the stairs (it would cover the steps).
     private(set) var isFloorMiniatureHiddenOnStairs = false
@@ -157,7 +163,9 @@ final class AppCoordinator {
     private(set) var isMiniatureChoosing = false
     /// The marker being dragged while choosing: which storey, the map X, Z it started from, where the hand
     /// started, and how far it moves with the hand (a marker already set moves at half speed, to fine-tune it).
-    private var miniatureDrag: (storey: Int, base: SIMD2<Float>, hand: SIMD2<Float>, gain: Float)?
+    private var miniatureDrag: (storey: Int, base: SIMD2<Float>, hand: SIMD2<Float>, gain: Float, inLoupe: Bool)?
+    /// The storey laid out facing the user while choosing; nil for the whole building.
+    private(set) var openStoreyLabel: String?
     /// Miniature taps made while no run log is open; handed to the next run's log.
     private var pendingMiniatureTaps: [(uptime: TimeInterval, tap: NavigationRunLog.MiniatureTap)] = []
     private var navigationOnStairs = false
@@ -259,6 +267,8 @@ final class AppCoordinator {
 
     // Navigation test logs (Documents/NavLogs)
     private let navLogStore = NavigationLogStore.defaultStore()
+    /// Run logs are written in the background, one after the other.
+    private var navLogWriting: Task<Void, Never>?
     private var runRecorder: NavigationRunRecorder?
     private var runStartUptime: TimeInterval = 0
     /// Relocalization info for the first walk after entering navigation.
@@ -288,6 +298,7 @@ final class AppCoordinator {
         }
         wireSensingCallbacks()
         refreshSavedMaps()
+        Task { frameSummary = await FrameRecorder.latestSummary() ?? frameSummary }
     }
 
     // MARK: - Map Library Operations
@@ -348,7 +359,26 @@ final class AppCoordinator {
         }
     }
 
+    private func frameUpdated() {
+        guard mode == .navigation, phase == .inspectingRealScale else {
+            frames.pause()
+            return
+        }
+        let shown = isFloorMiniatureShown && !isFloorMiniatureHiddenOnStairs
+        if shown, floorMiniature.isGliding, let pose = sensing.sampleDevicePose().pose {
+            _ = floorMiniature.follow(headPose: pose, now: ProcessInfo.processInfo.systemUptime)
+        }
+        frames.tick(miniature: !shown ? .hidden : (floorMiniature.hasSandbox ? .sandbox : .slabs)) { sensing.sampleDevicePose().pose?.translation }
+    }
+
+    private func finishFrameLog() {
+        frames.finish { [weak self] summary in
+            if let summary { self?.frameSummary = summary }
+        }
+    }
+
     func onImmersiveSpaceClosed() {
+        finishFrameLog()
         isImmersiveSpaceOpen = false
         mode = .mapping
         stopNavigation(silently: true)
@@ -361,6 +391,7 @@ final class AppCoordinator {
     }
 
     func returnToLibrary() {
+        finishFrameLog()
         stopNavigation(silently: true)
         closeFloorMiniature()
         floorMiniature.clear()
@@ -783,6 +814,7 @@ final class AppCoordinator {
         stopBackgroundLoop()
         workspaceRenderer.clearAllMapVisuals()
         mode = .navigation
+        frames.start { [weak self] in self?.frameUpdated() }
         phase = .processing
         highlightedPOIID = nil
         isRealScaleAligned = false
@@ -816,6 +848,9 @@ final class AppCoordinator {
                 region = bakedRegion
             }
             print(String(format: "[Nav] map ready in %.0f ms", Date().timeIntervalSince(loadStart) * 1000))
+            if let region, sandboxWork?.mapID != manifest.mapID {
+                prepareSandbox(manifest: manifest, region: region, cleaned: nil)
+            }
             guard region != nil else {
                 phase = .error("该地图没有生成可通行区域，无法导航。请先在建图中补扫地面。")
                 statusMessage = "该地图没有可通行区域，无法导航。"
@@ -831,7 +866,10 @@ final class AppCoordinator {
             }
 
             // Same map already aligned in this ARKit session: the world origin has not changed, reuse it.
-            refreshNavigationRunLogs()
+            navigationRunLogs.removeAll { $0.mapID != manifest.mapID }
+            Task { await refreshNavigationRunLogs() }
+            NavigationCompanion.prepare()
+            loadStairPlanes(mapID: manifest.mapID)
             if restoreSessionAlignment(mapID: manifest.mapID) {
                 pendingRelocalizeInfo = (nil, true)
                 statusMessage = manifest.pois.isEmpty ? statusMessage : "已沿用本次定位结果，请选择目的地。"
@@ -1009,6 +1047,7 @@ final class AppCoordinator {
         routeRequest += 1
         let request = routeRequest
         statusMessage = "正在规划去“\(poi.name)”的路线…"
+        var clock = StartClock()
         isComputingRoute = true
         let raw = await navEngine.computePath(from: feet, to: poi.navigationTarget)
         isComputingRoute = false
@@ -1033,8 +1072,10 @@ final class AppCoordinator {
             return
         }
         let (route, maneuvers) = built
+        clock.mark("path")
 
         finishRunLog(outcome: .cancelled)
+        clock.mark("last log")
         guideRenderer.clear()
         companion.clear()
         voice.clearWaiting()
@@ -1047,6 +1088,7 @@ final class AppCoordinator {
         if isMiniatureChoosing {
             // Chosen: the building can be turned again and shows the way.
             isMiniatureChoosing = false
+            openStoreyLabel = nil
             floorMiniature.setChoosing(false)
         }
         navigationHasArrived = false
@@ -1059,6 +1101,8 @@ final class AppCoordinator {
                              route.rawPoints.last?.x ?? 0, route.rawPoints.last?.y ?? 0, route.rawPoints.last?.z ?? 0)
         }
 
+        clock.mark("clear")
+
         navigationSession = NavigationSession(
             targetID: poi.id,
             targetName: poi.name,
@@ -1068,7 +1112,9 @@ final class AppCoordinator {
         )
         guideRenderer.show(route: route, maneuvers: maneuvers, targetName: poi.name, floorHeight: floorHeightSampler(),
                            stairPlan: prepareStairGuidance(for: route))
+        clock.mark("arrows")
         floorMiniature.setRoute(route.rawPoints)
+        clock.mark("miniature")
         companion.start(
             route: route,
             maneuvers: maneuvers,
@@ -1077,6 +1123,7 @@ final class AppCoordinator {
             pois: currentPOIs,
             floorHeight: floorHeightSampler()
         )
+        clock.mark("companion")
         if let mapID = activeManifest?.mapID {
             NavMeshDebugExporter.exportRoute(mapID: mapID, target: poi.name, start: feet, goal: poi.navigationTarget, path: route.rawPoints, worldFromMap: currentWorldFromMap)
         }
@@ -1107,6 +1154,7 @@ final class AppCoordinator {
             lastRouteAlong = 0
             saveRunLog()
         }
+        clock.mark("log")
         navigationRemainingMeters = route.totalLength
         navigationInstruction = "直行"
         statusMessage = "开始导航：前往“\(poi.name)”，约 \(Int(route.totalLength.rounded())) 米。"
@@ -1123,6 +1171,8 @@ final class AppCoordinator {
         } else {
             voice.speak("开始导航，前往\(poi.name)，约\(meters)米")
         }
+        clock.mark("speech")
+        runRecorder?.recordStart(clock.steps)
     }
 
     // MARK: - Stacked floor miniature (叠层小楼模型)
@@ -1145,6 +1195,7 @@ final class AppCoordinator {
             floorMiniature.install(model: model, connections: manifest.floorConnections ?? [], pois: currentPOIs)
             floorMiniature.setRoute(navigationSession?.route.rawPoints)
             floorMiniature.setPick(navigationDestination?.navigationTarget)
+            showSandboxOnMiniature(mapID: manifest.mapID)
         }
         if let pose = sensing.sampleDevicePose().pose {
             floorMiniature.place(headPose: pose)
@@ -1153,10 +1204,48 @@ final class AppCoordinator {
         let x = currentWorldFromMap.columns.0
         floorMiniature.resetView(mapYaw: atan2(-x.z, x.x))
         isMiniatureChoosing = false
+        openStoreyLabel = nil
         isFloorMiniatureShown = true
         openMiniatureLog()
         floorMiniature.setVisible(!isFloorMiniatureHiddenOnStairs)
         statusMessage = "小楼在左下方：拖动可以转动，双手捏合可以缩放。要选去处，请点右下角的“选择目的地”。"
+    }
+
+    /// Cuts the scan into storeys for the miniature, off the main actor and without holding anything up. Uses the
+    /// map's cache when there is one; a map saved by an older version is cleaned once more and then cached.
+    /// - Parameter cleaned: the cleaned scan when it was just made, which then replaces any cache.
+    private func prepareSandbox(manifest: BuildingMapManifest, region: NavMeshWalkableRegion, cleaned: CleanedBuildingGeometry?) {
+        let store = mapStore, cleaner = meshCleaner
+        sandboxWork = (manifest.mapID, Task.detached(priority: .utility) {
+            let start = Date()
+            if cleaned == nil, let cached = store.loadSandbox(mapID: manifest.mapID, manifest: manifest) {
+                print(String(format: "[Sandbox] %d triangles from the cache in %.0f ms", cached.triangleCount, Date().timeIntervalSince(start) * 1000))
+                return cached
+            }
+            guard let model = StackedFloorModel(region: region, floors: manifest.floors) else { return nil }
+            var layers = cleaned?.layeredMeshes
+            if layers == nil, let loaded = try? store.load(mapID: manifest.mapID) {
+                layers = cleaner.clean(chunks: loaded.chunks, planes: loaded.planes, walkedTrajectory: loaded.manifest.walkedTrajectory,
+                                       rooms: loaded.manifest.rooms).layeredMeshes
+            }
+            guard let layers else { return nil }
+            let sandbox = StoreySandbox(layers: layers, model: model, region: region, connections: manifest.floorConnections ?? [])
+            store.saveSandbox(sandbox, mapID: manifest.mapID, manifest: manifest)
+            print(String(format: "[Sandbox] %d triangles made in %.0f ms", sandbox.triangleCount, Date().timeIntervalSince(start) * 1000))
+            return sandbox
+        })
+    }
+
+    /// Puts the scanned rooms on the miniature once they are ready; until then it shows plain coloured slabs.
+    private func showSandboxOnMiniature(mapID: UUID) {
+        guard let work = sandboxWork, work.mapID == mapID, let region = navMeshRegion else { return }
+        Task {
+            let start = Date()
+            guard let sandbox = await work.task.value, await floorMiniature.show(sandbox, region: region) else { return }
+            let note = String(format: "%d triangles, shown after %.0f ms", sandbox.triangleCount, Date().timeIntervalSince(start) * 1000)
+            print("[Sandbox] \(note)")
+            logMiniature(.sandbox) { $0.note = note }
+        }
     }
 
     /// "选择目的地" on the HUD: shows the building if need be, ready for choosing.
@@ -1185,6 +1274,7 @@ final class AppCoordinator {
     func setMiniatureChoosing(_ choosing: Bool) {
         guard isFloorMiniatureShown, !isFloorMiniatureHiddenOnStairs || !choosing, choosing != isMiniatureChoosing else { return }
         isMiniatureChoosing = choosing
+        openStoreyLabel = nil
         miniatureDrag = nil
         if !choosing {
             routeRequest += 1
@@ -1192,7 +1282,20 @@ final class AppCoordinator {
         }
         floorMiniature.setChoosing(choosing)
         logMiniature(.choose) { $0.note = choosing ? "on" : "off" }
-        if choosing { statusMessage = "在小楼上点一下想去的地方，哪一层都可以。" }
+        if choosing { statusMessage = "点一下想去的那一层，也可以直接点想去的位置。" }
+    }
+
+    /// Lays a storey out facing the user, or (nil) goes back to the whole building. What was chosen is dropped: it
+    /// must never be confirmed from a storey it is not on.
+    func openMiniatureStorey(_ index: Int?) {
+        guard isMiniatureChoosing, index != floorMiniature.openStorey, let model = floorMiniature.model else { return }
+        miniatureDrag = nil
+        routeRequest += 1
+        discardPickedDestination()
+        floorMiniature.open(index)
+        openStoreyLabel = index.map { model.storeys[$0].label }
+        logMiniature(.storey) { $0.storey = openStoreyLabel }
+        statusMessage = openStoreyLabel.map { "这是\($0)。点一下想去的地方。" } ?? "点一下想去的那一层，也可以直接点想去的位置。"
     }
 
     func zoomFloorMiniature(multiplier: Float) { floorMiniature.zoom(by: multiplier) }
@@ -1209,6 +1312,7 @@ final class AppCoordinator {
     func closeFloorMiniature() {
         if isFloorMiniatureShown { logMiniature(.close) }
         isMiniatureChoosing = false
+        openStoreyLabel = nil
         miniatureDrag = nil
         floorMiniature.setChoosing(false)
         miniatureLog = nil
@@ -1285,9 +1389,16 @@ final class AppCoordinator {
             setMiniatureChoosing(true)
             return
         }
+        guard !floorMiniature.isMoving else { return }
+        if entity === floorMiniature.loupe.disc { return tapLoupe(at: point, source: source) }
         guard let index = floorMiniature.storey(of: entity), let model = floorMiniature.model else { return }
+        let opened = floorMiniature.openStorey
+        // A storey's sign, or the small building beside an opened storey.
+        if floorMiniature.isLabel(entity) || (opened != nil && opened != index) { return openMiniatureStorey(index) }
         let storey = model.storeys[index], at = SIMD2(point.x, point.y)
         guard let region = navMeshRegion, let tapped = miniatureMapPoint(storey: index, at: point) else { return }
+        // On the whole building the storey opens as well, so that the spot can be seen and corrected.
+        defer { if opened == nil { openWithPick(index) } }
         if let poi = floorMiniature.poi(storey: index, at: tapped) {
             logMiniatureTap(storey: storey.label, tapped: nil, result: poi.navigationTarget, poiName: poi.name)
             logMiniature(.tap) {
@@ -1306,10 +1417,42 @@ final class AppCoordinator {
         guard let goal else {
             routeRequest += 1
             discardPickedDestination()
-            statusMessage = "这里走不到，请点有颜色的地面。"
+            statusMessage = "这里走不到，请点在亮色地面上。"
             return
         }
         choose(goal, tapped: tapped, storey: index, poi: nil)
+    }
+
+    /// Opens a storey on which a spot has just been chosen (or not: then only the storey).
+    private func openWithPick(_ index: Int) {
+        let picked = pickedDestination
+        openMiniatureStorey(index)
+        guard let picked else { return }
+        pickedDestination = picked
+        floorMiniature.setPick(picked.point, magnified: .centered)
+    }
+
+    /// A tap in the magnifier: the goal is there; the picture stays, so that the next tap can correct it again.
+    private func tapLoupe(at point: SIMD3<Float>, source: String) {
+        guard let index = floorMiniature.openStorey, let model = floorMiniature.model, let region = navMeshRegion,
+              let xz = loupePoint(at: point) else { return }
+        let goal = model.goal(storey: index, at: xz, region: region, maxDistance: 0.5)
+        let tapped = SIMD3(xz.x, model.storeys[index].baseY, xz.y)
+        logMiniatureTap(storey: model.storeys[index].label, tapped: tapped, result: goal, poiName: nil)
+        logMiniature(.tap) {
+            $0.storey = model.storeys[index].label; $0.tapped = tapped; $0.result = goal; $0.note = source + ", loupe"
+        }
+        // The spot chosen before stays: it is still the one marked.
+        guard let goal else {
+            statusMessage = "这里走不到，请点在亮色地面上。"
+            return
+        }
+        choose(goal, tapped: tapped, storey: index, poi: nil, magnified: .still)
+    }
+
+    private func loupePoint(at point: SIMD3<Float>, clamped: Bool = false) -> SIMD2<Float>? {
+        guard let eye = sensing.sampleDevicePose().pose?.translation else { return nil }
+        return floorMiniature.loupePoint(seenAt: point, eye: eye, clamped: clamped)
     }
 
     /// The spot of a storey the user sees at `point` (in the panel's frame).
@@ -1318,7 +1461,8 @@ final class AppCoordinator {
         return floorMiniature.mapPoint(storey: storey, seenAt: point, eye: eye)
     }
 
-    private func choose(_ point: SIMD3<Float>, tapped: SIMD3<Float>?, storey index: Int, poi: NamedPOI?) {
+    private func choose(_ point: SIMD3<Float>, tapped: SIMD3<Float>?, storey index: Int, poi: NamedPOI?,
+                        magnified: FloorMiniatureRenderer.Magnifying = .centered) {
         guard let model = floorMiniature.model, let mapID = activeManifest?.mapID else { return }
         let storey = model.storeys[index]
         let name = poi?.name ?? StackedFloorModel.destinationName(for: point, storeyLabel: storey.label, pois: currentPOIs)
@@ -1327,49 +1471,60 @@ final class AppCoordinator {
         guard picked != pickedDestination else { return }
         routeRequest += 1 // a route still being computed was for the previous choice
         pickedDestination = picked
-        floorMiniature.setPick(point)
+        floorMiniature.setPick(point, magnified: magnified)
     }
 
-    /// A drag on the building has begun (`hand` in the panel's frame). While choosing it moves the marker: the one
-    /// already set if it was taken hold of, else one put where the finger went down.
+    /// A drag on the building has begun (`hand` in the panel's frame). On an opened storey it moves the marker: the
+    /// one already set if it was taken hold of, else one put where the finger went down. In the magnifier it always
+    /// moves the marker, by as much as the hand moves on the enlarged picture. The whole building is turned.
     func beginFloorMiniatureDrag(on entity: Entity, at hand: SIMD3<Float>) {
         miniatureDrag = nil
-        guard isMiniatureChoosing, let index = floorMiniature.storey(of: entity), let model = floorMiniature.model else { return }
+        guard isMiniatureChoosing, !floorMiniature.isMoving, let index = floorMiniature.openStorey, let model = floorMiniature.model else { return }
+        if entity === floorMiniature.loupe.disc {
+            guard let picked = pickedDestination, let at = loupePoint(at: hand, clamped: true) else { return }
+            miniatureDrag = (index, SIMD2(picked.point.x, picked.point.z), at, 1, true)
+            return
+        }
+        guard floorMiniature.storey(of: entity) == index, !floorMiniature.isLabel(entity) else { return }
         guard let start = miniatureMapPoint(storey: index, at: hand) else { return }
         let at = SIMD2(start.x, start.z)
         if let picked = pickedDestination, picked.floorID == model.storeys[index].floorID,
            picked.point.horizontalDistance(to: start) * floorMiniature.mmPerMeter <= 30 {
-            miniatureDrag = (index, SIMD2(picked.point.x, picked.point.z), at, 0.5)
+            miniatureDrag = (index, SIMD2(picked.point.x, picked.point.z), at, 0.5, false)
         } else {
-            miniatureDrag = (index, at, at, 1)
+            miniatureDrag = (index, at, at, 1, false)
         }
     }
 
     func dragFloorMiniature(previous: SIMD3<Float>, to: SIMD3<Float>) {
         guard isFloorMiniatureShown, !isFloorMiniatureHiddenOnStairs else { return }
-        guard isMiniatureChoosing else {
+        guard floorMiniature.openStorey != nil else {
             floorMiniature.turn(by: SIMD2(to.x - previous.x, to.y - previous.y))
             return
         }
-        guard let drag = miniatureDrag, let model = floorMiniature.model, let region = navMeshRegion,
-              let seen = miniatureMapPoint(storey: drag.storey, at: to) else { return }
-        let xz = drag.base + (SIMD2(seen.x, seen.z) - drag.hand) * drag.gain
+        guard let drag = miniatureDrag, let model = floorMiniature.model, let region = navMeshRegion else { return }
+        let seen = drag.inLoupe ? loupePoint(at: to, clamped: true) : miniatureMapPoint(storey: drag.storey, at: to).map { SIMD2($0.x, $0.z) }
+        guard let seen else { return }
+        let xz = drag.base + (seen - drag.hand) * drag.gain
         // Off the floor the marker waits at the edge nearest the finger.
         guard let goal = model.goal(storey: drag.storey, at: xz, region: region, maxDistance: 1.5) else { return }
-        choose(goal, tapped: nil, storey: drag.storey, poi: nil)
+        choose(goal, tapped: nil, storey: drag.storey, poi: nil, magnified: drag.inLoupe ? .still : .following)
     }
 
     func floorMiniatureDragEnded() {
-        if isMiniatureChoosing {
+        if floorMiniature.openStorey != nil {
             if let drag = miniatureDrag {
+                // The magnifier comes along once the marker is let go.
+                if let picked = pickedDestination { floorMiniature.setPick(picked.point, magnified: .centered) }
                 logMiniature(.adjust) {
                     $0.storey = pickedDestination?.storeyLabel
                     $0.tapped = SIMD3(drag.base.x, pickedDestination?.point.y ?? 0, drag.base.y)
                     $0.result = pickedDestination?.point
-                    $0.note = drag.gain < 1 ? "marker moved" : "marker put"
+                    $0.note = drag.inLoupe ? "loupe" : drag.gain < 1 ? "marker moved" : "marker put"
                 }
             }
         } else {
+            floorMiniature.turnEnded()
             logMiniature(.rotate) { $0.note = "drag" }
         }
         miniatureDrag = nil
@@ -1571,12 +1726,15 @@ final class AppCoordinator {
         return plan
     }
 
+    private func loadStairPlanes(mapID: UUID) {
+        guard stairPlanesCache?.mapID != mapID else { return }
+        stairPlanesCache = (mapID, mapStore.loadPlanes(mapID: mapID))
+    }
+
     /// Stair chevrons for `route` (nil when the route has no staircase).
     private func stairGuidePlan(for route: ProcessedRoute) -> StairGuidePlanner.Plan? {
         guard let mapID = activeManifest?.mapID else { return nil }
-        if stairPlanesCache?.mapID != mapID {
-            stairPlanesCache = (mapID, mapStore.loadPlanes(mapID: mapID))
-        }
+        loadStairPlanes(mapID: mapID)
         let plan = StairGuidePlanner().plan(route: route, planes: stairPlanesCache?.planes ?? [])
         return plan.stretches.isEmpty ? nil : plan
     }
@@ -1642,8 +1800,16 @@ final class AppCoordinator {
 
     private func saveRunLog() {
         guard let log = runRecorder?.log else { return }
-        try? navLogStore.save(log)
-        refreshNavigationRunLogs()
+        if let i = navigationRunLogs.firstIndex(where: { $0.id == log.id }) {
+            navigationRunLogs[i] = log
+        } else {
+            navigationRunLogs.insert(log, at: 0)
+        }
+        let store = navLogStore, previous = navLogWriting
+        navLogWriting = Task.detached(priority: .utility) {
+            await previous?.value
+            try? store.save(log)
+        }
     }
 
     private func finishRunLog(outcome: NavigationRunLog.Outcome) {
@@ -1655,11 +1821,21 @@ final class AppCoordinator {
         currentGroundTruthError = nil
     }
 
-    func refreshNavigationRunLogs() {
-        navigationRunLogs = navLogStore.loadAll(mapID: activeManifest?.mapID)
+    /// Reads the logs of the active map from disk (all of them: only when a map is opened or its logs cleared;
+    /// `saveRunLog` keeps the list up to date itself).
+    private func refreshNavigationRunLogs() async {
+        let mapID = activeManifest?.mapID, store = navLogStore, writing = navLogWriting
+        let logs = await Task.detached(priority: .userInitiated) {
+            await writing?.value
+            return store.loadAll(mapID: mapID)
+        }.value
+        guard activeManifest?.mapID == mapID else { return }
+        guard navLogWriting == writing else { return await refreshNavigationRunLogs() } // saved meanwhile
+        navigationRunLogs = logs
     }
 
-    func exportNavigationRunLogs() {
+    func exportNavigationRunLogs() async {
+        await navLogWriting?.value
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("NursingHomeNavLogs", isDirectory: true)
             .appendingPathComponent("导航测试记录_\(activeManifest?.displayName ?? "全部").json")
@@ -1667,10 +1843,11 @@ final class AppCoordinator {
         statusMessage = exportedNavLogURL == nil ? "导出导航记录失败。" : "已生成导航记录文件，可点“分享”发送。"
     }
 
-    func clearNavigationRunLogs() {
+    func clearNavigationRunLogs() async {
+        await navLogWriting?.value
         navLogStore.deleteAll(mapID: activeManifest?.mapID)
         exportedNavLogURL = nil
-        refreshNavigationRunLogs()
+        await refreshNavigationRunLogs()
         statusMessage = "已清空这张地图的导航测试记录。"
     }
 
@@ -2242,6 +2419,7 @@ final class AppCoordinator {
             return (region, NavMeshPathfinder(region: region, connections: connections))
         }.value
         navEngine.setWalkableRegion(region, pathfinder: pathfinder)
+        prepareSandbox(manifest: manifest, region: region, cleaned: cleaned)
         NavMeshDebugExporter.export(
             region: region,
             mapID: mapID,

@@ -1785,6 +1785,10 @@ struct NavigationRunLogTests {
         var cancelled = Self.recorder()
         cancelled.recordReroute(t: 1, position: .zero, newRouteLength: 9)
         cancelled.finish(outcome: .cancelled, t: 5)
+        var clock = StartClock()
+        clock.mark("path")
+        clock.mark("arrows")
+        cancelled.recordStart(clock.steps)
 
         let summary = NavigationRunSummary(runs: [arrived.log, cancelled.log])
         #expect(summary.runCount == 2 && summary.arrivedCount == 1)
@@ -1801,6 +1805,8 @@ struct NavigationRunLogTests {
         try store.save(cancelled.log) // overwrite, not duplicate
         #expect(store.loadAll().count == 2)
         #expect(store.loadAll(mapID: arrived.log.mapID).count == 1)
+        let steps = store.loadAll(mapID: cancelled.log.mapID).first?.startSteps
+        #expect(steps?.map(\.name) == ["path", "arrows"] && steps?.allSatisfy { $0.milliseconds >= 0 } == true)
         let bundle = try store.exportBundle(to: root.appendingPathComponent("export/all.json"))
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -2638,6 +2644,66 @@ struct StackedFloorModelTests {
         #expect(path.count == 11 && abs(path[5].y - 0.05) < 1e-6 && abs(path[10].y - 0.1) < 1e-6)
     }
 
+    /// A vertical wall along z at `x`, from `y` up to `y + height`, and a level square at `y` around (cx, cz).
+    private static func wall(x: Float, y: Float, height: Float) -> SmoothMeshBuffers {
+        SmoothMeshBuffers(vertices: [SIMD3(x, y, 1), SIMD3(x, y, 2), SIMD3(x, y + height, 2), SIMD3(x, y + height, 1)],
+                          normals: Array(repeating: SIMD3(1, 0, 0), count: 4), triangleIndices: [0, 1, 2, 0, 2, 3])
+    }
+    private static func joined(_ meshes: [SmoothMeshBuffers]) -> SmoothMeshBuffers {
+        meshes.reduce(into: SmoothMeshBuffers()) { out, m in
+            let base = UInt32(out.vertices.count)
+            out.vertices += m.vertices
+            out.normals += m.normals
+            out.triangleIndices += m.triangleIndices.map { $0 + base }
+        }
+    }
+    private static func area(_ m: SmoothMeshBuffers) -> Float {
+        stride(from: 0, to: m.triangleIndices.count, by: 3).reduce(0) { sum, t in
+            let p = (0..<3).map { m.vertices[Int(m.triangleIndices[t + $0])] }
+            return sum + simd_length(simd_cross(p[1] - p[0], p[2] - p[0])) / 2
+        }
+    }
+
+    @Test("Sandbox: walls cut level per storey, scan debris away from the floor dropped, stairs kept apart")
+    func sandboxCut() throws {
+        let (region, floors) = Self.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors))
+        let layers: [MapVisualLayer: SmoothMeshBuffers] = [
+            // A wall through both storeys (one mesh each), one seen through a window 9 m off, a ceiling.
+            .wall: Self.joined([Self.wall(x: 0, y: 0, height: 2.6), Self.wall(x: 0, y: 3.2, height: 2.6), Self.wall(x: -9, y: 0, height: 2.6)]),
+            .ceiling: Self.wall(x: 1, y: 0, height: 1),
+            .stairs: Self.wall(x: 5, y: 0, height: 3.2)
+        ]
+        let box = StoreySandbox(layers: layers, model: model, region: region, connections: [])
+        #expect(box.storeys.map(\.floorID) == [1, 2])
+        for (storey, base) in zip(box.storeys, [Float(0), 3.2]) {
+            #expect(storey.layers.map(\.layer) == [.wall])
+            let mesh = storey.layers[0].mesh
+            #expect(mesh.vertices.allSatisfy { $0.x == 0 && $0.y >= base && $0.y <= base + StoreySandbox.wallHeight })
+            #expect(abs(Self.area(mesh) - StoreySandbox.wallHeight) < 1e-4)   // 1 m long: nothing lost at the cut
+            #expect(mesh.normals.count == mesh.vertices.count)
+        }
+        #expect(abs(Self.area(box.stairs) - 3.2) < 1e-4)
+        // On the miniature: heights to scale from the slab; stairs reach from slab to slab.
+        let up = model.sandboxMesh(box.storeys[1].layers[0].mesh, storey: 1)
+        #expect(abs((up.vertices.map(\.y).max() ?? 0) - StoreySandbox.wallHeight * model.scale) < 1e-6)
+        let stairs = model.sandboxStairs(box.stairs)
+        #expect(abs((stairs.vertices.map(\.y).max() ?? 0) - model.storeys[1].modelY) < 1e-6 && stairs.vertices.map(\.y).min() == 0)
+    }
+
+    @Test("Sandbox file: reads back what was written, refuses another map version and damaged files")
+    func sandboxFile() throws {
+        let (region, floors) = Self.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors))
+        let box = StoreySandbox(layers: [.wall: Self.wall(x: 0, y: 0, height: 2.6), .stairs: Self.wall(x: 5, y: 0, height: 3.2)],
+                                model: model, region: region, connections: [])
+        let data = box.encoded(sourceKey: "a")
+        #expect(StoreySandbox(data: data, sourceKey: "a") == box)
+        #expect(StoreySandbox(data: data, sourceKey: "b") == nil)
+        for n in stride(from: 0, to: data.count, by: 7) { #expect(StoreySandbox(data: data.prefix(n), sourceKey: "a") == nil) }
+        #expect(StoreySandbox(data: data + [0], sourceKey: "a") == nil)
+    }
+
     @Test("Goals stay on the storey's own floor, never on a stairs ramp beside it")
     func goalOnOwnFloor() throws {
         let (region, floors) = Self.scene()
@@ -2842,5 +2908,150 @@ struct SpeechQueueTests {
         let nearTop = session.update(userFloorPosition: [0, 1.2, -7.12], now: 2)
         #expect(nearTop.remainingDistance < 2 && nearTop.announcements == [])
         #expect(session.update(userFloorPosition: [0, 1.5, -7.65], now: 3).announcements == [.finalApproach("前方")])
+    }
+}
+
+struct FrameLogTests {
+    /// `seconds` seconds at 90 Hz; every `every`-th frame comes `spans` intervals after the one before.
+    private static func log(_ state: FrameSecond.Miniature, seconds: Int, every: Int = .max, spans: Double = 2, rate: Double = 90, display: Double = 90) -> [FrameSecond] {
+        var n = 0
+        return (0..<seconds).map { s in
+            var entry = FrameSecond(t: Double(s), miniature: state, refreshRate: display)
+            while entry.seconds < 1 {
+                n += 1
+                entry.add(interval: (n % every == 0 ? spans : 1) / rate + (n % 2 == 0 ? 0.0004 : -0.0004))   // jitter
+            }
+            return entry
+        }
+    }
+
+    @Test("Frames: steady is smooth, missed ones are counted per state of the miniature")
+    func missedFrames() throws {
+        let summary = try #require(FrameSummary(Self.log(.hidden, seconds: 20) + Self.log(.sandbox, seconds: 20, every: 10, spans: 3)))
+        #expect(summary.refreshRate == 90)
+        #expect(summary.rows.map(\.miniature) == [.hidden, .sandbox])
+        let (hidden, sandbox) = (summary.rows[0], summary.rows[1])
+        #expect(hidden.missed == 0 && hidden.verdict == .smooth && abs(hidden.framesPerSecond - 90) < 1)
+        // Two missed for every ten that came.
+        #expect(abs(sandbox.missedShare - 2.0 / 12) < 0.01 && sandbox.verdict == .stutters)
+        #expect(abs(sandbox.worstMs - 33.3) < 0.6)
+        #expect(FrameSummary(Self.log(.sandbox, seconds: 5))?.rows[0].verdict == .tooShort)
+        #expect(FrameSummary([]) == nil)
+    }
+
+    @Test("Frames: judged by the display's own refresh rate, also when every other frame is missing")
+    func refreshRate() throws {
+        let slowDisplay = try #require(FrameSummary(Self.log(.hidden, seconds: 12, rate: 60, display: 60)))
+        #expect(slowDisplay.refreshRate == 60 && slowDisplay.rows[0].missed == 0)
+        let half = try #require(FrameSummary(Self.log(.sandbox, seconds: 12, rate: 45, display: 90)))
+        #expect(half.refreshRate == 90 && abs(half.rows[0].missedShare - 0.5) < 0.01)
+    }
+
+    @Test("Frame log file: read back, latest found, a line cut short is skipped")
+    func file() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try FrameLogFile(rootURL: root, startedAt: Date(timeIntervalSince1970: 1000))
+        let file = try FrameLogFile(rootURL: root, startedAt: Date(timeIntervalSince1970: 9000))
+        let log = Self.log(.slabs, seconds: 3)
+        try file.append(Array(log.prefix(2)))
+        try file.append([log[2]])
+        #expect(FrameLogFile.latest(rootURL: root)?.lastPathComponent == file.url.lastPathComponent)
+        #expect(FrameLogFile.read(file.url).map(\.bins) == log.map(\.bins))
+        try (Data(contentsOf: file.url).dropLast(5)).write(to: file.url)
+        #expect(FrameLogFile.read(file.url).count == 2)
+    }
+}
+
+@Suite("Miniature: following the user, a storey facing them, the magnifier")
+struct MiniatureViewTests {
+    private static func follow() -> MiniatureFollow {
+        MiniatureFollow(head: SIMD3(0, 1.5, 0), heading: SIMD2(0, -1), ahead: 0.42, left: 0.24)
+    }
+
+    @Test("Glides along a walk in one go: no jumps, not left behind, at rest after stopping")
+    func glides() {
+        var f = Self.follow()
+        var starts = 0, biggest: Float = 0, lag: Float = 0, time = 0.0, head = SIMD3<Float>(0, 1.5, 0)
+        for frame in 0..<1500 {
+            time += 1 / 100
+            let walking = frame < 1000   // 10 s at 1.3 m/s, with the head bobbing and swaying
+            if walking { head.z -= 0.013 }
+            let seen = head + SIMD3(0.015 * sin(Float(time) * 6), 0.02 * sin(Float(time) * 12), 0) * (walking ? 1 : 0)
+            // Looking at the miniature (down left) all the time must not push it away.
+            let before = f.position
+            if f.isGliding || frame % 20 == 0, f.update(head: seen, facing: simd_normalize(SIMD2(-0.5, -0.9)), now: time) != nil { starts += 1 }
+            biggest = max(biggest, simd_distance(f.position, before))
+            if frame > 250, walking { lag = max(lag, f.position.horizontalDistance(to: head)) }
+        }
+        #expect(starts == 1)
+        #expect(biggest < 0.035, "\(biggest)")      // at most about 3 m/s, while catching up
+        #expect(lag < 0.12)
+        #expect(!f.isGliding && f.position.horizontalDistance(to: head) < 0.06)
+        #expect(simd_dot(f.heading, SIMD2(0, -1)) > 0.99)
+    }
+
+    @Test("Stays put while the user looks around or shifts; comes when their back is turned")
+    func staysPut() {
+        var f = Self.follow()
+        var time = 0.0
+        for i in 0..<100 {
+            time += 0.2
+            let a = Float(i) * 0.3
+            #expect(f.update(head: SIMD3(0.3 * sin(a), 1.5, 0), facing: SIMD2(0.6 * sin(a), -0.8), now: time) == nil)
+        }
+        #expect(f.position == SIMD3(0, 1.5, 0))
+        var reason: MiniatureFollow.Reason?
+        for _ in 0..<400 {
+            time += 0.01
+            reason = f.update(head: SIMD3(0, 1.5, 0), facing: SIMD2(0, 1), now: time) ?? reason
+        }
+        #expect(reason == .outOfSight && !f.isGliding)
+        #expect(simd_dot(f.heading, SIMD2(0, 1)) > 0.99)
+    }
+
+    @Test("A storey fits its space, whichever way it is turned")
+    func sheet() throws {
+        let (region, floors) = StackedFloorModelTests.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors, size: 0.28))
+        for degrees in stride(from: Float(0), to: 360, by: 35) {
+            let a = degrees * .pi / 180, away = SIMD2(sin(a), -cos(a))
+            let sheet = model.sheet(storey: 1, away: away, within: SIMD2(0.44, 0.40), maxScale: 1)
+            for p in [SIMD2<Float>(0, 0), SIMD2(6, 0), SIMD2(0, 6), SIMD2(6, 6)] {
+                let q = model.point(p, on: sheet, away: away)
+                #expect(abs(q.x) <= 0.22 && abs(q.y) <= 0.20)
+            }
+            #expect(sheet.size.x > 0.4399 || sheet.size.y > 0.3999)
+        }
+        // North up: north is up and east is right.
+        let sheet = model.sheet(storey: 1, away: SIMD2(0, -1), within: SIMD2(0.44, 0.40))
+        #expect(abs(sheet.scale * model.scale - 0.034) < 1e-6)
+        #expect(model.point(SIMD2(3, 2), on: sheet, away: SIMD2(0, -1)).y > 0)
+        #expect(model.point(SIMD2(4, 3), on: sheet, away: SIMD2(0, -1)).x > 0)
+    }
+
+    @Test("Magnifier: there and back, and the picture has things where they are")
+    func loupe() throws {
+        let view = LoupeView(center: SIMD2(3, 4), away: simd_normalize(SIMD2(0.6, -0.8)), scale: 0.0333)
+        let p = SIMD2<Float>(0.05, -0.02)
+        #expect(simd_distance(view.point(view.map(p)), p) < 1e-6)
+        #expect(simd_distance(view.map(p), view.center) > 1.6 && simd_distance(view.map(p), view.center) < 1.63)
+
+        let (region, floors) = StackedFloorModelTests.scene()
+        let model = try #require(StackedFloorModel(region: region, floors: floors))
+        let wall = SmoothMeshBuffers(vertices: [SIMD3(1, 0, 1), SIMD3(1, 0, 5), SIMD3(1, 2.6, 5), SIMD3(1, 2.6, 1)],
+                                     normals: Array(repeating: SIMD3(1, 0, 0), count: 4), triangleIndices: [0, 1, 2, 0, 2, 3])
+        let box = StoreySandbox(layers: [.wall: wall], model: model, region: region, connections: [])
+        let image = try #require(StoreyImage(sandbox: box, storey: 0, model: model, region: region))
+        func color(_ x: Float, _ z: Float) -> SIMD3<Float> {
+            let uv = image.uv(SIMD2(x, z))
+            let i = (Int(uv.y * Float(image.height)) * image.width + Int(uv.x * Float(image.width))) * 4
+            return SIMD3(Float(image.pixels[i]), Float(image.pixels[i + 1]), Float(image.pixels[i + 2])) / 255
+        }
+        #expect(color(1, 3).min() > 0.8)                                     // the wall, though it has no thickness
+        #expect(color(0.5, 0.5).y > color(0.5, 0.5).x + 0.2)                 // walkable: green
+        #expect(simd_distance(color(3, 3), StoreyImage.background) < 0.01)   // the hole in the floor
+        #expect(simd_distance(color(-1.5, 3), StoreyImage.background) < 0.01)
+        #expect(image.pixels.count == image.width * image.height * 4)
     }
 }

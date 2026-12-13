@@ -84,6 +84,12 @@ final class NavigationCompanion {
 
     var isActive: Bool { isEnabled && robot != nil }
 
+    /// The robot, built once: making its meshes and materials again at every start held up the picture.
+    private static let model = makeRobot()
+
+    /// Builds the robot while a map is loading, so that setting off does not have to.
+    static func prepare() { _ = model }
+
     // MARK: - Lifecycle
 
     func start(
@@ -103,7 +109,7 @@ final class NavigationCompanion {
         s = min(1.2, route.totalLength * 0.5)
         arrived = false
 
-        let robot = Self.makeRobot()
+        let robot = Self.model.clone(recursive: true)
         let start = position(at: s)
         robot.position = start
         let yaw = Self.yaw(of: route.horizontalDirection(atDistance: s) ?? [0, 0, -1])

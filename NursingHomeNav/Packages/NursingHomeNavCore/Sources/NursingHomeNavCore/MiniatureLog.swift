@@ -5,8 +5,12 @@ import simd
 public struct MiniatureEvent: Codable, Sendable, Equatable {
     public enum Kind: String, Codable, Sendable {
         case open, close, choose, tap, rotate, zoom, adjust, moved, confirm, rejected, cancel, navigate, failed
+        /// The scanned rooms appeared on the building.
+        case sandbox
+        /// A storey opened facing the user (`storey`), or the whole building again (nil).
+        case storey
         /// Only in logs of the single-storey map board (2026-12-13).
-        case storey, pan
+        case pan
     }
 
     /// Seconds since the miniature was opened.

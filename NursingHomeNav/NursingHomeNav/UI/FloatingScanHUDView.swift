@@ -374,7 +374,7 @@ struct FloatingScanHUDView: View {
         }
     }
 
-    /// While choosing on the miniature: what was chosen, "开始导航" and "取消"; nothing else to press.
+    /// While choosing on the miniature: the next thing to do, or what was chosen with "开始导航".
     private var choosingCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let picked = coordinator.pickedDestination {
@@ -385,22 +385,40 @@ struct FloatingScanHUDView: View {
                     .font(.title2.bold())
                     .foregroundStyle(.cyan)
                     .lineLimit(2)
-                Text("点别处可以换，按住红点拖动可以微调。")
+                Text("想更准，就在放大镜里拖红点。")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.85))
                 primaryButton(coordinator.isComputingRoute ? "正在规划路线…" : "开始导航", accent: .cyan) {
                     Task { await coordinator.confirmPickedDestination() }
                 }
                 .disabled(!coordinator.canStartNavigation || coordinator.isComputingRoute)
+            } else if let storey = coordinator.openStoreyLabel {
+                choosingHint(storey, "点一下想去的地方", "换楼层点右上角的小楼。")
             } else {
-                Text("在左边的小楼上点一下想去的地方")
-                    .font(.title3.bold())
-                    .foregroundStyle(.white)
-                    .fixedSize(horizontal: false, vertical: true)
+                choosingHint("想去哪里？", "点一下那一层", "也可以直接点想去的位置。拖动能转着看。")
             }
-            secondaryButton("取消") { coordinator.setMiniatureChoosing(false) }
+            HStack(spacing: 6) {
+                if coordinator.openStoreyLabel != nil {
+                    secondaryButton("看整栋") { coordinator.openMiniatureStorey(nil) }
+                }
+                secondaryButton("取消") { coordinator.setMiniatureChoosing(false) }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func choosingHint(_ title: String, _ action: String, _ more: String) -> some View {
+        Text(title)
+            .font(.callout.bold())
+            .foregroundStyle(.white.opacity(0.85))
+        Text(action)
+            .font(.title2.bold())
+            .foregroundStyle(.cyan)
+        Text(more)
+            .font(.caption)
+            .foregroundStyle(.white.opacity(0.85))
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     /// Field test: stand on the real destination spot and tap to log the alignment error there.

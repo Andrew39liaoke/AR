@@ -95,6 +95,12 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
         public let yawOffsetDegrees: Float
     }
 
+    /// One step of setting off, done while the picture waits.
+    public struct StartStep: Codable, Sendable, Equatable {
+        public let name: String
+        public let milliseconds: Double
+    }
+
     public struct TrackingGap: Codable, Sendable, Equatable {
         public let t: Double
         public let duration: Double
@@ -129,6 +135,8 @@ public struct NavigationRunLog: Codable, Sendable, Identifiable, Equatable {
     public var prompts: [PromptEvent]?
     /// Taps on the floor miniature, including those that chose this run's goal.
     public var miniatureTaps: [MiniatureTap]?
+    /// How long each step of setting off took ("path" may include waiting for other work).
+    public var startSteps: [StartStep]?
 
     public var walkedDistance: Float = 0
     public var maxLateral: Float = 0
@@ -210,6 +218,10 @@ public struct NavigationRunRecorder: Sendable {
         event.muted = muted ? true : nil
         event.skipped = skipped ? true : nil
         log.prompts = (log.prompts ?? []) + [event]
+    }
+
+    public mutating func recordStart(_ steps: [NavigationRunLog.StartStep]) {
+        log.startSteps = steps
     }
 
     public mutating func recordMiniatureTap(_ tap: NavigationRunLog.MiniatureTap) {
@@ -341,6 +353,21 @@ public struct NavigationRunSummary: Sendable, Equatable {
         let sorted = values.sorted()
         let mid = sorted.count / 2
         return sorted.count % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+    }
+}
+
+/// Stopwatch for the steps of setting off.
+public struct StartClock {
+    public private(set) var steps: [NavigationRunLog.StartStep] = []
+    private var last = ProcessInfo.processInfo.systemUptime
+
+    public init() {}
+
+    /// Ends the step `name`, which began at the previous mark.
+    public mutating func mark(_ name: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        steps.append(.init(name: name, milliseconds: ((now - last) * 10_000).rounded() / 10))
+        last = now
     }
 }
 
