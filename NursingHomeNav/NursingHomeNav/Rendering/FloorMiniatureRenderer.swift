@@ -23,6 +23,8 @@ final class FloorMiniatureRenderer {
     /// Space for an opened storey, and the larger side of the small building beside it (m).
     private static let sheetSize = SIMD2<Float>(0.44, 0.40)
     private static let smallSize: Float = 0.13
+    /// Width of the HUD panel (280 points).
+    private static let controlsWidth: Float = 0.206
     private static let moveSeconds: TimeInterval = 0.45
 
     /// Placed in the world, upright, its x axis to the user's right.
@@ -34,9 +36,13 @@ final class FloorMiniatureRenderer {
     /// The opened storey lies in the panel's plane here.
     private let board = Entity()
     let loupe: FloorLoupe
+    /// Where the HUD panel stands while a storey is opened: right of the magnifier, facing the eyes. In its usual place
+    /// in front of the head it would cover the magnifier whenever the user looks there without turning their head.
+    let controlsPlace = Entity()
     /// What the magnifier covers: a ring on the opened storey and a line to the magnifier.
     private let coverage = Entity()
-    private var coverageRing: (radius: Float, entity: ModelEntity)?
+    /// Radius 1; scaled to what the magnifier covers.
+    private let coverageRing: ModelEntity
     private let coverageLine: ModelEntity
     /// To take hold of the building while looking; one plate per storey while choosing.
     private let grab = Entity()
@@ -50,7 +56,8 @@ final class FloorMiniatureRenderer {
         /// Tap target while choosing: its upper face is exactly the slab.
         let plate: Entity
         let label: Entity
-        let labelPlate: ModelEntity
+        /// Lies over the sign's plate while the storey is opened.
+        let openSign: Entity
         /// Names, shown while choosing only.
         let names: Entity
         /// Its stairs at their true height, shown while it is opened.
@@ -108,6 +115,7 @@ final class FloorMiniatureRenderer {
     private static let userLevelColor = UIColor(red: 0.37, green: 0.84, blue: 0.93, alpha: 1)
     private static let pinColor = UIColor(red: 0.1, green: 0.25, blue: 0.6, alpha: 1)
     private static let unitBox = MeshResource.generateBox(size: 1)
+    private static let unitShape = ShapeResource.generateBox(size: SIMD3(repeating: 1))
 
     init() {
         // The magnifier's own marker: the exact spot in a ring.
@@ -118,14 +126,20 @@ final class FloorMiniatureRenderer {
         }
         loupe = FloorLoupe(marker: marker, user: ModelEntity(mesh: .generateSphere(radius: 0.005), materials: [Self.onTop(Self.userColor)]))
         coverageLine = ModelEntity(mesh: Self.unitBox, materials: [Self.onTop(.white)])
+        coverageRing = ModelEntity()
+        if let ring = try? FloorLoupe.ring(radius: 1, width: 0.018) {
+            coverageRing.model = ModelComponent(mesh: ring, materials: [Self.onTop(.white)])
+        }
         root.name = "FloorMiniatureRoot"
         root.isEnabled = false
         root.addChild(panel)
         root.addChild(building)
         panel.addChild(board)
         panel.addChild(loupe.root)
+        panel.addChild(controlsPlace)
         panel.addChild(coverage)
         coverage.addChild(coverageLine)
+        coverage.addChild(coverageRing)
         coverage.isEnabled = false
         loupe.onMove = { [weak self] in self?.showCoverage() }
         building.addChild(grab)
@@ -178,10 +192,11 @@ final class FloorMiniatureRenderer {
 
             let plate = Entity()
             plate.components.set(InputTargetComponent())
+            plate.components.set(CollisionComponent(shapes: [Self.unitShape]))   // sized by its scale
             plate.isEnabled = false
             entity.addChild(plate)
 
-            let (label, labelPlate) = Self.storeyLabel(storey.label)
+            let (label, openSign) = Self.storeyLabel(storey.label)
             building.addChild(label)
             let names = Entity()
             names.isEnabled = false
@@ -198,7 +213,7 @@ final class FloorMiniatureRenderer {
             stand.isEnabled = false
             building.addChild(stand)
             building.addChild(entity)
-            nodes.append(StoreyNode(entity: entity, slab: slab, plate: plate, label: label, labelPlate: labelPlate, names: names, stairs: stairs, stand: stand))
+            nodes.append(StoreyNode(entity: entity, slab: slab, plate: plate, label: label, openSign: openSign, names: names, stairs: stairs, stand: stand))
         }
         for poi in pois {
             guard let i = model.storeyIndex(forMapY: poi.navigationTarget.y) else { continue }
@@ -282,6 +297,20 @@ final class FloorMiniatureRenderer {
             guard let page else { continue }
             loupe.add(storey: i, image: page.0, texture: page.1, points: points[i] ?? [])
             if openStorey == i, isPickMagnified { showLoupe() }
+        }
+        // What otherwise appears for the first time on a tap; see `FloorLoupe.warmUp`.
+        if !isChoosing {
+            for part in nodes.flatMap({ [$0.names, $0.stairs, $0.stand, $0.openSign] }) {
+                part.scale = SIMD3(repeating: 0.001)
+                part.isEnabled = true
+            }
+            await loupe.warmUp()
+            guard building == installed else { return }
+            for (i, node) in nodes.enumerated() {
+                for part in [node.names, node.stairs, node.stand, node.openSign] { part.scale = .one }
+                node.names.isEnabled = isChoosing && (openStorey == nil || openStorey == i)
+                for part in [node.stairs, node.stand, node.openSign] { part.isEnabled = openStorey == i }
+            }
         }
         print(String(format: "[Loupe] %d storeys drawn in %.0f ms", model.storeys.count, (CACurrentMediaTime() - start) * 1000))
     }
@@ -423,15 +452,9 @@ final class FloorMiniatureRenderer {
             return
         }
         let radius = FloorLoupe.radius / FloorLoupe.scale * model.scale * sheet.scale
-        if coverageRing.map({ abs($0.radius - radius) > 1e-4 }) ?? true, let mesh = try? FloorLoupe.ring(radius: radius, width: 0.0012) {
-            coverageRing?.entity.removeFromParent()
-            let ring = ModelEntity(mesh: mesh, materials: [Self.onTop(.white)])
-            coverage.addChild(ring)
-            coverageRing = (radius, ring)
-        }
         let at = model.point(loupe.view.center, on: sheet, away: away)
         let from = SIMD3(at.x, at.y, 0.002), to = loupe.root.position
-        coverageRing?.entity.position = from
+        coverageRing.transform = Transform(scale: SIMD3(repeating: radius), translation: from)
         let d = to - from, length = simd_length(d), gap = length - radius - FloorLoupe.radius
         coverageLine.isEnabled = gap > 0.004
         coverageLine.transform = Transform(scale: SIMD3(0.0012, 0.0012, max(gap, 0.001)), rotation: simd_quatf(from: SIMD3(0, 0, 1), to: d / length),
@@ -509,6 +532,11 @@ final class FloorMiniatureRenderer {
             if let sheet {
                 let beside = max(sheet.size.x / 2, 0.15) + 0.02 + FloorLoupe.radius
                 loupe.root.position = SIMD3(beside, -0.045, 0.015)
+                // As far from the eyes as the middle of the board, so turned around them rather than further out.
+                let reach = simd_length(SIMD3(Self.reachOffset.forward, Self.reachOffset.left, Self.reachOffset.down))
+                let aside = atan((beside + FloorLoupe.radius) / reach) + (Self.controlsWidth / 2 + 0.02) / reach
+                controlsPlace.transform = Transform(rotation: simd_quatf(angle: -aside, axis: SIMD3(0, 1, 0)),
+                                                    translation: SIMD3(reach * sin(aside), -0.045, reach * (1 - cos(aside))))
                 let width = (extents.map(\.hi.x).max() ?? 0) - (extents.map(\.lo.x).min() ?? 0)
                 let small = Self.smallSize / max(width, height, 0.01)
                 shownZoom = sheet.scale
@@ -525,11 +553,9 @@ final class FloorMiniatureRenderer {
                 // In the small building it fills all the room up to the next storey.
                 let inSmall = openStorey != nil && openStorey != i
                 let thickness = inSmall ? gap * 0.9 : 0.006
-                node.plate.transform = Transform(rotation: simd_quatf(angle: -yaw, axis: SIMD3(0, 1, 0)),
+                node.plate.transform = Transform(scale: SIMD3(e.hi.x - e.lo.x + 0.024, thickness, e.hi.y - e.lo.y + 0.024),
+                                                 rotation: simd_quatf(angle: -yaw, axis: SIMD3(0, 1, 0)),
                                                  translation: SIMD3(middle.x, inSmall ? 0 : -thickness / 2, middle.y))
-                node.plate.components.set(CollisionComponent(shapes: [
-                    .generateBox(size: SIMD3(e.hi.x - e.lo.x + 0.024, thickness, e.hi.y - e.lo.y + 0.024))
-                ]))
             }
         } else {
             shownZoom = zoom
@@ -559,7 +585,7 @@ final class FloorMiniatureRenderer {
             } else {
                 put(node.label, Transform(translation: SIMD3(storey.minXZ.x + 0.018, y + 0.014, storey.maxXZ.y + 0.006)))
             }
-            node.labelPlate.model?.materials = [Self.onTop(isOpen ? Self.openLabelColor : Self.labelColor)]
+            node.openSign.isEnabled = isOpen
         }
         // Route and stairs reach from storey to storey whatever the distance.
         let stretch = gap / model.storeyGap
@@ -668,19 +694,24 @@ final class FloorMiniatureRenderer {
     private static let openLabelColor = UIColor(red: 0.05, green: 0.50, blue: 0.62, alpha: 1)
 
     /// The sign of a storey, which opens it when tapped.
-    private static func storeyLabel(_ string: String) -> (Entity, ModelEntity) {
+    private static func storeyLabel(_ string: String) -> (Entity, Entity) {
         let text = FloorLoupe.text(string, size: 0.016)
         let bounds = text.visualBounds(relativeTo: text)
         text.position = SIMD3(-bounds.center.x, -bounds.center.y, 0.001)
         let size = SIMD2(bounds.extents.x + 0.014, 0.024)
-        let plate = ModelEntity(mesh: .generatePlane(width: size.x, height: size.y, cornerRadius: size.y / 2), materials: [onTop(labelColor)])
+        let shape = MeshResource.generatePlane(width: size.x, height: size.y, cornerRadius: size.y / 2)
+        let plate = ModelEntity(mesh: shape, materials: [onTop(labelColor)])
+        let open = ModelEntity(mesh: shape, materials: [onTop(openLabelColor)])
+        open.position.z = 0.0005
+        open.isEnabled = false
         let label = Entity()
         label.addChild(plate)
+        label.addChild(open)
         label.addChild(text)
         label.components.set(BillboardComponent())
         label.components.set(InputTargetComponent())
         label.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3(size.x + 0.006, size.y + 0.006, 0.010))]))
-        return (label, plate)
+        return (label, open)
     }
 
     /// Redraws a line of bars, reusing the entities already there.

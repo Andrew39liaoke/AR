@@ -23,7 +23,8 @@ final class FloorLoupe {
     }
 
     private(set) var view = LoupeView(center: .zero, away: SIMD2(0, -1), scale: FloorLoupe.scale)
-    var isShown: Bool { root.isEnabled }
+    var isShown: Bool { root.isEnabled && !isWarming }
+    private var isWarming = false
 
     private let mesh: LowLevelMesh?
     private let marker: Entity
@@ -106,6 +107,31 @@ final class FloorLoupe {
         pages[storey] = Page(image: image, material: UnlitMaterial(texture: texture), root: holder, points: placed)
     }
 
+    /// Shows every page once, too small to be seen: what is shown for the first time holds up the picture, which
+    /// should not happen on the tap that opens it.
+    func warmUp() async {
+        guard !root.isEnabled else { return }
+        isWarming = true
+        root.scale = SIMD3(repeating: 0.001)
+        root.isEnabled = true
+        for page in pages.values {
+            disc.model?.materials = [page.material]
+            page.root.isEnabled = true
+            try? await Task.sleep(for: .milliseconds(150))
+            guard isWarming else { return }
+        }
+        endWarmUp()
+    }
+
+    private func endWarmUp() {
+        guard isWarming else { return }
+        isWarming = false
+        root.isEnabled = false
+        root.scale = .one
+        for page in pages.values { page.root.isEnabled = false }
+        current = nil
+    }
+
     func clear() {
         hide()
         for page in pages.values { page.root.removeFromParent() }
@@ -115,6 +141,7 @@ final class FloorLoupe {
 
     /// Opens over `point` of a storey or moves there; with `keepsPicture` only the marker moves.
     func show(_ point: SIMD2<Float>, storey: Int, away: SIMD2<Float>, keepsPicture: Bool = false) {
+        endWarmUp()
         guard let page = pages[storey] else { return hide() }
         pick = point
         if current != storey {
@@ -143,6 +170,7 @@ final class FloorLoupe {
     }
 
     func hide() {
+        endWarmUp()
         sliding?.cancel()
         root.isEnabled = false
     }

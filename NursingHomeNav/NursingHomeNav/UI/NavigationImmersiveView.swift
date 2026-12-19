@@ -12,6 +12,8 @@ struct NavigationImmersiveView: View {
     /// When a two-hand pinch last changed the miniature; one hand of it letting go is not a tap.
     @State private var lastMiniaturePinch = Date.distantPast
 
+    @State private var headAnchor = AnchorEntity(.head)
+
     /// Exact head-space offset proven in VisionArrowDemo:
     /// right 22 cm, down 22 cm, forward 55 cm — comfortable bottom-right arm-reach & gaze-pinch zone.
     private let bottomRightControlsOffset = SIMD3<Float>(0.22, -0.22, -0.55)
@@ -26,11 +28,18 @@ struct NavigationImmersiveView: View {
             content.add(coordinator.workspaceRenderer.workspaceRoot)
 
             if let controls = attachments.entity(for: "controls") {
-                let headAnchor = AnchorEntity(.head)
                 controls.position = bottomRightControlsOffset
                 headAnchor.addChild(controls)
                 content.add(headAnchor)
             }
+        } update: { _, attachments in
+            // Beside the magnifier while a storey is opened, else in front of the head.
+            guard let controls = attachments.entity(for: "controls") else { return }
+            let besideStorey = coordinator.openStoreyLabel != nil && coordinator.phase == .inspectingRealScale
+            let place: Entity = besideStorey ? coordinator.floorMiniature.controlsPlace : headAnchor
+            guard controls.parent !== place else { return }
+            controls.transform = Transform(translation: besideStorey ? .zero : bottomRightControlsOffset)
+            place.addChild(controls)
         } attachments: {
             Attachment(id: "controls") {
                 FloatingScanHUDView(coordinator: coordinator)

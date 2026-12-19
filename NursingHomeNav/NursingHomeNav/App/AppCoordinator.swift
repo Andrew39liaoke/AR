@@ -1282,7 +1282,7 @@ final class AppCoordinator {
         }
         floorMiniature.setChoosing(choosing)
         logMiniature(.choose) { $0.note = choosing ? "on" : "off" }
-        if choosing { statusMessage = "点一下想去的那一层，也可以直接点想去的位置。" }
+        if choosing { statusMessage = "" }   // the panel says what to do
     }
 
     /// Lays a storey out facing the user, or (nil) goes back to the whole building. What was chosen is dropped: it
@@ -1295,7 +1295,7 @@ final class AppCoordinator {
         floorMiniature.open(index)
         openStoreyLabel = index.map { model.storeys[$0].label }
         logMiniature(.storey) { $0.storey = openStoreyLabel }
-        statusMessage = openStoreyLabel.map { "这是\($0)。点一下想去的地方。" } ?? "点一下想去的那一层，也可以直接点想去的位置。"
+        statusMessage = ""
     }
 
     func zoomFloorMiniature(multiplier: Float) { floorMiniature.zoom(by: multiplier) }
@@ -1427,7 +1427,10 @@ final class AppCoordinator {
     private func openWithPick(_ index: Int) {
         let picked = pickedDestination
         openMiniatureStorey(index)
-        guard let picked else { return }
+        guard let picked else {
+            statusMessage = "刚才点的地方走不到，请点在亮色地面上。"
+            return
+        }
         pickedDestination = picked
         floorMiniature.setPick(picked.point, magnified: .centered)
     }
@@ -1471,6 +1474,7 @@ final class AppCoordinator {
         guard picked != pickedDestination else { return }
         routeRequest += 1 // a route still being computed was for the previous choice
         pickedDestination = picked
+        statusMessage = ""
         floorMiniature.setPick(point, magnified: magnified)
     }
 
