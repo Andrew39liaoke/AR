@@ -297,7 +297,8 @@ public struct BuildingMapStore: Sendable {
 /// Baked NavMesh polygons saved next to a map, so navigation can start without cleaning and baking.
 public struct NavMeshCache: Codable, Sendable {
     /// Bump when MeshCleaner / bake settings change in a way that alters the NavMesh.
-    public static let pipelineVersion = 1
+    /// 2: hole fills take their height from their own storey.
+    public static let pipelineVersion = 2
 
     public let sourceKey: String
     public let vertices: [Float]

@@ -359,7 +359,16 @@ public struct MeshCleaner: Sendable {
                 floorSource: workingTriangles,
                 trajectory: groundedTrajectory,
                 floors: floors,
-                heightField: heightField
+                heightField: { floor in
+                    // The shared field keeps one height per X, Z cell, so where storeys overlap it may hold
+                    // the other storey's. One storey: it is already that storey's own.
+                    floors.count == 1 ? heightField : FloorHeightField.build(
+                        from: doorWindowCleanedTriangles,
+                        floors: [floor],
+                        cellSize: configuration.floorHeightCellSize,
+                        floorNormalMinY: configuration.floorNormalMinY
+                    )
+                }
             )
             workingTriangles.append(contentsOf: fills)
             planeHoleFillArea = fills.reduce(0) { $0 + $1.area }
@@ -1744,6 +1753,7 @@ public struct MeshCleaner: Sendable {
         }
 
         /// Local floor height at `p` from the nearest populated cell within `maxRings` cells, or nil.
+        /// Only X, Z are looked up: built from several storeys, this may be the height of another one than `p`'s.
         func height(near p: SIMD3<Float>, maxRings: Int = 4) -> Float? {
             guard !heights.isEmpty else { return nil }
             let cx = Int(Foundation.floor(p.x / cellSize))
@@ -1890,16 +1900,16 @@ public struct MeshCleaner: Sendable {
         floorSource: [ExtractedTriangle],
         trajectory: [WalkedTrajectoryPoint],
         floors: [FloorCluster],
-        heightField: FloorHeightField
+        heightField: (FloorCluster) -> FloorHeightField
     ) -> [ExtractedTriangle] {
         guard !planes.isEmpty, !floors.isEmpty, configuration.planeHoleFillRadius > 0 else { return [] }
         // One storey at a time (R3): storeys overlap in X, Z, so the 2nd floor's footprint must not close holes
-        // of the 1st (or the other way round), and each probe starts at its own storey's height.
+        // of the 1st (or the other way round), and each patch takes its height from its own storey's floor.
         var fills: [ExtractedTriangle] = []
         for floor in floors {
             fills += buildPlaneHoleFills(
                 planes: planes, floorSource: floorSource, trajectory: trajectory,
-                floor: floor, floors: floors, heightField: heightField
+                floor: floor, floors: floors, heightField: heightField(floor)
             )
         }
         return fills

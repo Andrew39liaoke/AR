@@ -415,6 +415,44 @@ struct MeshCleanerTests {
         #expect(visualFloor.contains { abs($0.x - 3) < 0.2 && abs($0.z - 3) < 0.2 })
     }
 
+    @Test("A floor hole is patched on its own storey where two storeys overlap", arguments: [Float(0), 4])
+    func fillsHolesOnTheirOwnStorey(holedY: Float) {
+        var vertices: [SIMD3<Float>] = []
+        var indices: [UInt32] = []
+        var classes: [UInt8] = []
+        // Two 6m x 6m storeys on top of each other; only one has a 0.8m x 0.8m hole.
+        for y in [Float(0), 4] {
+            Self.appendFloorGrid(
+                x0: 0, x1: 6, z0: 0, z1: 6, y: y,
+                hole: y == holedY ? (2.6, 3.4, 2.6, 3.4) : nil,
+                vertices: &vertices, indices: &indices, classes: &classes
+            )
+        }
+        let chunk = CapturedMeshChunk(id: UUID(), vertices: vertices, triangleIndices: indices, faceClassifications: classes)
+        let planes = [Float(0), 4].map { y in
+            CapturedFloorPlane(
+                id: UUID(),
+                worldCorners: [SIMD3(0, y, 0), SIMD3(0, y, 6), SIMD3(6, y, 6), SIMD3(6, y, 0)],
+                elevationY: y, width: 6, depth: 6, isStairs: false
+            )
+        }
+        let cleaned = MeshCleaner().clean(chunks: [chunk], planes: planes)
+        #expect(cleaned.floors.count == 2)
+
+        // Area of navigation mesh input in the hole's square, on one storey: covered exactly once on both.
+        let nav = cleaned.navMeshBuffers
+        func areaInSquare(_ y: Float) -> Float {
+            (0..<nav.triangleCount).reduce(0) { sum, t in
+                let p = (0..<3).map { nav.vertices[Int(nav.triangleIndices[t * 3 + $0])] }
+                let c = (p[0] + p[1] + p[2]) / 3
+                guard abs(c.y - y) < 0.2, (2.6...3.4).contains(c.x), (2.6...3.4).contains(c.z) else { return sum }
+                return sum + simd_length(simd_cross(p[1] - p[0], p[2] - p[0])) / 2
+            }
+        }
+        #expect(abs(areaInSquare(0) - 0.64) < 0.01)
+        #expect(abs(areaInSquare(4) - 0.64) < 0.01)
+    }
+
     @Test("Keeps a real 18cm step flat on both levels and rejects a phantom ceiling-fixture '2nd floor'")
     func keepsRealStepAndRejectsPhantomFloor() {
         var vertices: [SIMD3<Float>] = []
